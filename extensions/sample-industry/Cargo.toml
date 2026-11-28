@@ -1,0 +1,15 @@
+[package]
+name = "jxc-sample-industry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+jxc-application = { path = "../../crates/application" }
+jxc-domain = { path = "../../crates/domain" }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

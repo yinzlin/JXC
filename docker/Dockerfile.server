@@ -1,0 +1,26 @@
+FROM rust:1.94-slim-bookworm AS builder
+
+WORKDIR /app
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY extensions ./extensions
+COPY migrations ./migrations
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/app/target \
+    cargo build --release --locked -p jxc-server --bin jxc-server \
+    && mkdir -p /out \
+    && cp /app/target/release/jxc-server /out/jxc-server
+
+FROM debian:bookworm-slim AS runtime
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home jxc
+COPY --from=builder /out/jxc-server /usr/local/bin/jxc-server
+USER 10001
+EXPOSE 3000
+CMD ["jxc-server"]

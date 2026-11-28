@@ -1,0 +1,115 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-jxc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-jxc}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  backup:
+    image: postgres:16-alpine
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-jxc}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-jxc}
+    volumes:
+      - backups:/backups
+    command:
+      - sh
+      - -c
+      - 'while true; do pg_dump "$$DATABASE_URL" -Fc -f "/backups/jxc-$$(date +%Y%m%d%H%M%S).dump"; sleep 86400; done'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.server
+    image: jxc-server:local
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-jxc}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-jxc}
+      RUN_MIGRATIONS: "true"
+      MIGRATE_ONLY: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.server
+    image: jxc-server:local
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-jxc}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-jxc}
+      DATABASE_MAX_CONNECTIONS: ${DATABASE_MAX_CONNECTIONS:-20}
+      RUN_MIGRATIONS: "false"
+      HOST: 0.0.0.0
+      PORT: 3000
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-https://jxc.example.com}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-12}
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?BOOTSTRAP_ADMIN_PASSWORD is required}
+      REDIS_URL: redis://redis:6379/0
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.web
+    image: jxc-web:local
+    depends_on:
+      - api
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    deploy:
+      replicas: 1
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  backups:

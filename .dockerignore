@@ -1,0 +1,11 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+target
+**/target
+**/node_modules
+docs
+tests
+*.log
