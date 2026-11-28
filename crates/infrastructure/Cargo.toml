@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+default = ["postgres", "redis"]
+postgres = ["sqlx/postgres"]
+sqlite = ["sqlx/sqlite"]
+redis = ["dep:redis"]
+
 [dependencies]
 jxc-domain = { path = "../domain" }
 jxc-contracts = { path = "../contracts" }
@@ -22,7 +28,7 @@ uuid.workspace = true
 argon2.workspace = true
 rand.workspace = true
 sha2.workspace = true
-redis.workspace = true
+redis = { workspace = true, optional = true }
 tokio.workspace = true
 
 [dev-dependencies]

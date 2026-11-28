@@ -5,7 +5,7 @@ use serde_json::Value;
 use jxc_domain::{
     DomainError, DomainEvent, Page, Pagination, Partner, PartnerId, Product, ProductId,
     PurchaseOrder, PurchaseOrderId, PurchaseOrderStatus, ReceiptLine, SalesOrder, SalesOrderId,
-    SalesOrderStatus, ShipmentLine, StockBalance, TenantId, Warehouse, WarehouseId,
+    SalesOrderStatus, ShipmentLine, StockBalance, TenantId, User, Warehouse, WarehouseId,
 };
 
 use crate::AppError;
@@ -14,6 +14,35 @@ use crate::AppError;
 pub trait PasswordHasher: Send + Sync {
     fn hash(&self, password: &str) -> Result<String, AppError>;
     fn verify(&self, password: &str, hash: &str) -> Result<bool, AppError>;
+}
+
+/// 数据库就绪检查端口；具体 SQL 由基础设施适配器实现。
+#[async_trait]
+pub trait DatabaseHealth: Send + Sync {
+    async fn ping(&self) -> Result<(), AppError>;
+}
+
+/// 数据库迁移端口；不同数据库使用各自的嵌入式迁移集。
+#[async_trait]
+pub trait Migrator: Send + Sync {
+    async fn migrate(&self) -> Result<(), AppError>;
+}
+
+/// 空库管理员初始化端口；由数据库适配器保证并发安全。
+#[async_trait]
+pub trait AdminBootstrap: Send + Sync {
+    async fn bootstrap_if_empty(
+        &self,
+        tenant_id: TenantId,
+        tenant_name: &str,
+        user: &User,
+    ) -> Result<(), AppError>;
+}
+
+/// 跨实例或进程内限流存储端口。
+#[async_trait]
+pub trait RateLimitStore: Send + Sync {
+    async fn increment(&self, key: &str, limit: u32) -> Result<bool, AppError>;
 }
 
 pub trait DocumentNumberGenerator: Send + Sync {

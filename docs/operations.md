@@ -4,11 +4,15 @@
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `DATABASE_URL` | 必填 | PostgreSQL 连接串 |
-| `DATABASE_MAX_CONNECTIONS` | 20 | 单实例连接池上限 |
+| `JXC_PROFILE` | `server` | `server` 或 `windows-single` |
+| `DATABASE_URL` | 服务端必填 | PostgreSQL 连接串；单机版不使用 |
+| `DATABASE_MAX_CONNECTIONS` | 20 / 4 | 服务端 / 单机默认连接池上限 |
+| `SQLITE_PATH` | `%LOCALAPPDATA%\JXC\jxc.db` | 单机 SQLite 文件路径 |
+| `WEB_MODE` | external / embedded | 服务端 / 单机默认值；embedded 需编译对应 feature |
+| `RATE_LIMIT_MODE` | local / redis | 有 `REDIS_URL` 时默认 redis；单机必须 local |
 | `RUN_MIGRATIONS` | true | 仅开发开启；生产 API 必须 false |
 | `MIGRATE_ONLY` | false | 执行迁移后退出，供 Compose migrate 服务使用 |
-| `HOST` / `PORT` | `0.0.0.0:3000` | 监听地址 |
+| `HOST` / `PORT` | 服务端 `0.0.0.0:3000` / 单机 `127.0.0.1:3000` | 监听地址 |
 | `FRONTEND_ORIGIN` | `http://127.0.0.1:8080` | 唯一允许的 CORS Origin |
 | `COOKIE_SECURE` | false | 生产 HTTPS 必须 true |
 | `SESSION_TTL_HOURS` | 12 | Session 有效期 |
@@ -24,11 +28,24 @@
 | 用途 | 支持环境 | 说明 |
 | --- | --- | --- |
 | 生产运行 | Linux x86_64 容器 | 推荐 Docker Engine + Compose；数据库、API、Web 均使用 Linux 镜像 |
+| 单机生产运行 | Windows 10/11 x86_64 原生进程 | SQLite + 内嵌 Web 单二进制，不需要容器 |
 | 原生开发 | Windows 10/11、Linux | 安装 Rust 1.94+（workspace 最低 1.94）、PostgreSQL 16+；Redis 7+ 可选 |
 | Windows 容器开发 | Windows 10/11 + Docker Desktop/WSL2 | 实际服务仍运行在 Linux 容器中 |
 | Windows 7 | 不支持 | Rust Edition 2024、Dioxus CLI、PostgreSQL 16、Redis 7 和 Docker Desktop 均无受支持组合 |
 
 当前生产 Compose 是**单机多容器基线**：PostgreSQL 持久化、Redis、每日备份、独立迁移、API/Web 多副本模板。它不包含 PostgreSQL 主备、跨可用区故障转移或备份异地容灾。普通 `docker compose` 会忽略 `deploy.replicas`；API 必须显式使用 `--scale api=2`，Web 本地验收保持一份以避免主机端口冲突。Web 双副本应使用 Swarm/Kubernetes 或前置负载均衡。数据库高可用需要另行引入托管 PostgreSQL、Patroni 等方案并重新验收。
+
+### 2.1 Windows 单机发布与运维
+
+1. 在受控构建机安装 Rust stable 1.94+、Dioxus CLI 0.7.10、`wasm-bindgen`、`esbuild` 与 `wasm-opt`。执行 `.\scripts\build-windows-single.ps1`。
+2. 对生成的 `target\release\jxc-server.exe` 做哈希记录和恶意代码扫描，只分发该 exe。首次运行会在 `SQLITE_PATH` 创建数据库和父目录。
+3. 设置 `JXC_PROFILE=windows-single`、`WEB_MODE=embedded`、`RATE_LIMIT_MODE=local` 和强 `BOOTSTRAP_ADMIN_PASSWORD`。启动后访问 `/health/ready` 与 `/`。
+4. 单机默认监听 `127.0.0.1:3000`。若需局域网访问，显式设置 `HOST`，用 Windows 防火墙限制来源，并在 Caddy/Nginx 终止 TLS；跨公网访问必须设置 `COOKIE_SECURE=true` 和 HTTPS `FRONTEND_ORIGIN`。
+5. SQLite 是唯一事实来源。升级前停止进程并复制 `.db`、`-wal`、`-shm`，或使用 SQLite 在线备份；恢复时先在隔离目录验证。不要把 SQLite 文件放在网络共享目录。
+6. 单机版只运行一个 API 进程，不配置 PostgreSQL、Redis 或多副本。`/health/ready` 只检查 SQLite；监控磁盘空间、数据库文件增长、备份时间和进程退出事件。
+7. 发布前执行 `.\scripts\smoke-windows-single.ps1 -Binary .\target\release\jxc-server.exe`，验证内嵌首页、SPA fallback、登录、权限和商品创建。
+
+`embedded-web` 的 Cargo 构建依赖已生成的 Dioxus release 产物。clean 后必须先构建 Web；可用 `JXC_WEB_DIST` 指向可信的预构建目录。
 
 ## 3. 部署流程
 
@@ -127,13 +144,20 @@ LIMIT 50 OFFSET 0;
 
 ## 8. 自动验收命令
 
+启用 `embedded-web` 的所有 features 检查前，必须先完成 Web release 构建：
+
 ```powershell
+Set-Location crates/web
+dx build --platform web --release --package jxc-web
+Set-Location ..\..
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
-Set-Location crates/web
-dx build --platform web --release
-Set-Location ..\..
+cargo check -p jxc-server
+cargo check -p jxc-server --no-default-features --features sqlite
+cargo check -p jxc-server --no-default-features --features sqlite,embedded-web
+.\scripts\build-windows-single.ps1
+.\scripts\smoke-windows-single.ps1 -Binary .\target\release\jxc-server.exe
 docker build -f docker/Dockerfile.server -t jxc-server:verify .
 docker build -f docker/Dockerfile.web -t jxc-web:verify .
 docker compose -f docker/compose.prod.yaml config --quiet

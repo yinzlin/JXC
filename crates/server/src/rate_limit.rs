@@ -12,13 +12,13 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use jxc_application::RateLimitStore;
 use jxc_contracts::ApiError;
-use jxc_infrastructure::RedisRateLimitStore;
 use tokio::sync::Semaphore;
 
 use crate::state::AppState;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 enum RequestKind {
     Login,
     Read,
@@ -57,50 +57,14 @@ struct Window {
     count: u32,
 }
 
-pub struct RateLimiter {
-    windows: Mutex<HashMap<(String, RequestKind), Window>>,
-    login: Arc<Semaphore>,
-    read: Arc<Semaphore>,
-    write: Arc<Semaphore>,
-    redis: Option<RedisRateLimitStore>,
+#[derive(Default)]
+pub struct LocalRateLimitStore {
+    windows: Mutex<HashMap<String, Window>>,
 }
 
-impl Default for RateLimiter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RateLimiter {
-    pub fn new() -> Self {
-        Self {
-            windows: Mutex::new(HashMap::new()),
-            login: Arc::new(Semaphore::new(RequestKind::Login.concurrency())),
-            read: Arc::new(Semaphore::new(RequestKind::Read.concurrency())),
-            write: Arc::new(Semaphore::new(RequestKind::Write.concurrency())),
-            redis: None,
-        }
-    }
-
-    pub fn with_redis(mut self, redis: Option<RedisRateLimitStore>) -> Self {
-        self.redis = redis;
-        self
-    }
-
-    async fn check(&self, client: &str, kind: RequestKind) -> bool {
-        if let Some(redis) = &self.redis {
-            let key = format!("jxc:rate_limit:{kind:?}:{client}");
-            match redis.increment(&key, kind.limit()).await {
-                Ok(allowed) => return allowed,
-                Err(error) => {
-                    tracing::warn!(%error, "Redis rate limit failed; falling back to local limit");
-                }
-            }
-        }
-        self.check_local(client, kind)
-    }
-
-    fn check_local(&self, client: &str, kind: RequestKind) -> bool {
+#[async_trait::async_trait]
+impl RateLimitStore for LocalRateLimitStore {
+    async fn increment(&self, key: &str, limit: u32) -> Result<bool, jxc_application::AppError> {
         let now = Instant::now();
         let mut windows = self
             .windows
@@ -111,7 +75,7 @@ impl RateLimiter {
                 now.duration_since(window.started_at) < Duration::from_secs(60)
             });
         }
-        let window = windows.entry((client.to_owned(), kind)).or_insert(Window {
+        let window = windows.entry(key.to_owned()).or_insert(Window {
             started_at: now,
             count: 0,
         });
@@ -119,16 +83,57 @@ impl RateLimiter {
             window.started_at = now;
             window.count = 0;
         }
-        if window.count >= kind.limit() {
-            return false;
+        if window.count >= limit {
+            return Ok(false);
         }
         window.count += 1;
-        true
+        Ok(true)
+    }
+}
+
+pub struct RateLimiter {
+    store: Arc<dyn RateLimitStore>,
+    fallback: Arc<LocalRateLimitStore>,
+    login: Arc<Semaphore>,
+    read: Arc<Semaphore>,
+    write: Arc<Semaphore>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RateLimiter {
+    pub fn new() -> Self {
+        let fallback = Arc::new(LocalRateLimitStore::default());
+        Self {
+            store: fallback.clone(),
+            fallback,
+            login: Arc::new(Semaphore::new(RequestKind::Login.concurrency())),
+            read: Arc::new(Semaphore::new(RequestKind::Read.concurrency())),
+            write: Arc::new(Semaphore::new(RequestKind::Write.concurrency())),
+        }
     }
 
-    #[cfg(test)]
-    fn permits(&self, client: &str, kind: RequestKind, count: u32) -> bool {
-        (0..count).all(|_| self.check_local(client, kind))
+    pub fn with_store(mut self, store: Arc<dyn RateLimitStore>) -> Self {
+        self.store = store;
+        self
+    }
+
+    async fn check(&self, client: &str, kind: RequestKind) -> bool {
+        let key = format!("jxc:rate_limit:{kind:?}:{client}");
+        match self.store.increment(&key, kind.limit()).await {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                tracing::warn!(%error, "rate limit store failed; falling back to local limit");
+                self.fallback
+                    .increment(&key, kind.limit())
+                    .await
+                    .unwrap_or(false)
+            }
+        }
     }
 
     fn semaphore(&self, kind: RequestKind) -> Arc<Semaphore> {
@@ -150,7 +155,7 @@ pub async fn rate_limit_middleware(
     if path == "/health/live" || path == "/health/ready" {
         return next.run(request).await;
     }
-    let kind = if path == "/api/auth/login" {
+    let kind = if matches!(path, "/api/auth/login" | "/auth/login") {
         RequestKind::Login
     } else if request.method() == axum::http::Method::GET {
         RequestKind::Read
@@ -188,14 +193,20 @@ fn limited_response(message: &str) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{RateLimiter, RequestKind};
+    use super::{LocalRateLimitStore, RateLimiter, RequestKind};
+    use jxc_application::RateLimitStore;
 
     #[tokio::test]
     async fn login_limit_is_enforced_per_client_and_kind() {
+        let store = LocalRateLimitStore::default();
+        for _ in 0..10 {
+            assert!(store.increment("login:127.0.0.1", 10).await.unwrap());
+        }
+        assert!(!store.increment("login:127.0.0.1", 10).await.unwrap());
+        assert!(store.increment("login:127.0.0.2", 10).await.unwrap());
+        assert!(store.increment("read:127.0.0.1", 10).await.unwrap());
+
         let limiter = RateLimiter::new();
-        assert!(limiter.permits("127.0.0.1", RequestKind::Login, 10));
-        assert!(!limiter.check("127.0.0.1", RequestKind::Login).await);
-        assert!(limiter.check("127.0.0.2", RequestKind::Login).await);
-        assert!(limiter.check("127.0.0.1", RequestKind::Read).await);
+        assert!(limiter.check("127.0.0.1", RequestKind::Login).await);
     }
 }

@@ -81,10 +81,7 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/inventory/movements", get(list_stock_movements))
         .route("/inventory/adjustments", post(adjust_stock));
 
-    Ok(Router::new()
-        .route("/health/live", get(health_live))
-        .route("/health/ready", get(health_ready))
-        .nest("/api", api)
+    let api = api
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -93,7 +90,13 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
-        ))
+        ));
+
+    Ok(Router::new()
+        .route("/health/live", get(health_live))
+        .route("/health/ready", get(health_ready))
+        .nest("/api", api)
+        .with_state(state)
         .layer(axum::middleware::from_fn(request_context_middleware))
         .layer(ConcurrencyLimitLayer::new(256))
         .layer(TimeoutLayer::with_status_code(

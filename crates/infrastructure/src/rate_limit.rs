@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use jxc_application::{AppError, RateLimitStore};
 use redis::aio::ConnectionManager;
 use tokio::sync::Semaphore;
 use tracing::warn;
@@ -60,5 +61,14 @@ impl RedisRateLimitStore {
             redis::RedisError::from((redis::ErrorKind::IoError, "Redis command timeout"))
         })??;
         Ok(count <= i64::from(limit))
+    }
+}
+
+#[async_trait::async_trait]
+impl RateLimitStore for RedisRateLimitStore {
+    async fn increment(&self, key: &str, limit: u32) -> Result<bool, AppError> {
+        RedisRateLimitStore::increment(self, key, limit)
+            .await
+            .map_err(|error| AppError::infrastructure(error.to_string()))
     }
 }

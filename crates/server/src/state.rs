@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use jxc_application::{
-    AuthService, InventoryService, MasterDataService, PurchaseService, SalesService,
+    AuthService, DatabaseHealth, InventoryService, MasterDataService, PurchaseService, SalesService,
 };
 use jxc_domain::{AuditLogRepository, SessionRepository};
 
@@ -16,7 +16,7 @@ pub struct AppState {
     pub inventory: Arc<InventoryService>,
     pub sessions: Arc<dyn SessionRepository>,
     pub audit_logs: Arc<dyn AuditLogRepository>,
-    pub pool: sqlx::PgPool,
+    pub database: Arc<dyn DatabaseHealth>,
     pub rate_limiter: Arc<RateLimiter>,
     pub cookie_secure: bool,
     pub session_ttl_seconds: i64,

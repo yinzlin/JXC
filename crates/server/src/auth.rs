@@ -53,36 +53,36 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    if path == "/api/auth/login" || path == "/health/live" || path == "/health/ready" {
-        if path == "/api/auth/login" {
-            let response = next.run(request).await;
-            let request_id = headers
-                .get("x-request-id")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default();
-            let detail = serde_json::json!({
-                "method": "POST",
-                "path": path,
-                "status": response.status().as_u16(),
-                "request_id": request_id,
-            });
-            if let Err(error) = state
-                .audit_logs
-                .append(
-                    AuditLogId::new(),
-                    None,
-                    None,
-                    "auth.login",
-                    "api",
-                    None,
-                    detail,
-                )
-                .await
-            {
-                tracing::warn!(%error, "failed to append login audit log");
-            }
-            return response;
+    if is_login_path(&path) {
+        let response = next.run(request).await;
+        let request_id = headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let detail = serde_json::json!({
+            "method": "POST",
+            "path": path,
+            "status": response.status().as_u16(),
+            "request_id": request_id,
+        });
+        if let Err(error) = state
+            .audit_logs
+            .append(
+                AuditLogId::new(),
+                None,
+                None,
+                "auth.login",
+                "api",
+                None,
+                detail,
+            )
+            .await
+        {
+            tracing::warn!(%error, "failed to append login audit log");
         }
+        return response;
+    }
+    if path == "/health/live" || path == "/health/ready" {
         return next.run(request).await;
     }
 
@@ -164,6 +164,10 @@ pub async fn auth_middleware(
     .await
 }
 
+fn is_login_path(path: &str) -> bool {
+    matches!(path, "/api/auth/login" | "/auth/login")
+}
+
 fn audit_object_id(path: &str) -> Option<String> {
     path.split('/')
         .find(|value| uuid::Uuid::parse_str(value).is_ok())
@@ -198,10 +202,7 @@ pub async fn health_live() -> impl IntoResponse {
 }
 
 pub async fn health_ready(State(state): State<AppState>) -> Response {
-    match sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.pool)
-        .await
-    {
+    match state.database.ping().await {
         Ok(_) => (
             StatusCode::OK,
             Json(serde_json::json!({ "status": "ready" })),
@@ -220,7 +221,14 @@ pub async fn health_ready(State(state): State<AppState>) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::audit_object_id;
+    use super::{audit_object_id, is_login_path};
+
+    #[test]
+    fn recognizes_login_inside_nested_api_router() {
+        assert!(is_login_path("/api/auth/login"));
+        assert!(is_login_path("/auth/login"));
+        assert!(!is_login_path("/api/auth/logout"));
+    }
 
     #[test]
     fn extracts_resource_id_from_action_path() {

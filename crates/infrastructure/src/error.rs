@@ -15,8 +15,8 @@ pub enum InfraError {
 }
 
 impl InfraError {
-    pub fn message(message: impl Into<String>) -> Self {
-        Self::Message(message.into())
+    pub fn message(message: impl std::fmt::Display) -> Self {
+        Self::Message(message.to_string())
     }
 }
 

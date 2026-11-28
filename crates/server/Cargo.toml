@@ -5,12 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
+build = "build.rs"
+
+[features]
+default = ["postgres", "redis"]
+postgres = ["jxc-infrastructure/postgres"]
+sqlite = ["jxc-infrastructure/sqlite"]
+redis = ["jxc-infrastructure/redis"]
+embedded-web = []
 
 [dependencies]
 jxc-domain = { path = "../domain" }
 jxc-contracts = { path = "../contracts" }
 jxc-application = { path = "../application" }
-jxc-infrastructure = { path = "../infrastructure" }
+jxc-infrastructure = { path = "../infrastructure", default-features = false }
 jxc-sample-industry = { path = "../../extensions/sample-industry" }
 anyhow.workspace = true
 async-trait.workspace = true

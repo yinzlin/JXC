@@ -177,3 +177,39 @@ CI 在 Ubuntu 环境执行格式、Clippy、工作区测试、真实 PostgreSQL 
 - `jxc-web:verify`：`sha256:0013e93971af5ac43eb31a71f361ac2070e0a11c8ae528709ce46724c85541f5`
 
 生产 Compose 为单机多容器基线，不等于 PostgreSQL 主备或跨可用区高可用；该边界已在 `docs/operations.md` 明确。Outbox 为至少一次投递，具有外部副作用的行业处理器必须按稳定事件 ID 自行幂等。上述边界不构成未完成项，但上线前仍应按实际业务 SLA 补充监控、告警、异地备份和数据库高可用方案。
+
+## 8. 六边形双形态演进验收
+
+本节记录 PostgreSQL 服务端与 SQLite Windows 单机双形态演进的增量证据，不覆盖或改写第 7 节的历史首版验收记录。
+
+### 8.1 实现结论
+
+- 应用层新增 `DatabaseHealth`、`Migrator`、`AdminBootstrap`、`RateLimitStore` 端口；服务端通过 `composition.rs` 统一组装 PostgreSQL/SQLite、Redis/本地限流和内嵌/外部 Web。
+- PostgreSQL 保留为服务端事实来源；SQLite 使用独立迁移、仓储、写适配器、管理员初始化、健康检查和 Outbox 实现。
+- Windows 单机版通过 `sqlite,embedded-web` features 构建；Dioxus release 资源由 `build.rs` 嵌入，运行时由 Axum 提供静态资源与 SPA fallback。
+- 增加 `scripts/build-windows-single.ps1` 与 `scripts/smoke-windows-single.ps1`；CI 增加 Windows 单二进制构建、冒烟测试和 artifact 上传。
+
+### 8.2 本轮直接证据
+
+| 项目 | 命令/环境 | 结果 |
+| --- | --- | --- |
+| 格式 | Windows，`cargo fmt --all -- --check` | 退出码 0 |
+| 严格 Clippy | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 退出码 0 |
+| 工作区测试 | `cargo test --workspace` | 退出码 0；18 个默认测试通过，2 个 PostgreSQL 测试按设计忽略 |
+| SQLite 集成 | `cargo test -p jxc-infrastructure --no-default-features --features sqlite --test sqlite` | 退出码 0；迁移、幂等初始化、登录/Session、租户隔离、约束、库存、Outbox、append-only 台账通过 |
+| 服务端编译 | `cargo check -p jxc-server` | 退出码 0；默认 PostgreSQL + Redis features |
+| SQLite 编译 | `cargo check -p jxc-server --no-default-features --features sqlite` | 退出码 0，无警告 |
+| 内嵌 Web 编译 | `cargo check -p jxc-server --no-default-features --features sqlite,embedded-web` | 退出码 0 |
+| Dioxus 生产构建 | `dx build --platform web --release --package jxc-web` | 退出码 0；HTML、JS、WASM 生成 |
+| Windows 单二进制 | `scripts/build-windows-single.ps1` | 退出码 0；生成 `target/release/jxc-server.exe`，大小 10,740,224 字节 |
+| 单二进制冒烟 | `scripts/smoke-windows-single.ps1 -Binary target/release/jxc-server.exe` | 退出码 0；SQLite ready、内嵌首页、SPA fallback、登录、权限、商品创建通过 |
+| 工作区完整性 | `git diff --check` | 退出码 0；仅有 Git 的 LF/CRLF 提示 |
+
+最终单二进制 SHA-256：`543b6d5818aea1aed1f284534b3ddc665a1c2d85fcef1e84af9cccb0d2759d0c`。该哈希对应本轮最后一次构建，后续任何源码或 Web 资源变更都必须重新构建并更新证据。
+
+### 8.3 本轮未执行项与边界
+
+- 本轮 Windows 环境没有可用的 Docker daemon、`psql` 或 `pg_isready`，因此未重新执行 PostgreSQL 真实数据库集成测试、Compose、镜像和 k6；这些项目沿用第 7 节历史证据，CI 已继续保留真实 PostgreSQL 集成测试。
+- 未执行浏览器人工交互验收；本轮验证了内嵌 HTML/SPA 路由和真实 API 冒烟，不等同于完整 WASM 浏览器业务闭环。
+- SQLite 单机版仅支持单进程使用，不具备 PostgreSQL 多副本、主备或跨可用区高可用能力。
+- 本轮未提交 Git；所有变更保留在工作区，提交由用户决定。
