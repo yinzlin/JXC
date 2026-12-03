@@ -1,0 +1,706 @@
+use std::sync::Arc;
+
+use jxc_application::{
+    ActorContext, CatalogService, DefaultDocumentNumberGenerator, DefaultPriceStrategy,
+    DocumentNumberGenerator, InventoryService, MasterDataService, PriceStrategy, PurchaseService,
+    SalesService,
+};
+use jxc_contracts::*;
+use jxc_domain::{Page, Pagination, PartnerKind, Product, ProductId, Role, TenantId};
+use jxc_infrastructure::{
+    PgCatalogWriter, PgInventoryWriter, PgMasterDataWriter, PgPurchaseOrderWriter, PgRepositories,
+    PgSalesOrderWriter,
+};
+use rust_decimal::Decimal;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+fn database_url() -> String {
+    let url = std::env::var("JXC_INFRA_TEST_DATABASE_URL")
+        .expect("JXC_INFRA_TEST_DATABASE_URL 必须指向专用测试库（数据库名应以 _test 结尾）");
+    assert!(url.contains("_test"), "拒绝在非测试数据库执行重置");
+    url
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn migrations_tenant_isolation_constraints_and_append_only_ledger() {
+    let url = database_url();
+    let pool = PgPool::connect(&url).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let migrator = sqlx::migrate!("../../migrations");
+    migrator.run(&pool).await.unwrap();
+    migrator.run(&pool).await.unwrap();
+
+    let tenant_a = TenantId::new();
+    let tenant_b = TenantId::new();
+    sqlx::query("INSERT INTO tenants (id, name) VALUES ($1, 'A'), ($2, 'B')")
+        .bind(tenant_a.as_uuid())
+        .bind(tenant_b.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let repositories = PgRepositories::new(pool.clone());
+    let products = repositories.product_repository();
+    let product = Product::new(
+        tenant_a,
+        "SKU-ISO".into(),
+        "租户隔离商品".into(),
+        None,
+        "件".into(),
+    )
+    .unwrap();
+    products.create(&product).await.unwrap();
+
+    assert!(products.find(tenant_a, product.id).await.unwrap().is_some());
+    assert!(products.find(tenant_b, product.id).await.unwrap().is_none());
+    let page: Page<Product> = products
+        .list(
+            tenant_b,
+            None,
+            Pagination {
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(page.items.is_empty());
+
+    let duplicate = Product::new(
+        tenant_a,
+        "SKU-ISO".into(),
+        "重复 SKU".into(),
+        None,
+        "件".into(),
+    )
+    .unwrap();
+    assert!(products.create(&duplicate).await.is_err());
+
+    let other_tenant_duplicate = Product::new(
+        tenant_b,
+        "SKU-ISO".into(),
+        "另一租户同名 SKU".into(),
+        None,
+        "件".into(),
+    )
+    .unwrap();
+    products.create(&other_tenant_duplicate).await.unwrap();
+
+    let warehouse =
+        jxc_domain::Warehouse::new(tenant_a, "WH-ISO".into(), "隔离仓库".into(), None).unwrap();
+    repositories
+        .warehouse_repository()
+        .create(&warehouse)
+        .await
+        .unwrap();
+    let partner = jxc_domain::Partner::new(
+        tenant_a,
+        PartnerKind::Supplier,
+        "SUP-ISO".into(),
+        "隔离供应商".into(),
+        None,
+        None,
+    )
+    .unwrap();
+    repositories
+        .partner_repository()
+        .create(&partner)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        r#"INSERT INTO stock_movements
+           (id, tenant_id, warehouse_id, product_id, movement_type, quantity,
+            balance_after, reference_type, reference_id)
+           VALUES ($1,$2,$3,$4,'adjustment_in',1,1,'test',$5)"#,
+    )
+    .bind(jxc_domain::StockMovementId::new().as_uuid())
+    .bind(tenant_a.as_uuid())
+    .bind(warehouse.id.as_uuid())
+    .bind(product.id.as_uuid())
+    .bind(product.id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let update = sqlx::query("UPDATE stock_movements SET note='mutated'")
+        .execute(&pool)
+        .await;
+    assert!(update.is_err(), "库存台账必须禁止更新");
+    let delete = sqlx::query("DELETE FROM stock_movements")
+        .execute(&pool)
+        .await;
+    assert!(delete.is_err(), "库存台账必须禁止删除");
+
+    let same_sku_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM products WHERE tenant_id=$1 AND sku='SKU-ISO'")
+            .bind(tenant_a.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(same_sku_count, 1);
+    assert_ne!(product.id, ProductId::new());
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn postgres_ordered_alias_migration_preserves_history_and_drops_legacy_tables() {
+    let url = database_url();
+    let pool = PgPool::connect(&url).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let migrator = sqlx::migrate!("../../migrations");
+    migrator.run_to(10, &pool).await.unwrap();
+
+    let tenant_id = TenantId::new();
+    let user_id = jxc_domain::UserId::new();
+    sqlx::query("INSERT INTO tenants (id, name) VALUES ($1, '有序别名迁移租户')")
+        .bind(tenant_id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, username, password_hash, display_name, role, active) VALUES ($1,$2,'admin','unused','管理员','admin',TRUE)",
+    )
+    .bind(user_id.as_uuid())
+    .bind(tenant_id.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let product_id = uuid::Uuid::new_v4();
+    let partner_id = uuid::Uuid::new_v4();
+    let warehouse_id = uuid::Uuid::new_v4();
+    let manual_id = uuid::Uuid::new_v4();
+    let history_ids = [
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+    ];
+    let mut setup = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO product_units (id, tenant_id, product_id, name, is_base) VALUES ($1,$2,$1,'个',TRUE)",
+    )
+    .bind(product_id)
+    .bind(tenant_id.as_uuid())
+    .execute(&mut *setup)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO products (id, tenant_id, sku, name, unit, base_unit_id) VALUES ($1,$2,'MIG-SKU','当前商品','个',$1)",
+    )
+    .bind(product_id)
+    .bind(tenant_id.as_uuid())
+    .execute(&mut *setup)
+    .await
+    .unwrap();
+    setup.commit().await.unwrap();
+    sqlx::query(
+        "INSERT INTO partners (id, tenant_id, kind, code, name, is_supplier) VALUES ($1,$2,'supplier','MIG-P','当前供应商',TRUE)",
+    )
+    .bind(partner_id)
+    .bind(tenant_id.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO warehouses (id, tenant_id, code, name) VALUES ($1,$2,'MIG-W','当前仓库')",
+    )
+    .bind(warehouse_id)
+    .bind(tenant_id.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO product_aliases (id, tenant_id, owner_id, name, created_at, updated_at) VALUES ($1,$2,$3,'手工别名','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+    )
+    .bind(manual_id)
+    .bind(tenant_id.as_uuid())
+    .bind(product_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (index, id) in history_ids.iter().enumerate() {
+        let old_name = if index == 1 {
+            "中间名称"
+        } else {
+            "旧商品"
+        };
+        let changed_at = format!("2026-01-0{}T00:00:00Z", index + 2);
+        sqlx::query(
+            "INSERT INTO product_name_history (id, tenant_id, owner_id, old_name, changed_at, changed_by, reason) VALUES ($1,$2,$3,$4,$5,$6,'迁移原因')",
+        )
+        .bind(id)
+        .bind(tenant_id.as_uuid())
+        .bind(product_id)
+        .bind(old_name)
+        .bind(changed_at)
+        .bind(user_id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let partner_history_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO partner_name_history (id, tenant_id, owner_id, old_name, changed_at) VALUES ($1,$2,$3,'旧供应商','2026-01-02T00:00:00Z')",
+    )
+    .bind(partner_history_id)
+    .bind(tenant_id.as_uuid())
+    .bind(partner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let warehouse_history_id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO warehouse_name_history (id, tenant_id, owner_id, old_name, changed_at) VALUES ($1,$2,$3,'旧仓库','2026-01-02T00:00:00Z')",
+    )
+    .bind(warehouse_history_id)
+    .bind(tenant_id.as_uuid())
+    .bind(warehouse_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    migrator.run(&pool).await.unwrap();
+    migrator.run(&pool).await.unwrap();
+
+    type MigratedAlias = (
+        Uuid,
+        String,
+        i32,
+        String,
+        Option<Uuid>,
+        Option<String>,
+        bool,
+    );
+    let rows: Vec<MigratedAlias> = sqlx::query_as(
+        "SELECT id, name, sort_order, source, changed_by, reason, historical_changed_at IS NOT NULL FROM product_aliases ORDER BY sort_order",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(
+        rows[0],
+        (
+            manual_id,
+            "手工别名".into(),
+            1,
+            "manual".into(),
+            None,
+            None,
+            false
+        )
+    );
+    assert_eq!(rows[1].0, history_ids[0]);
+    assert_eq!(rows[1].1, "旧商品");
+    assert_eq!(rows[1].2, 2);
+    assert_eq!(rows[1].3, "rename");
+    assert_eq!(rows[1].4, Some(user_id.as_uuid()));
+    assert_eq!(rows[1].5.as_deref(), Some("迁移原因"));
+    assert!(rows[1].6);
+    assert_eq!(rows[3].1, "旧商品");
+    assert_eq!(rows[3].2, 4);
+
+    let legacy_tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('product_name_history','partner_name_history','warehouse_name_history')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy_tables, 0);
+    let partner_alias: (Uuid, String, i32) =
+        sqlx::query_as("SELECT id, name, sort_order FROM partner_aliases")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(partner_alias, (partner_history_id, "旧供应商".into(), 1));
+    let warehouse_alias: (Uuid, String, i32) =
+        sqlx::query_as("SELECT id, name, sort_order FROM warehouse_aliases")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(warehouse_alias, (warehouse_history_id, "旧仓库".into(), 1));
+    assert!(
+        sqlx::query("UPDATE product_aliases SET name='篡改' WHERE id=$1")
+            .bind(history_ids[0])
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM product_aliases WHERE id=$1")
+            .bind(history_ids[0])
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn postgres_idempotency_replay_matrix_preserves_entities_and_side_effects() {
+    let url = database_url();
+    let pool = PgPool::connect(&url).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
+
+    let tenant_id = TenantId::new();
+    let user_id = jxc_domain::UserId::new();
+    sqlx::query("INSERT INTO tenants (id, name) VALUES ($1, '幂等验收租户')")
+        .bind(tenant_id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id, tenant_id, username, password_hash, display_name, role, active) VALUES ($1,$2,'admin','unused','管理员','admin',true)",
+    )
+    .bind(user_id.as_uuid())
+    .bind(tenant_id.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let actor = ActorContext {
+        user_id,
+        tenant_id,
+        role: Role::Admin,
+    };
+    let repositories = PgRepositories::new(pool.clone());
+    let products = repositories.product_repository();
+    let warehouses = repositories.warehouse_repository();
+    let partners = repositories.partner_repository();
+    let catalog_repository = repositories.catalog_repository();
+    let master_data = MasterDataService::new(
+        products.clone(),
+        warehouses.clone(),
+        partners.clone(),
+        catalog_repository.clone(),
+        Arc::new(PgMasterDataWriter::new(pool.clone())),
+    );
+    let catalog = CatalogService::new(
+        catalog_repository.clone(),
+        Arc::new(PgCatalogWriter::new(pool.clone())),
+        products.clone(),
+        partners.clone(),
+        warehouses.clone(),
+    );
+    let numbers: Arc<dyn DocumentNumberGenerator> = Arc::new(DefaultDocumentNumberGenerator);
+    let pricing: Arc<dyn PriceStrategy> = Arc::new(DefaultPriceStrategy);
+    let purchase = PurchaseService::new(
+        repositories.purchase_order_repository(),
+        partners.clone(),
+        warehouses.clone(),
+        products.clone(),
+        Arc::new(PgPurchaseOrderWriter::new(pool.clone())),
+        numbers.clone(),
+        pricing.clone(),
+        catalog_repository.clone(),
+    );
+    let sales = SalesService::new(
+        repositories.sales_order_repository(),
+        partners.clone(),
+        warehouses.clone(),
+        products.clone(),
+        Arc::new(PgSalesOrderWriter::new(pool.clone())),
+        numbers,
+        pricing,
+        catalog_repository.clone(),
+    );
+    let inventory = InventoryService::new(
+        repositories.stock_repository(),
+        Arc::new(PgInventoryWriter::new(pool.clone())),
+    );
+
+    let category_request = CreateCategoryRequest {
+        kind: "product".into(),
+        parent_id: None,
+        code: "REPLAY".into(),
+        name: "幂等分类".into(),
+        sort_order: 0,
+    };
+    let (category, category_replay) = tokio::join!(
+        catalog.create_category(actor, category_request.clone(), "category-create-replay"),
+        catalog.create_category(actor, category_request, "category-create-replay")
+    );
+    let category = category.unwrap();
+    let category_replay = category_replay.unwrap();
+    assert_eq!(category.id, category_replay.id);
+
+    let product_request = CreateProductRequest {
+        sku: "REPLAY-SKU".into(),
+        name: "幂等商品".into(),
+        specification: None,
+        unit: "件".into(),
+
+        category_id: Some(category.id),
+        attributes: Default::default(),
+        image_url: None,
+    };
+    let (product, product_replay) = tokio::join!(
+        master_data.create_product(actor, product_request.clone(), "product-create-replay"),
+        master_data.create_product(actor, product_request, "product-create-replay")
+    );
+    let product = product.unwrap();
+    let product_replay = product_replay.unwrap();
+    assert_eq!(product.id, product_replay.id);
+
+    let partner = master_data
+        .create_partner(
+            actor,
+            CreatePartnerRequest {
+                kind: "supplier".into(),
+                roles: Some(vec!["supplier".into(), "customer".into()]),
+                category_id: None,
+                code: "REPLAY-P".into(),
+                name: "幂等往来单位".into(),
+                contact_name: None,
+                phone: None,
+                attributes: Default::default(),
+            },
+            "partner-create-replay",
+        )
+        .await
+        .unwrap();
+    let warehouse = master_data
+        .create_warehouse(
+            actor,
+            CreateWarehouseRequest {
+                code: "REPLAY-W".into(),
+                name: "幂等仓库".into(),
+                address: None,
+                category_id: None,
+                attributes: Default::default(),
+            },
+            "warehouse-create-replay",
+        )
+        .await
+        .unwrap();
+
+    let purchase_request = CreatePurchaseOrderRequest {
+        supplier_id: partner.id,
+        warehouse_id: warehouse.id,
+        lines: vec![OrderLineRequest {
+            product_id: product.id,
+            quantity: Decimal::from(2),
+            unit_price: Decimal::from(10),
+            unit_id: None,
+        }],
+    };
+    let purchase_order = purchase
+        .create(actor, purchase_request.clone(), "purchase-create-replay")
+        .await
+        .unwrap();
+    let purchase_replay = purchase
+        .create(actor, purchase_request, "purchase-create-replay")
+        .await
+        .unwrap();
+    assert_eq!(purchase_order.id, purchase_replay.id);
+    let submitted = purchase
+        .submit(actor, purchase_order.id.into(), "purchase-submit-replay")
+        .await
+        .unwrap();
+    let submitted_replay = purchase
+        .submit(actor, purchase_order.id.into(), "purchase-submit-replay")
+        .await
+        .unwrap();
+    assert_eq!(submitted.status, submitted_replay.status);
+    let receipt_request = ReceivePurchaseRequest {
+        lines: vec![ReceiptLineRequest {
+            line_id: purchase_order.lines[0].id,
+            quantity: Decimal::from(1),
+        }],
+    };
+    let received = purchase
+        .receive(
+            actor,
+            purchase_order.id.into(),
+            receipt_request.clone(),
+            "purchase-receive-replay",
+        )
+        .await
+        .unwrap();
+    let received_replay = purchase
+        .receive(
+            actor,
+            purchase_order.id.into(),
+            receipt_request,
+            "purchase-receive-replay",
+        )
+        .await
+        .unwrap();
+    assert_eq!(received.lines[0].received_quantity, Decimal::from(1));
+    assert_eq!(received_replay.lines[0].received_quantity, Decimal::from(1));
+
+    let sales_request = CreateSalesOrderRequest {
+        customer_id: partner.id,
+        warehouse_id: warehouse.id,
+        lines: vec![OrderLineRequest {
+            product_id: product.id,
+            quantity: Decimal::from(1),
+            unit_price: Decimal::from(10),
+            unit_id: None,
+        }],
+    };
+    let sales_order = sales
+        .create(actor, sales_request.clone(), "sales-create-replay")
+        .await
+        .unwrap();
+    let sales_replay = sales
+        .create(actor, sales_request, "sales-create-replay")
+        .await
+        .unwrap();
+    assert_eq!(sales_order.id, sales_replay.id);
+    let submitted = sales
+        .submit(actor, sales_order.id.into(), "sales-submit-replay")
+        .await
+        .unwrap();
+    let submitted_replay = sales
+        .submit(actor, sales_order.id.into(), "sales-submit-replay")
+        .await
+        .unwrap();
+    assert_eq!(submitted.status, submitted_replay.status);
+    let shipment_request = ShipSalesRequest {
+        lines: vec![ShipmentLineRequest {
+            line_id: sales_order.lines[0].id,
+            quantity: Decimal::from(1),
+        }],
+    };
+    let shipped = sales
+        .ship(
+            actor,
+            sales_order.id.into(),
+            shipment_request.clone(),
+            "sales-ship-replay",
+        )
+        .await
+        .unwrap();
+    let shipped_replay = sales
+        .ship(
+            actor,
+            sales_order.id.into(),
+            shipment_request,
+            "sales-ship-replay",
+        )
+        .await
+        .unwrap();
+    assert_eq!(shipped.lines[0].shipped_quantity, Decimal::from(1));
+    assert_eq!(shipped_replay.lines[0].shipped_quantity, Decimal::from(1));
+
+    let adjustment_request = AdjustStockRequest {
+        warehouse_id: warehouse.id,
+        product_id: product.id,
+        quantity: Decimal::from(3),
+        unit_id: None,
+        note: Some("幂等调整".into()),
+    };
+    let adjusted = inventory
+        .adjust(actor, adjustment_request.clone(), "stock-adjust-replay")
+        .await
+        .unwrap();
+    let adjusted_replay = inventory
+        .adjust(actor, adjustment_request, "stock-adjust-replay")
+        .await
+        .unwrap();
+    assert_eq!(adjusted.quantity, adjusted_replay.quantity);
+
+    let cancel_purchase = purchase
+        .create(
+            actor,
+            CreatePurchaseOrderRequest {
+                supplier_id: partner.id,
+                warehouse_id: warehouse.id,
+                lines: vec![OrderLineRequest {
+                    product_id: product.id,
+                    quantity: Decimal::from(1),
+                    unit_price: Decimal::from(10),
+                    unit_id: None,
+                }],
+            },
+            "purchase-create-cancel-replay",
+        )
+        .await
+        .unwrap();
+    let cancelled = purchase
+        .cancel(actor, cancel_purchase.id.into(), "purchase-cancel-replay")
+        .await
+        .unwrap();
+    let cancelled_replay = purchase
+        .cancel(actor, cancel_purchase.id.into(), "purchase-cancel-replay")
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, cancelled_replay.status);
+
+    let cancel_sales = sales
+        .create(
+            actor,
+            CreateSalesOrderRequest {
+                customer_id: partner.id,
+                warehouse_id: warehouse.id,
+                lines: vec![OrderLineRequest {
+                    product_id: product.id,
+                    quantity: Decimal::from(1),
+                    unit_price: Decimal::from(10),
+                    unit_id: None,
+                }],
+            },
+            "sales-create-cancel-replay",
+        )
+        .await
+        .unwrap();
+    let cancelled = sales
+        .cancel(actor, cancel_sales.id.into(), "sales-cancel-replay")
+        .await
+        .unwrap();
+    let cancelled_replay = sales
+        .cancel(actor, cancel_sales.id.into(), "sales-cancel-replay")
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, cancelled_replay.status);
+
+    let movement_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements WHERE tenant_id=$1")
+            .bind(tenant_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(movement_count, 3);
+    let purchase_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM purchase_orders WHERE tenant_id=$1")
+            .bind(tenant_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(purchase_count, 2);
+    let sales_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sales_orders WHERE tenant_id=$1")
+            .bind(tenant_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sales_count, 2);
+    pool.close().await;
+}

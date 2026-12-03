@@ -1,0 +1,75 @@
+{
+  "target_tenant_id": "00000000-0000-0000-0000-000000000002",
+  "mode": "merge",
+  "categories": [
+    { "kind": "product", "code": "drink", "name": "饮料", "sort_order": 1 },
+    { "kind": "product", "code": "food", "name": "食品", "sort_order": 2 },
+    { "kind": "warehouse", "code": "wh-main", "name": "主仓库", "sort_order": 1 },
+    { "kind": "partner", "code": "food-suppliers", "name": "食品供应商", "sort_order": 1 }
+  ],
+  "warehouses": [
+    { "code": "WH-01", "name": "北京主仓库", "address": "北京市朝阳区xxx" },
+    { "code": "WH-02", "name": "上海分仓", "address": "上海市浦东新区xxx", "category_code": "wh-main" }
+  ],
+  "partners": [
+    { "kind": "supplier", "code": "SUP-001", "name": "农夫山泉有限公司", "contact_name": "张经理", "phone": "13800001111" },
+    { "kind": "supplier", "code": "SUP-002", "name": "海天酱油厂", "contact_name": "李总" },
+    { "kind": "customer", "code": "CUST-001", "name": "华联超市连锁", "contact_name": "王店长", "phone": "13900002222" },
+    { "kind": "customer", "code": "CUST-002", "name": "永辉超市", "contact_name": "赵采购" }
+  ],
+  "products": [
+    { "sku": "10000001", "name": "农夫山泉550ml矿泉水", "unit": "瓶", "category_code": "drink", "purchase_allowed": true, "sales_allowed": true, "track_inventory": true },
+    { "sku": "10000002", "name": "农夫山泉4L桶装水", "unit": "桶", "category_code": "drink", "purchase_allowed": true, "sales_allowed": true, "track_inventory": true },
+    { "sku": "10000003", "name": "海天500ml生抽", "unit": "瓶", "category_code": "food", "purchase_allowed": true, "sales_allowed": true, "track_inventory": true },
+    { "sku": "10000004", "name": "海天800ml老抽", "unit": "瓶", "category_code": "food", "purchase_allowed": true, "sales_allowed": true, "track_inventory": true }
+  ],
+  "purchase_orders": [
+    {
+      "order_no": "PO-2026-00001",
+      "supplier_code": "SUP-001",
+      "warehouse_code": "WH-01",
+      "status": "completed",
+      "lines": [
+        { "product_sku": "10000001", "quantity": "500", "received_quantity": "500", "unit_price": "1.20" },
+        { "product_sku": "10000002", "quantity": "100", "received_quantity": "100", "unit_price": "8.50" }
+      ],
+      "created_at": "2026-10-15T09:30:00Z"
+    },
+    {
+      "order_no": "PO-2026-00002",
+      "supplier_code": "SUP-002",
+      "warehouse_code": "WH-01",
+      "status": "submitted",
+      "lines": [
+        { "product_sku": "10000003", "quantity": "200", "received_quantity": "0", "unit_price": "6.80" },
+        { "product_sku": "10000004", "quantity": "150", "received_quantity": "0", "unit_price": "9.20" }
+      ],
+      "created_at": "2026-11-01T14:00:00Z"
+    }
+  ],
+  "sales_orders": [
+    {
+      "order_no": "SO-2026-00001",
+      "customer_code": "CUST-001",
+      "warehouse_code": "WH-01",
+      "status": "completed",
+      "lines": [
+        { "product_sku": "10000001", "quantity": "200", "shipped_quantity": "200", "unit_price": "2.00" },
+        { "product_sku": "10000002", "quantity": "50", "shipped_quantity": "50", "unit_price": "15.00" }
+      ],
+      "created_at": "2026-10-20T10:15:00Z"
+    }
+  ],
+  "stock_balances": [
+    { "warehouse_code": "WH-01", "product_sku": "10000001", "quantity": "300" },
+    { "warehouse_code": "WH-01", "product_sku": "10000002", "quantity": "50" },
+    { "warehouse_code": "WH-01", "product_sku": "10000003", "quantity": "200" },
+    { "warehouse_code": "WH-01", "product_sku": "10000004", "quantity": "150" }
+  ],
+  "stock_movements": [
+    { "warehouse_code": "WH-01", "product_sku": "10000001", "movement_type": "purchase_receipt", "quantity": "500", "balance_after": "500", "reference_type": "purchase_order", "reference_no": "PO-2026-00001", "created_at": "2026-10-15T11:00:00Z" },
+    { "warehouse_code": "WH-01", "product_sku": "10000001", "movement_type": "sales_shipment", "quantity": "200", "balance_after": "300", "reference_type": "sales_order", "reference_no": "SO-2026-00001", "created_at": "2026-10-20T11:00:00Z" },
+    { "warehouse_code": "WH-01", "product_sku": "10000002", "movement_type": "purchase_receipt", "quantity": "100", "balance_after": "100", "reference_type": "purchase_order", "reference_no": "PO-2026-00001", "created_at": "2026-10-15T11:05:00Z" },
+    { "warehouse_code": "WH-01", "product_sku": "10000002", "movement_type": "sales_shipment", "quantity": "50", "balance_after": "50", "reference_type": "sales_order", "reference_no": "SO-2026-00001", "created_at": "2026-10-20T11:05:00Z" }
+  ]
+}

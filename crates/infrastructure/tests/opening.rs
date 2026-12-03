@@ -1,0 +1,519 @@
+#[cfg(feature = "sqlite")]
+mod sqlite {
+    use std::collections::BTreeSet;
+
+    use jxc_application::{Migrator, OpeningWritePort};
+    use jxc_domain::*;
+    use jxc_infrastructure::{SqliteMigrator, SqliteOpeningWriter, SqliteRepositories};
+    use rust_decimal::Decimal;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    struct Fixture {
+        pool: sqlx::SqlitePool,
+        tenant_id: TenantId,
+        user_id: UserId,
+        product: Product,
+        warehouse: Warehouse,
+        partner: Partner,
+    }
+
+    async fn fixture() -> Fixture {
+        let options = SqliteConnectOptions::new()
+            .in_memory(true)
+            .foreign_keys(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        SqliteMigrator(pool.clone()).migrate().await.unwrap();
+
+        let tenant_id = TenantId::new();
+        let user_id = UserId::new();
+        sqlx::query("INSERT INTO tenants (id, name) VALUES (?1, '期初测试租户')")
+            .bind(tenant_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, role, active, created_at, updated_at) VALUES (?1,?2,'admin','unused','管理员','admin',1,datetime('now'),datetime('now'))",
+        )
+        .bind(user_id.to_string())
+        .bind(tenant_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let repositories = SqliteRepositories::new(pool.clone());
+        let product = Product::new(
+            tenant_id,
+            "OPENING-SKU".into(),
+            "期初商品".into(),
+            None,
+            "件".into(),
+        )
+        .unwrap();
+        repositories
+            .product_repository()
+            .create(&product)
+            .await
+            .unwrap();
+        let warehouse =
+            Warehouse::new(tenant_id, "OPENING-WH".into(), "期初仓库".into(), None).unwrap();
+        repositories
+            .warehouse_repository()
+            .create(&warehouse)
+            .await
+            .unwrap();
+        let partner = Partner::new_with_roles_and_category(
+            tenant_id,
+            BTreeSet::from([PartnerRole::Customer, PartnerRole::Supplier]),
+            "OPENING-P".into(),
+            "期初往来单位".into(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        repositories
+            .partner_repository()
+            .create(&partner)
+            .await
+            .unwrap();
+
+        Fixture {
+            pool,
+            tenant_id,
+            user_id,
+            product,
+            warehouse,
+            partner,
+        }
+    }
+
+    fn initialization(fixture: &Fixture) -> OpeningInitialization {
+        OpeningInitialization::new(
+            fixture.tenant_id,
+            chrono::Utc::now().date_naive(),
+            fixture.user_id,
+            Some("上线初始化".into()),
+            vec![
+                OpeningStockLine::new(
+                    fixture.warehouse.id,
+                    fixture.product.id,
+                    Decimal::new(125, 1),
+                    Decimal::new(240, 2),
+                    Some("期初结存".into()),
+                )
+                .unwrap(),
+            ],
+            vec![
+                OpeningBalanceLine::new(
+                    OpeningBalanceKind::Receivable,
+                    fixture.partner.id,
+                    Decimal::from(1000),
+                    None,
+                )
+                .unwrap(),
+                OpeningBalanceLine::new(
+                    OpeningBalanceKind::Payable,
+                    fixture.partner.id,
+                    Decimal::from(800),
+                    None,
+                )
+                .unwrap(),
+                OpeningBalanceLine::new(
+                    OpeningBalanceKind::CustomerAdvance,
+                    fixture.partner.id,
+                    Decimal::from(100),
+                    None,
+                )
+                .unwrap(),
+                OpeningBalanceLine::new(
+                    OpeningBalanceKind::SupplierAdvance,
+                    fixture.partner.id,
+                    Decimal::from(50),
+                    None,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn opening_initialization_persists_stock_and_replays_saved_aggregate() {
+        let fixture = fixture().await;
+        let writer = SqliteOpeningWriter::new(fixture.pool.clone());
+        let repositories = SqliteRepositories::new(fixture.pool.clone());
+        let request = initialization(&fixture);
+        let saved = writer
+            .initialize(&request, "opening-create-idempotency")
+            .await
+            .unwrap();
+        assert_eq!(saved.id, request.id);
+
+        let stored = repositories
+            .opening_repository()
+            .latest(fixture.tenant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.id, request.id);
+        assert_eq!(stored.stock_lines.len(), 1);
+        assert_eq!(stored.balance_lines.len(), 4);
+        assert_eq!(
+            stored.stock_lines[0].total_cost().unwrap(),
+            Decimal::from(30)
+        );
+
+        let quantity: String = sqlx::query_scalar(
+            "SELECT quantity FROM stock_balances WHERE tenant_id=?1 AND warehouse_id=?2 AND product_id=?3",
+        )
+        .bind(fixture.tenant_id.to_string())
+        .bind(fixture.warehouse.id.to_string())
+        .bind(fixture.product.id.to_string())
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(quantity, "12.5");
+
+        let movement: (String, String, String, Option<String>, String, String) = sqlx::query_as(
+            "SELECT movement_type, quantity, unit_name_snapshot, unit_id, unit_factor, reference_type FROM stock_movements WHERE tenant_id=?1",
+        )
+        .bind(fixture.tenant_id.to_string())
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(movement.0, "adjustment_in");
+        assert_eq!(movement.1, "12.5");
+        assert_eq!(movement.2, "件");
+        assert_eq!(movement.3, Some(fixture.product.base_unit_id.to_string()));
+        assert_eq!(movement.4, "1");
+        assert_eq!(movement.5, "opening_initialization");
+
+        sqlx::query("UPDATE products SET active=0 WHERE id=?1")
+            .bind(fixture.product.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE partners SET active=0 WHERE id=?1")
+            .bind(fixture.partner.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        let replay_request = initialization(&fixture);
+        let replay = writer
+            .initialize(&replay_request, "opening-create-idempotency")
+            .await
+            .unwrap();
+        assert_eq!(replay.id, saved.id);
+        assert_eq!(replay.stock_lines[0].id, saved.stock_lines[0].id);
+        let saved_advance = saved
+            .balance_lines
+            .iter()
+            .find(|line| line.kind == OpeningBalanceKind::SupplierAdvance)
+            .unwrap();
+        let replay_advance = replay
+            .balance_lines
+            .iter()
+            .find(|line| line.kind == OpeningBalanceKind::SupplierAdvance)
+            .unwrap();
+        assert_eq!(replay_advance.id, saved_advance.id);
+
+        let duplicate = writer
+            .initialize(&replay_request, "opening-create-different-key")
+            .await
+            .unwrap_err();
+        assert!(matches!(duplicate, jxc_application::AppError::Conflict(_)));
+        let counts: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM opening_initializations), (SELECT COUNT(*) FROM opening_stock_lines), (SELECT COUNT(*) FROM opening_balance_lines), (SELECT COUNT(*) FROM stock_movements)",
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (1, 1, 4, 1));
+        fixture.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn opening_initialization_rejects_invalid_references_without_partial_writes() {
+        let fixture = fixture().await;
+        let writer = SqliteOpeningWriter::new(fixture.pool.clone());
+        let supplier = Partner::new(
+            fixture.tenant_id,
+            PartnerKind::Supplier,
+            "SUPPLIER-ONLY".into(),
+            "仅供应商".into(),
+            None,
+            None,
+        )
+        .unwrap();
+        SqliteRepositories::new(fixture.pool.clone())
+            .partner_repository()
+            .create(&supplier)
+            .await
+            .unwrap();
+
+        let mut request = initialization(&fixture);
+        request.balance_lines[0].partner_id = supplier.id;
+        assert!(
+            writer
+                .initialize(&request, "opening-invalid-role")
+                .await
+                .is_err()
+        );
+
+        let stock_only = OpeningInitialization::new(
+            fixture.tenant_id,
+            chrono::Utc::now().date_naive(),
+            fixture.user_id,
+            None,
+            request.stock_lines,
+            Vec::new(),
+        )
+        .unwrap();
+        sqlx::query("UPDATE products SET track_inventory=0 WHERE id=?1")
+            .bind(fixture.product.id.to_string())
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        assert!(
+            writer
+                .initialize(&stock_only, "opening-no-stock")
+                .await
+                .is_err()
+        );
+
+        let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM opening_initializations), (SELECT COUNT(*) FROM opening_stock_lines), (SELECT COUNT(*) FROM stock_balances), (SELECT COUNT(*) FROM stock_movements), (SELECT COUNT(*) FROM idempotency_records)",
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0, 0, 0, 0));
+        fixture.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn opening_initialization_requires_an_empty_operational_tenant() {
+        let fixture = fixture().await;
+        let writer = SqliteOpeningWriter::new(fixture.pool.clone());
+        sqlx::query(
+            "INSERT INTO stock_balances (tenant_id, warehouse_id, product_id, quantity) VALUES (?1,?2,?3,'0')",
+        )
+        .bind(fixture.tenant_id.to_string())
+        .bind(fixture.warehouse.id.to_string())
+        .bind(fixture.product.id.to_string())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        let empty = OpeningInitialization::new(
+            fixture.tenant_id,
+            chrono::Utc::now().date_naive(),
+            fixture.user_id,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            writer
+                .initialize(&empty, "opening-not-empty")
+                .await
+                .is_err()
+        );
+
+        sqlx::query("DELETE FROM stock_balances")
+            .execute(&fixture.pool)
+            .await
+            .unwrap();
+        writer
+            .initialize(&empty, "opening-not-empty")
+            .await
+            .unwrap();
+        let duplicate = writer
+            .initialize(&empty, "opening-already-initialized")
+            .await
+            .unwrap_err();
+        assert!(matches!(duplicate, jxc_application::AppError::Conflict(_)));
+        assert!(
+            SqliteRepositories::new(fixture.pool.clone())
+                .opening_repository()
+                .latest(fixture.tenant_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        fixture.pool.close().await;
+    }
+}
+
+#[cfg(feature = "postgres")]
+mod postgres {
+    use std::collections::BTreeSet;
+
+    use jxc_application::OpeningWritePort;
+    use jxc_domain::*;
+    use jxc_infrastructure::{PgOpeningWriter, PgRepositories};
+    use rust_decimal::Decimal;
+    use sqlx::PgPool;
+
+    fn database_url() -> String {
+        let url = std::env::var("JXC_INFRA_TEST_DATABASE_URL")
+            .expect("JXC_INFRA_TEST_DATABASE_URL 必须指向专用测试库");
+        assert!(url.contains("_test"), "拒绝在非测试数据库执行重置");
+        url
+    }
+
+    #[tokio::test]
+    #[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+    async fn postgres_opening_initialization_is_atomic_and_idempotent() {
+        let pool = PgPool::connect(&database_url()).await.unwrap();
+        sqlx::query("DROP SCHEMA public CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE SCHEMA public")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
+
+        let tenant_id = TenantId::new();
+        let user_id = UserId::new();
+        sqlx::query("INSERT INTO tenants (id, name) VALUES ($1, '期初测试租户')")
+            .bind(tenant_id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, tenant_id, username, password_hash, display_name, role, active) VALUES ($1,$2,'admin','unused','管理员','admin',true)",
+        )
+        .bind(user_id.as_uuid())
+        .bind(tenant_id.as_uuid())
+        .execute(&pool)
+        .await
+            .unwrap();
+
+        let repositories = PgRepositories::new(pool.clone());
+        let product = Product::new(
+            tenant_id,
+            "OPENING-SKU".into(),
+            "期初商品".into(),
+            None,
+            "件".into(),
+        )
+        .unwrap();
+        repositories
+            .product_repository()
+            .create(&product)
+            .await
+            .unwrap();
+        let warehouse =
+            Warehouse::new(tenant_id, "OPENING-WH".into(), "期初仓库".into(), None).unwrap();
+        repositories
+            .warehouse_repository()
+            .create(&warehouse)
+            .await
+            .unwrap();
+        let partner = Partner::new_with_roles_and_category(
+            tenant_id,
+            BTreeSet::from([PartnerRole::Customer, PartnerRole::Supplier]),
+            "OPENING-P".into(),
+            "期初往来单位".into(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        repositories
+            .partner_repository()
+            .create(&partner)
+            .await
+            .unwrap();
+
+        let request = OpeningInitialization::new(
+            tenant_id,
+            chrono::Utc::now().date_naive(),
+            user_id,
+            None,
+            vec![
+                OpeningStockLine::new(
+                    warehouse.id,
+                    product.id,
+                    Decimal::from(10),
+                    Decimal::new(250, 2),
+                    None,
+                )
+                .unwrap(),
+            ],
+            vec![
+                OpeningBalanceLine::new(
+                    OpeningBalanceKind::Receivable,
+                    partner.id,
+                    Decimal::from(100),
+                    None,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let writer = PgOpeningWriter::new(pool.clone());
+        let saved = writer
+            .initialize(&request, "postgres-opening-idempotency")
+            .await
+            .unwrap();
+        let replay_request = OpeningInitialization::new(
+            tenant_id,
+            request.initialization_date,
+            user_id,
+            None,
+            request.stock_lines.clone(),
+            request.balance_lines.clone(),
+        )
+        .unwrap();
+        sqlx::query("UPDATE products SET active=false WHERE id=$1")
+            .bind(product.id.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let replay = writer
+            .initialize(&replay_request, "postgres-opening-idempotency")
+            .await
+            .unwrap();
+        assert_eq!(replay.id, saved.id);
+        assert_eq!(replay.stock_lines[0].id, saved.stock_lines[0].id);
+        assert!(matches!(
+            writer
+                .initialize(&replay_request, "postgres-opening-duplicate")
+                .await,
+            Err(jxc_application::AppError::Conflict(_))
+        ));
+
+        let stored = repositories
+            .opening_repository()
+            .latest(tenant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.balance_lines.len(), 1);
+        let movement: (String, String, String) = sqlx::query_as(
+            "SELECT movement_type, unit_name_snapshot, reference_type FROM stock_movements WHERE tenant_id=$1",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            movement,
+            (
+                "adjustment_in".into(),
+                "件".into(),
+                "opening_initialization".into()
+            )
+        );
+        pool.close().await;
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "jxc-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+jxc-contracts = { path = "../contracts" }
+chrono.workspace = true
+dioxus = { workspace = true, features = ["web"] }
+reqwest.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures-util = "=0.3.34"
+gloo-timers = { version = "=0.4.1", features = ["futures"] }
+web-sys = { version = "=0.3.107", features = ["Window"] }

@@ -1,0 +1,926 @@
+use std::time::Duration;
+
+use jxc_contracts::*;
+use reqwest::{Client, Method, StatusCode};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const API_BASE: &str = match option_env!("JXC_API_BASE_URL") {
+    Some(value) => value,
+    None => "",
+};
+const API_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[cfg(target_arch = "wasm32")]
+use futures_util::future::{Either, select};
+#[cfg(target_arch = "wasm32")]
+use gloo_timers::future::sleep;
+#[cfg(target_arch = "wasm32")]
+use std::future::Future;
+#[cfg(target_arch = "wasm32")]
+use std::pin::pin;
+
+#[derive(Clone, Default)]
+pub struct ApiClient {
+    client: Client,
+}
+
+impl ApiClient {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new() -> Self {
+        Self {
+            client: Client::builder()
+                .timeout(API_TIMEOUT)
+                .build()
+                .expect("HTTP 客户端配置应有效"),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn new() -> Self {
+        Self {
+            client: Client::builder().build().expect("HTTP 客户端配置应有效"),
+        }
+    }
+
+    pub async fn login(&self, username: String, password: String) -> Result<CurrentUser, String> {
+        let response: LoginResponse = self
+            .send(
+                Method::POST,
+                "/api/auth/login",
+                Some(json!({ "username": username, "password": password })),
+                false,
+            )
+            .await?;
+        Ok(response.user)
+    }
+
+    pub async fn logout(&self) -> Result<(), String> {
+        self.send::<Value>(Method::POST, "/api/auth/logout", None, true)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn change_password(
+        &self,
+        current_password: String,
+        new_password: String,
+    ) -> Result<(), String> {
+        self.send::<Value>(
+            Method::POST,
+            "/api/auth/password",
+            Some(json!({ "current_password": current_password, "new_password": new_password })),
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn me(&self) -> Result<CurrentUser, String> {
+        self.send(Method::GET, "/api/auth/me", None, true).await
+    }
+
+    pub async fn products(&self, keyword: &str) -> Result<Page<ProductDto>, String> {
+        self.products_page(keyword, 100, 0).await
+    }
+
+    pub async fn products_page(
+        &self,
+        keyword: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<ProductDto>, String> {
+        self.products_filtered(keyword, None, false, limit, offset)
+            .await
+    }
+
+    pub async fn products_filtered(
+        &self,
+        keyword: &str,
+        category_id: Option<Uuid>,
+        include_descendants: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<ProductDto>, String> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+        add_search_query(&mut query, keyword);
+        if let Some(id) = category_id {
+            query.push(("category_id", id.to_string()));
+            query.push(("include_descendants", include_descendants.to_string()));
+        }
+        self.get_page("/api/products", &query).await
+    }
+
+    pub async fn product(&self, id: Uuid) -> Result<ProductDto, String> {
+        self.send(Method::GET, &format!("/api/products/{id}"), None, true)
+            .await
+    }
+
+    pub async fn create_product(
+        &self,
+        request: CreateProductRequest,
+    ) -> Result<ProductDto, String> {
+        self.write(Method::POST, "/api/products", request).await
+    }
+
+    pub async fn update_product(
+        &self,
+        id: Uuid,
+        request: UpdateProductRequest,
+    ) -> Result<ProductDto, String> {
+        self.write(Method::PUT, &format!("/api/products/{id}"), request)
+            .await
+    }
+
+    pub async fn delete_product(&self, id: Uuid) -> Result<ProductDto, String> {
+        self.send(Method::DELETE, &format!("/api/products/{id}"), None, true)
+            .await
+    }
+
+    // ============ 价格策略 ============
+
+    pub async fn list_price_strategies(
+        &self,
+        kind: Option<String>,
+    ) -> Result<Vec<PriceStrategyDto>, String> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(k) = &kind {
+            query.push(("kind", k.clone()));
+        }
+        let response: ApiResponse<Vec<PriceStrategyDto>> = self
+            .send(Method::GET, "/api/price-strategies", None, true)
+            .await?;
+        Ok(response.data)
+    }
+
+    pub async fn create_price_strategy(
+        &self,
+        request: CreatePriceStrategyRequest,
+    ) -> Result<PriceStrategyDto, String> {
+        self.write(Method::POST, "/api/price-strategies", request).await
+    }
+
+    pub async fn update_price_strategy(
+        &self,
+        id: String,
+        request: UpdatePriceStrategyRequest,
+    ) -> Result<PriceStrategyDto, String> {
+        self.write(Method::PUT, &format!("/api/price-strategies/{id}"), request).await
+    }
+
+    pub async fn delete_price_strategy(&self, id: String) -> Result<(), String> {
+        self.send(Method::DELETE, &format!("/api/price-strategies/{id}"), None, true)
+            .await
+    }
+
+    pub async fn warehouses(&self, keyword: &str) -> Result<Page<WarehouseDto>, String> {
+        self.warehouses_page(keyword, 100, 0).await
+    }
+
+    pub async fn warehouses_page(
+        &self,
+        keyword: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<WarehouseDto>, String> {
+        self.warehouses_filtered(keyword, None, false, limit, offset)
+            .await
+    }
+
+    pub async fn warehouses_filtered(
+        &self,
+        keyword: &str,
+        category_id: Option<Uuid>,
+        include_descendants: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<WarehouseDto>, String> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+        add_search_query(&mut query, keyword);
+        if let Some(id) = category_id {
+            query.push(("category_id", id.to_string()));
+            query.push(("include_descendants", include_descendants.to_string()));
+        }
+        self.get_page("/api/warehouses", &query).await
+    }
+
+    pub async fn warehouse(&self, id: Uuid) -> Result<WarehouseDto, String> {
+        self.send(Method::GET, &format!("/api/warehouses/{id}"), None, true)
+            .await
+    }
+
+    pub async fn create_warehouse(
+        &self,
+        request: CreateWarehouseRequest,
+    ) -> Result<WarehouseDto, String> {
+        self.write(Method::POST, "/api/warehouses", request).await
+    }
+
+    pub async fn update_warehouse(
+        &self,
+        id: Uuid,
+        request: UpdateWarehouseRequest,
+    ) -> Result<WarehouseDto, String> {
+        self.write(Method::PUT, &format!("/api/warehouses/{id}"), request)
+            .await
+    }
+
+    pub async fn delete_warehouse(&self, id: Uuid) -> Result<WarehouseDto, String> {
+        self.send(Method::DELETE, &format!("/api/warehouses/{id}"), None, true)
+            .await
+    }
+
+    pub async fn partners(&self, keyword: &str) -> Result<Page<PartnerDto>, String> {
+        self.partners_page(keyword, 100, 0).await
+    }
+
+    pub async fn partners_page(
+        &self,
+        keyword: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<PartnerDto>, String> {
+        self.partners_filtered(keyword, None, None, false, limit, offset)
+            .await
+    }
+
+    pub async fn partners_filtered(
+        &self,
+        keyword: &str,
+        roles: Option<&[String]>,
+        category_id: Option<Uuid>,
+        include_descendants: bool,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<PartnerDto>, String> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+        add_search_query(&mut query, keyword);
+        if let Some(roles) = roles.filter(|roles| !roles.is_empty()) {
+            if roles.len() == 1 {
+                query.push(("role", roles[0].clone()));
+            } else {
+                query.push(("roles", roles.join(",")));
+            }
+        }
+        if let Some(id) = category_id {
+            query.push(("category_id", id.to_string()));
+            query.push(("include_descendants", include_descendants.to_string()));
+        }
+        self.get_page("/api/partners", &query).await
+    }
+
+    pub async fn partner(&self, id: Uuid) -> Result<PartnerDto, String> {
+        self.send(Method::GET, &format!("/api/partners/{id}"), None, true)
+            .await
+    }
+
+    pub async fn create_partner(
+        &self,
+        request: CreatePartnerRequest,
+    ) -> Result<PartnerDto, String> {
+        self.write(Method::POST, "/api/partners", request).await
+    }
+
+    pub async fn update_partner(
+        &self,
+        id: Uuid,
+        request: UpdatePartnerRequest,
+    ) -> Result<PartnerDto, String> {
+        self.write(Method::PUT, &format!("/api/partners/{id}"), request)
+            .await
+    }
+
+    pub async fn delete_partner(&self, id: Uuid) -> Result<PartnerDto, String> {
+        self.send(Method::DELETE, &format!("/api/partners/{id}"), None, true)
+            .await
+    }
+
+    pub async fn categories(&self, kind: &str) -> Result<Vec<CategoryDto>, String> {
+        self.send(Method::GET, &format!("/api/{kind}-categories"), None, true)
+            .await
+    }
+
+    pub async fn create_category(
+        &self,
+        kind: &str,
+        request: CreateCategoryRequest,
+    ) -> Result<CategoryDto, String> {
+        self.write(Method::POST, &format!("/api/{kind}-categories"), request)
+            .await
+    }
+
+    pub async fn update_category(
+        &self,
+        kind: &str,
+        id: Uuid,
+        request: UpdateCategoryRequest,
+    ) -> Result<CategoryDto, String> {
+        self.write(
+            Method::PUT,
+            &format!("/api/{kind}-categories/{id}"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn delete_category(&self, kind: &str, id: Uuid) -> Result<(), String> {
+        self.send::<Value>(
+            Method::DELETE,
+            &format!("/api/{kind}-categories/{id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn reorder_category(
+        &self,
+        kind: &str,
+        category_id: Uuid,
+        sibling_id: Uuid,
+    ) -> Result<Vec<CategoryDto>, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/{kind}-categories/reorder"),
+            ReorderCategoryRequest {
+                category_id,
+                sibling_id,
+            },
+        )
+        .await
+    }
+
+    pub async fn company(&self) -> Result<CompanyDto, String> {
+        self.send(Method::GET, "/api/company", None, true).await
+    }
+
+    pub async fn save_company(&self, request: SaveCompanyRequest) -> Result<CompanyDto, String> {
+        self.write(Method::PUT, "/api/company", request).await
+    }
+
+    pub async fn departments(&self) -> Result<Vec<DepartmentDto>, String> {
+        self.send(Method::GET, "/api/departments", None, true).await
+    }
+
+    pub async fn create_department(
+        &self,
+        request: SaveDepartmentRequest,
+    ) -> Result<DepartmentDto, String> {
+        self.write(Method::POST, "/api/departments", request).await
+    }
+
+    pub async fn update_department(
+        &self,
+        id: Uuid,
+        request: SaveDepartmentRequest,
+    ) -> Result<DepartmentDto, String> {
+        self.write(Method::PUT, &format!("/api/departments/{id}"), request)
+            .await
+    }
+
+    pub async fn employees(&self) -> Result<Vec<EmployeeDto>, String> {
+        self.send(Method::GET, "/api/employees", None, true).await
+    }
+
+    pub async fn create_employee(
+        &self,
+        request: SaveEmployeeRequest,
+    ) -> Result<EmployeeDto, String> {
+        self.write(Method::POST, "/api/employees", request).await
+    }
+
+    pub async fn update_employee(
+        &self,
+        id: Uuid,
+        request: SaveEmployeeRequest,
+    ) -> Result<EmployeeDto, String> {
+        self.write(Method::PUT, &format!("/api/employees/{id}"), request)
+            .await
+    }
+
+    pub async fn unit_groups(&self) -> Result<Vec<UnitGroupDto>, String> {
+        self.send(Method::GET, "/api/unit-groups", None, true).await
+    }
+
+    pub async fn create_unit_group(
+        &self,
+        request: SaveUnitGroupRequest,
+    ) -> Result<UnitGroupDto, String> {
+        self.write(Method::POST, "/api/unit-groups", request).await
+    }
+
+    pub async fn update_unit_group(
+        &self,
+        id: Uuid,
+        request: SaveUnitGroupRequest,
+    ) -> Result<UnitGroupDto, String> {
+        self.write(Method::PUT, &format!("/api/unit-groups/{id}"), request)
+            .await
+    }
+
+    pub async fn dictionary_entries(&self) -> Result<Vec<DictionaryEntryDto>, String> {
+        self.send(Method::GET, "/api/dictionaries", None, true)
+            .await
+    }
+
+    pub async fn create_dictionary_entry(
+        &self,
+        request: SaveDictionaryEntryRequest,
+    ) -> Result<DictionaryEntryDto, String> {
+        self.write(Method::POST, "/api/dictionaries", request).await
+    }
+
+    pub async fn update_dictionary_entry(
+        &self,
+        id: Uuid,
+        request: SaveDictionaryEntryRequest,
+    ) -> Result<DictionaryEntryDto, String> {
+        self.write(Method::PUT, &format!("/api/dictionaries/{id}"), request)
+            .await
+    }
+
+    pub async fn settings(&self) -> Result<Vec<SystemSettingDto>, String> {
+        self.send(Method::GET, "/api/settings", None, true).await
+    }
+
+    pub async fn save_setting(
+        &self,
+        key: &str,
+        request: SaveSystemSettingRequest,
+    ) -> Result<SystemSettingDto, String> {
+        self.write(Method::PUT, &format!("/api/settings/{key}"), request)
+            .await
+    }
+
+    pub async fn food_extension_state(&self) -> Result<FoodExtensionStateDto, String> {
+        self.send(Method::GET, "/api/foundation/food-extension", None, true)
+            .await
+    }
+
+    pub async fn save_food_product_profile(
+        &self,
+        product_id: Uuid,
+        request: SaveFoodProductProfileRequest,
+    ) -> Result<FoodProductProfileDto, String> {
+        self.write(
+            Method::PUT,
+            &format!("/api/foundation/food-extension/products/{product_id}"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn opening_initialization(&self) -> Result<Option<OpeningInitializationDto>, String> {
+        self.send(Method::GET, "/api/opening-initialization", None, true)
+            .await
+    }
+
+    pub async fn initialize_opening(
+        &self,
+        request: InitializeOpeningRequest,
+    ) -> Result<OpeningInitializationDto, String> {
+        self.write(Method::POST, "/api/opening-initialization", request)
+            .await
+    }
+
+    pub async fn product_units(&self, product_id: Uuid) -> Result<Vec<ProductUnitDto>, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/products/{product_id}/units"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn create_product_unit(
+        &self,
+        product_id: Uuid,
+        request: CreateProductUnitRequest,
+    ) -> Result<ProductUnitDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/products/{product_id}/units"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn update_product_unit(
+        &self,
+        product_id: Uuid,
+        unit_id: Uuid,
+        request: UpdateProductUnitRequest,
+    ) -> Result<ProductUnitDto, String> {
+        self.write(
+            Method::PUT,
+            &format!("/api/products/{product_id}/units/{unit_id}"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn product_barcodes(
+        &self,
+        product_id: Uuid,
+    ) -> Result<Vec<ProductBarcodeDto>, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/products/{product_id}/barcodes"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn create_product_barcode(
+        &self,
+        product_id: Uuid,
+        request: CreateProductBarcodeRequest,
+    ) -> Result<ProductBarcodeDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/products/{product_id}/barcodes"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn update_product_barcode(
+        &self,
+        product_id: Uuid,
+        barcode_id: Uuid,
+        request: UpdateProductBarcodeRequest,
+    ) -> Result<ProductBarcodeDto, String> {
+        self.write(
+            Method::PUT,
+            &format!("/api/products/{product_id}/barcodes/{barcode_id}"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn delete_product_barcode(
+        &self,
+        product_id: Uuid,
+        barcode_id: Uuid,
+    ) -> Result<(), String> {
+        self.send::<Value>(
+            Method::DELETE,
+            &format!("/api/products/{product_id}/barcodes/{barcode_id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[allow(dead_code)]
+    pub async fn resolve_product_by_barcode(&self, code: &str) -> Result<ProductDto, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/barcodes/resolve?code={code}"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn export_product_barcodes(&self) -> Result<Vec<ProductBarcodeExportRow>, String> {
+        self.send(Method::GET, "/api/product-barcodes/export", None, true)
+            .await
+    }
+
+    #[allow(dead_code)]
+    pub async fn import_product_barcodes(
+        &self,
+        request: ProductBarcodeImportRequest,
+    ) -> Result<ProductBarcodeImportReport, String> {
+        self.write(Method::POST, "/api/product-barcodes/import", request)
+            .await
+    }
+
+    pub async fn set_display_alias(
+        &self,
+        owner: &str,
+        id: Uuid,
+        request: DisplayAliasRequest,
+    ) -> Result<Option<AliasDto>, String> {
+        self.write(
+            Method::PUT,
+            &format!("/api/{owner}/{id}/display-alias"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn aliases(&self, owner: &str, id: Uuid) -> Result<Page<AliasDto>, String> {
+        self.get_page(
+            &format!("/api/{owner}/{id}/aliases"),
+            &[("limit", "100".into()), ("offset", "0".into())],
+        )
+        .await
+    }
+
+    pub async fn create_alias(
+        &self,
+        owner: &str,
+        id: Uuid,
+        request: CreateAliasRequest,
+    ) -> Result<AliasDto, String> {
+        self.write(Method::POST, &format!("/api/{owner}/{id}/aliases"), request)
+            .await
+    }
+
+    pub async fn update_alias(
+        &self,
+        owner: &str,
+        id: Uuid,
+        alias_id: Uuid,
+        request: UpdateAliasRequest,
+    ) -> Result<AliasDto, String> {
+        self.write(
+            Method::PUT,
+            &format!("/api/{owner}/{id}/aliases/{alias_id}"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn delete_alias(&self, owner: &str, id: Uuid, alias_id: Uuid) -> Result<(), String> {
+        self.send::<Value>(
+            Method::DELETE,
+            &format!("/api/{owner}/{id}/aliases/{alias_id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn product_partner_links(
+        &self,
+        product_id: Uuid,
+        role: Option<&str>,
+    ) -> Result<Page<ProductPartnerLinkDto>, String> {
+        let mut query = vec![
+            ("product_id", product_id.to_string()),
+            ("limit", "100".into()),
+            ("offset", "0".into()),
+        ];
+        if let Some(role) = role {
+            query.push(("role", role.to_string()));
+        }
+        self.get_page("/api/product-partner-links", &query).await
+    }
+
+    pub async fn create_product_partner_link(
+        &self,
+        request: CreateProductPartnerLinkRequest,
+    ) -> Result<ProductPartnerLinkDto, String> {
+        self.write(Method::POST, "/api/product-partner-links", request)
+            .await
+    }
+
+    pub async fn update_product_partner_link(
+        &self,
+        id: Uuid,
+        request: UpdateProductPartnerLinkRequest,
+    ) -> Result<ProductPartnerLinkDto, String> {
+        self.write(
+            Method::PUT,
+            &format!("/api/product-partner-links/{id}"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn delete_product_partner_link(&self, id: Uuid) -> Result<(), String> {
+        self.send::<Value>(
+            Method::DELETE,
+            &format!("/api/product-partner-links/{id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn purchase_orders_page(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<PurchaseOrderDto>, String> {
+        self.list_page("/api/purchase-orders", "", limit, offset)
+            .await
+    }
+
+    pub async fn purchase_order(&self, id: Uuid) -> Result<PurchaseOrderDto, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/purchase-orders/{id}"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn create_purchase_order(
+        &self,
+        request: CreatePurchaseOrderRequest,
+    ) -> Result<PurchaseOrderDto, String> {
+        self.write(Method::POST, "/api/purchase-orders", request)
+            .await
+    }
+
+    pub async fn purchase_action(
+        &self,
+        id: Uuid,
+        action: &str,
+        body: Option<Value>,
+    ) -> Result<PurchaseOrderDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/purchase-orders/{id}/{action}"),
+            body.unwrap_or_else(|| json!({})),
+        )
+        .await
+    }
+
+    pub async fn sales_orders_page(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<SalesOrderDto>, String> {
+        self.list_page("/api/sales-orders", "", limit, offset).await
+    }
+
+    pub async fn sales_order(&self, id: Uuid) -> Result<SalesOrderDto, String> {
+        self.send(Method::GET, &format!("/api/sales-orders/{id}"), None, true)
+            .await
+    }
+
+    pub async fn create_sales_order(
+        &self,
+        request: CreateSalesOrderRequest,
+    ) -> Result<SalesOrderDto, String> {
+        self.write(Method::POST, "/api/sales-orders", request).await
+    }
+
+    pub async fn sales_action(
+        &self,
+        id: Uuid,
+        action: &str,
+        body: Option<Value>,
+    ) -> Result<SalesOrderDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/sales-orders/{id}/{action}"),
+            body.unwrap_or_else(|| json!({})),
+        )
+        .await
+    }
+
+    pub async fn balances_page(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<StockBalanceDto>, String> {
+        self.list_page("/api/inventory/balances", "", limit, offset)
+            .await
+    }
+
+    pub async fn movements_page(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<StockMovementDto>, String> {
+        self.list_page("/api/inventory/movements", "", limit, offset)
+            .await
+    }
+
+    pub async fn adjust_stock(
+        &self,
+        request: AdjustStockRequest,
+    ) -> Result<StockBalanceDto, String> {
+        self.write(Method::POST, "/api/inventory/adjustments", request)
+            .await
+    }
+
+    async fn get_page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Page<T>, String> {
+        let request = self.client.get(api_url(path)).query(query);
+        let response = with_timeout(request.send()).await?.map_err(map_transport)?;
+        with_timeout(Self::decode(response)).await?
+    }
+
+    async fn list_page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        keyword: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<T>, String> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+        add_search_query(&mut query, keyword);
+        self.get_page(path, &query).await
+    }
+
+    async fn write<T: DeserializeOwned, B: serde::Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: B,
+    ) -> Result<T, String> {
+        self.send(
+            method,
+            path,
+            Some(serde_json::to_value(body).map_err(map_transport)?),
+            true,
+        )
+        .await
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        idempotent: bool,
+    ) -> Result<T, String> {
+        let mut request = self.client.request(method, api_url(path));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        if idempotent && !path.ends_with("/auth/logout") {
+            request = request.header("Idempotency-Key", Uuid::new_v4().simple().to_string());
+        }
+        let response = with_timeout(request.send()).await?.map_err(map_transport)?;
+        with_timeout(Self::decode(response)).await?
+    }
+
+    async fn decode<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, String> {
+        let status = response.status();
+        let text = response.text().await.map_err(map_transport)?;
+        if !status.is_success() {
+            if let Ok(error) = serde_json::from_str::<ApiError>(&text) {
+                return Err(error.message);
+            }
+            return Err(match status {
+                StatusCode::UNAUTHORIZED => "登录状态无效或已过期".into(),
+                StatusCode::FORBIDDEN => "当前角色无权执行该操作".into(),
+                StatusCode::REQUEST_TIMEOUT => "请求超时，请稍后重试".into(),
+                _ => format!("请求失败（HTTP {}）", status.as_u16()),
+            });
+        }
+        serde_json::from_str::<ApiResponse<T>>(&text)
+            .map(|response| response.data)
+            .map_err(|error| format!("响应格式错误：{error}"))
+    }
+}
+
+fn add_search_query(query: &mut Vec<(&str, String)>, keyword: &str) {
+    if !keyword.trim().is_empty() {
+        query.push(("keyword", keyword.trim().to_string()));
+    }
+}
+
+fn api_url(path: &str) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let origin = web_sys::window()
+            .expect("browser window is unavailable")
+            .location()
+            .origin()
+            .expect("browser origin is unavailable");
+        format!("{origin}{API_BASE}{path}")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format!("{API_BASE}{path}")
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn with_timeout<F: Future>(future: F) -> Result<F::Output, String> {
+    match select(pin!(future), pin!(sleep(API_TIMEOUT))).await {
+        Either::Left((output, _)) => Ok(output),
+        Either::Right(((), _)) => Err("请求超时（15 秒）".into()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn with_timeout<F: Future>(future: F) -> Result<F::Output, String> {
+    // 原生 Reqwest Client 的 timeout 同时覆盖请求发送和响应体读取。
+    Ok(future.await)
+}
+
+fn map_transport(error: impl std::fmt::Display) -> String {
+    format!("无法连接服务器：{error}")
+}

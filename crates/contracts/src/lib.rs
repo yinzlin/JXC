@@ -1,0 +1,67 @@
+mod auth;
+mod food;
+mod foundation;
+mod import;
+mod inventory;
+mod master_data;
+mod opening;
+mod orders;
+mod price_strategy;
+
+pub use auth::*;
+pub use food::*;
+pub use foundation::*;
+pub use import::*;
+pub use inventory::*;
+pub use jxc_domain::{DictionaryType, EmployeeRole, FoodCapabilities, OpeningBalanceKind};
+pub use master_data::*;
+pub use opening::*;
+pub use orders::*;
+pub use price_strategy::*;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiResponse<T> {
+    pub data: T,
+}
+
+impl<T> ApiResponse<T> {
+    pub fn new(data: T) -> Self {
+        Self { data }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiError {
+    pub code: String,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+impl<T> Page<T> {
+    pub fn new(items: Vec<T>, total: i64, limit: i64, offset: i64) -> Self {
+        Self {
+            items,
+            total,
+            limit,
+            offset,
+        }
+    }
+}

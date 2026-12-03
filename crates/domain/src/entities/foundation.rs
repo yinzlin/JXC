@@ -1,0 +1,760 @@
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{
+    DepartmentId, DictionaryEntryId, DomainError, EmployeeId, FOOD_EXTENSION_SETTING_KEY, TenantId,
+    UnitGroupId, UserId,
+};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompanyProfileChanges {
+    pub name: String,
+    pub short_name: Option<String>,
+    pub unified_social_credit_code: Option<String>,
+    pub contact_name: Option<String>,
+    pub phone: Option<String>,
+    pub email: Option<String>,
+    pub address: Option<String>,
+    pub invoice_title: Option<String>,
+    pub tax_number: Option<String>,
+    pub invoice_address: Option<String>,
+    pub invoice_phone: Option<String>,
+    pub invoice_email: Option<String>,
+    pub bank_name: Option<String>,
+    pub bank_account_name: Option<String>,
+    pub bank_account_no: Option<String>,
+    pub remark: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompanyProfile {
+    pub tenant_id: TenantId,
+    pub name: String,
+    pub short_name: Option<String>,
+    pub unified_social_credit_code: Option<String>,
+    pub contact_name: Option<String>,
+    pub phone: Option<String>,
+    pub email: Option<String>,
+    pub address: Option<String>,
+    pub invoice_title: Option<String>,
+    pub tax_number: Option<String>,
+    pub invoice_address: Option<String>,
+    pub invoice_phone: Option<String>,
+    pub invoice_email: Option<String>,
+    pub bank_name: Option<String>,
+    pub bank_account_name: Option<String>,
+    pub bank_account_no: Option<String>,
+    pub remark: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl CompanyProfile {
+    pub fn new(tenant_id: TenantId, name: String) -> Result<Self, DomainError> {
+        let now = Utc::now();
+        let company = Self {
+            tenant_id,
+            name,
+            short_name: None,
+            unified_social_credit_code: None,
+            contact_name: None,
+            phone: None,
+            email: None,
+            address: None,
+            invoice_title: None,
+            tax_number: None,
+            invoice_address: None,
+            invoice_phone: None,
+            invoice_email: None,
+            bank_name: None,
+            bank_account_name: None,
+            bank_account_no: None,
+            remark: None,
+            created_at: now,
+            updated_at: now,
+        };
+        company.validate()?;
+        Ok(company)
+    }
+
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_length(&self.name, "公司名称", 200)?;
+        validate_optional_length(&self.short_name, "公司简称", 100)?;
+        validate_optional_length(&self.unified_social_credit_code, "统一社会信用代码", 32)?;
+        validate_optional_length(&self.contact_name, "联系人", 100)?;
+        validate_optional_length(&self.phone, "联系电话", 50)?;
+        validate_optional_length(&self.email, "电子邮箱", 254)?;
+        validate_optional_length(&self.address, "公司地址", 500)?;
+        validate_optional_length(&self.invoice_title, "开票名称", 200)?;
+        validate_optional_length(&self.tax_number, "纳税人识别号", 32)?;
+        validate_optional_length(&self.invoice_address, "开票地址", 500)?;
+        validate_optional_length(&self.invoice_phone, "开票电话", 50)?;
+        validate_optional_length(&self.invoice_email, "开票邮箱", 254)?;
+        validate_optional_length(&self.bank_name, "开户银行", 200)?;
+        validate_optional_length(&self.bank_account_name, "银行账户名称", 200)?;
+        validate_optional_length(&self.bank_account_no, "银行账号", 64)?;
+        validate_optional_length(&self.remark, "备注", 1000)?;
+        Ok(())
+    }
+
+    pub fn update(&mut self, changes: CompanyProfileChanges) -> Result<(), DomainError> {
+        self.name = changes.name.trim().to_string();
+        self.short_name = normalize_optional(changes.short_name);
+        self.unified_social_credit_code = normalize_optional(changes.unified_social_credit_code);
+        self.contact_name = normalize_optional(changes.contact_name);
+        self.phone = normalize_optional(changes.phone);
+        self.email = normalize_optional(changes.email);
+        self.address = normalize_optional(changes.address);
+        self.invoice_title = normalize_optional(changes.invoice_title);
+        self.tax_number = normalize_optional(changes.tax_number);
+        self.invoice_address = normalize_optional(changes.invoice_address);
+        self.invoice_phone = normalize_optional(changes.invoice_phone);
+        self.invoice_email = normalize_optional(changes.invoice_email);
+        self.bank_name = normalize_optional(changes.bank_name);
+        self.bank_account_name = normalize_optional(changes.bank_account_name);
+        self.bank_account_no = normalize_optional(changes.bank_account_no);
+        self.remark = normalize_optional(changes.remark);
+        self.updated_at = Utc::now();
+        self.validate()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Department {
+    pub id: DepartmentId,
+    pub tenant_id: TenantId,
+    pub parent_id: Option<DepartmentId>,
+    pub code: String,
+    pub name: String,
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Department {
+    pub fn new(
+        tenant_id: TenantId,
+        parent_id: Option<DepartmentId>,
+        code: String,
+        name: String,
+    ) -> Result<Self, DomainError> {
+        let now = Utc::now();
+        let department = Self {
+            id: DepartmentId::new(),
+            tenant_id,
+            parent_id,
+            code,
+            name,
+            active: true,
+            created_at: now,
+            updated_at: now,
+        };
+        department.validate()?;
+        Ok(department)
+    }
+
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.parent_id == Some(self.id) {
+            return Err(DomainError::validation("上级部门不能是部门自身"));
+        }
+        validate_code(&self.code, "部门编码")?;
+        validate_length(&self.name, "部门名称", 200)?;
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        parent_id: Option<DepartmentId>,
+        name: String,
+        active: bool,
+    ) -> Result<(), DomainError> {
+        self.parent_id = parent_id;
+        self.name = name;
+        self.active = active;
+        self.updated_at = Utc::now();
+        self.validate()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum EmployeeRole {
+    Purchase,
+    Sales,
+    Warehouse,
+    Finance,
+}
+
+impl EmployeeRole {
+    pub const ALL: [Self; 4] = [Self::Purchase, Self::Sales, Self::Warehouse, Self::Finance];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Purchase => "purchase",
+            Self::Sales => "sales",
+            Self::Warehouse => "warehouse",
+            Self::Finance => "finance",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, DomainError> {
+        match value {
+            "purchase" => Ok(Self::Purchase),
+            "sales" => Ok(Self::Sales),
+            "warehouse" => Ok(Self::Warehouse),
+            "finance" => Ok(Self::Finance),
+            _ => Err(DomainError::validation("人员角色无效")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Employee {
+    pub id: EmployeeId,
+    pub tenant_id: TenantId,
+    pub department_id: Option<DepartmentId>,
+    pub code: String,
+    pub name: String,
+    pub roles: Vec<EmployeeRole>,
+    pub phone: Option<String>,
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Employee {
+    pub fn new(
+        tenant_id: TenantId,
+        department_id: Option<DepartmentId>,
+        code: String,
+        name: String,
+        roles: Vec<EmployeeRole>,
+        phone: Option<String>,
+    ) -> Result<Self, DomainError> {
+        let now = Utc::now();
+        let mut employee = Self {
+            id: EmployeeId::new(),
+            tenant_id,
+            department_id,
+            code,
+            name,
+            roles,
+            phone,
+            active: true,
+            created_at: now,
+            updated_at: now,
+        };
+        employee.normalize()?;
+        Ok(employee)
+    }
+
+    pub fn normalize(&mut self) -> Result<(), DomainError> {
+        self.code = self.code.trim().to_string();
+        self.name = self.name.trim().to_string();
+        self.phone = normalize_optional(self.phone.take());
+        self.roles.sort_unstable();
+        self.roles.dedup();
+        self.validate()
+    }
+
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_code(&self.code, "人员编码")?;
+        validate_length(&self.name, "姓名", 100)?;
+        if self.roles.is_empty() {
+            return Err(DomainError::validation("人员至少需要一个业务角色"));
+        }
+        if self
+            .phone
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 50)
+        {
+            return Err(DomainError::validation("手机号长度不能超过 50 个字符"));
+        }
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        department_id: Option<DepartmentId>,
+        name: String,
+        roles: Vec<EmployeeRole>,
+        phone: Option<String>,
+        active: bool,
+    ) -> Result<(), DomainError> {
+        self.department_id = department_id;
+        self.name = name;
+        self.roles = roles;
+        self.phone = phone;
+        self.active = active;
+        self.updated_at = Utc::now();
+        self.normalize()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnitGroup {
+    pub id: UnitGroupId,
+    pub tenant_id: TenantId,
+    pub code: String,
+    pub name: String,
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl UnitGroup {
+    pub fn new(tenant_id: TenantId, code: String, name: String) -> Result<Self, DomainError> {
+        let now = Utc::now();
+        let group = Self {
+            id: UnitGroupId::new(),
+            tenant_id,
+            code,
+            name,
+            active: true,
+            created_at: now,
+            updated_at: now,
+        };
+        group.validate()?;
+        Ok(group)
+    }
+
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_code(&self.code, "单位组编码")?;
+        validate_length(&self.name, "单位组名称", 100)?;
+        Ok(())
+    }
+
+    pub fn update(&mut self, name: String, active: bool) -> Result<(), DomainError> {
+        self.name = name;
+        self.active = active;
+        self.updated_at = Utc::now();
+        self.validate()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnitGroupUnit {
+    pub id: Uuid,
+    pub unit_group_id: UnitGroupId,
+    pub name: String,
+    pub factor_to_base: Decimal,
+    pub is_base: bool,
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl UnitGroupUnit {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_length(&self.name, "单位名称", 50)?;
+        if self.factor_to_base <= Decimal::ZERO {
+            return Err(DomainError::validation("单位换算率必须大于 0"));
+        }
+        if self.is_base && self.factor_to_base != Decimal::ONE {
+            return Err(DomainError::validation("基准单位换算率必须为 1"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DictionaryType {
+    Region,
+    SettlementMethod,
+    MovementType,
+    Currency,
+    PriceLevel,
+}
+
+impl DictionaryType {
+    pub const ALL: [Self; 5] = [
+        Self::Region,
+        Self::SettlementMethod,
+        Self::MovementType,
+        Self::Currency,
+        Self::PriceLevel,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Region => "region",
+            Self::SettlementMethod => "settlement_method",
+            Self::MovementType => "movement_type",
+            Self::Currency => "currency",
+            Self::PriceLevel => "price_level",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, DomainError> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == value)
+            .ok_or_else(|| DomainError::validation("字典类型无效"))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DictionaryEntry {
+    pub id: DictionaryEntryId,
+    pub tenant_id: TenantId,
+    pub dictionary_type: DictionaryType,
+    pub code: String,
+    pub name: String,
+    pub sort_order: i32,
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl DictionaryEntry {
+    pub fn new(
+        tenant_id: TenantId,
+        dictionary_type: DictionaryType,
+        code: String,
+        name: String,
+        sort_order: i32,
+    ) -> Result<Self, DomainError> {
+        let now = Utc::now();
+        let entry = Self {
+            id: DictionaryEntryId::new(),
+            tenant_id,
+            dictionary_type,
+            code,
+            name,
+            sort_order,
+            active: true,
+            created_at: now,
+            updated_at: now,
+        };
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_code(&self.code, "字典编码")?;
+        validate_length(&self.name, "字典名称", 100)?;
+        if !(0..=9999).contains(&self.sort_order) {
+            return Err(DomainError::validation("字典排序必须在 0 到 9999 之间"));
+        }
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        name: String,
+        sort_order: i32,
+        active: bool,
+    ) -> Result<(), DomainError> {
+        self.name = name;
+        self.sort_order = sort_order;
+        self.active = active;
+        self.updated_at = Utc::now();
+        self.validate()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SystemSetting {
+    pub id: Uuid,
+    pub tenant_id: TenantId,
+    pub setting_key: String,
+    pub value: Value,
+    pub description: Option<String>,
+    pub updated_by: Option<UserId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl SystemSetting {
+    pub fn validate(&self) -> Result<(), DomainError> {
+        if self.setting_key.trim().is_empty() || self.setting_key.len() > 100 {
+            return Err(DomainError::validation("配置键长度必须为 1 到 100 个字符"));
+        }
+        if serde_json::to_vec(&self.value)
+            .map_err(|error| DomainError::validation(error.to_string()))?
+            .len()
+            > 16 * 1024
+        {
+            return Err(DomainError::validation("配置值不能超过 16 KiB"));
+        }
+        if self
+            .description
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 500)
+        {
+            return Err(DomainError::validation("配置说明不能超过 500 个字符"));
+        }
+        if self.setting_key == "inventory.costing_method" {
+            let method = self
+                .value
+                .as_str()
+                .ok_or_else(|| DomainError::validation("成本核算方式必须是字符串"))?;
+            if !matches!(method, "moving_average" | "monthly_average" | "fifo") {
+                return Err(DomainError::validation("成本核算方式无效"));
+            }
+        }
+        if self.setting_key == FOOD_EXTENSION_SETTING_KEY && !self.value.is_boolean() {
+            return Err(DomainError::validation("行业扩展开关必须是布尔值"));
+        }
+        Ok(())
+    }
+}
+
+/// 创建租户时写入的通用字典；地区分类因业务差异不预置。
+pub fn default_dictionary_entries(tenant_id: TenantId) -> Vec<DictionaryEntry> {
+    let entries = [
+        (DictionaryType::SettlementMethod, "cash", "现金", 0),
+        (
+            DictionaryType::SettlementMethod,
+            "bank_transfer",
+            "银行转账",
+            10,
+        ),
+        (DictionaryType::SettlementMethod, "wechat", "微信", 20),
+        (DictionaryType::SettlementMethod, "alipay", "支付宝", 30),
+        (DictionaryType::SettlementMethod, "monthly", "月结", 40),
+        (
+            DictionaryType::MovementType,
+            "purchase_receipt",
+            "采购入库",
+            0,
+        ),
+        (
+            DictionaryType::MovementType,
+            "purchase_return",
+            "采购退货",
+            10,
+        ),
+        (
+            DictionaryType::MovementType,
+            "sales_shipment",
+            "销售出库",
+            20,
+        ),
+        (DictionaryType::MovementType, "sales_return", "销售退货", 30),
+        (DictionaryType::MovementType, "transfer_in", "调拨入库", 40),
+        (DictionaryType::MovementType, "transfer_out", "调拨出库", 50),
+        (DictionaryType::MovementType, "other_in", "其他入库", 60),
+        (DictionaryType::MovementType, "other_out", "其他出库", 70),
+        (
+            DictionaryType::MovementType,
+            "inventory_gain",
+            "盘盈入库",
+            80,
+        ),
+        (
+            DictionaryType::MovementType,
+            "inventory_loss",
+            "盘亏出库",
+            90,
+        ),
+        (DictionaryType::Currency, "CNY", "人民币", 0),
+        (DictionaryType::PriceLevel, "wholesale_1", "一级批发", 0),
+        (DictionaryType::PriceLevel, "wholesale_2", "二级批发", 10),
+        (DictionaryType::PriceLevel, "retail", "零售", 20),
+    ];
+    entries
+        .into_iter()
+        .map(|(dictionary_type, code, name, sort_order)| {
+            DictionaryEntry::new(
+                tenant_id,
+                dictionary_type,
+                code.into(),
+                name.into(),
+                sort_order,
+            )
+            .expect("内置基础字典必须通过领域校验")
+        })
+        .collect()
+}
+
+/// 创建租户时写入的系统参数；仅保存配置，不替代对应业务引擎。
+pub fn default_system_settings(
+    tenant_id: TenantId,
+    updated_by: Option<UserId>,
+) -> Vec<SystemSetting> {
+    let now = Utc::now();
+    [
+        (
+            "inventory.costing_method",
+            serde_json::json!("moving_average"),
+            Some("默认成本核算参数；当前尚未接入完整成本核算引擎"),
+        ),
+        (
+            FOOD_EXTENSION_SETTING_KEY,
+            serde_json::json!(false),
+            Some("食品行业可选扩展开关，默认关闭"),
+        ),
+        (
+            "document.number.purchase_order",
+            serde_json::json!("PO{date:yyyyMMdd}{sequence:6}"),
+            Some("采购订单编号规则模板"),
+        ),
+        (
+            "document.number.sales_order",
+            serde_json::json!("SO{date:yyyyMMdd}{sequence:6}"),
+            Some("销售订单编号规则模板"),
+        ),
+        (
+            "print.template.default",
+            serde_json::json!({"name": "默认模板", "page_size": "A4", "orientation": "portrait"}),
+            Some("默认打印模板基础配置"),
+        ),
+        (
+            "system.timezone",
+            serde_json::json!("Asia/Shanghai"),
+            Some("全局时区设置，默认北京时间（UTC+8）"),
+        ),
+    ]
+    .into_iter()
+    .map(|(setting_key, value, description)| SystemSetting {
+        id: Uuid::new_v4(),
+        tenant_id,
+        setting_key: setting_key.into(),
+        value,
+        description: description.map(str::to_string),
+        updated_by,
+        created_at: now,
+        updated_at: now,
+    })
+    .collect()
+}
+
+fn validate_code(value: &str, label: &str) -> Result<(), DomainError> {
+    let length = value.trim().chars().count();
+    if !(1..=64).contains(&length) {
+        return Err(DomainError::validation(format!(
+            "{label}长度必须为 1 到 64 个字符"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_length(value: &str, label: &str, max: usize) -> Result<(), DomainError> {
+    if value.trim().is_empty() || value.trim().chars().count() > max {
+        return Err(DomainError::validation(format!(
+            "{label}长度必须为 1 到 {max} 个字符"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_optional_length(
+    value: &Option<String>,
+    label: &str,
+    max: usize,
+) -> Result<(), DomainError> {
+    if value
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > max)
+    {
+        return Err(DomainError::validation(format!(
+            "{label}长度不能超过 {max} 个字符"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_optional(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn company_profile_normalizes_optional_fields_and_validates_name() {
+        let mut company = CompanyProfile::new(TenantId::new(), "示例公司".into()).unwrap();
+        company
+            .update(CompanyProfileChanges {
+                name: "  示例公司  ".into(),
+                short_name: Some(" 示例 ".into()),
+                unified_social_credit_code: Some("  ".into()),
+                contact_name: Some(" 联系人 ".into()),
+                invoice_title: Some(" 示例公司 ".into()),
+                tax_number: Some(" 91310000EXAMPLE0001 ".into()),
+                invoice_address: Some(" 上海市示例路 1 号 ".into()),
+                invoice_phone: Some(" 021-00000000 ".into()),
+                invoice_email: Some(" invoice@example.com ".into()),
+                bank_name: Some(" 示例银行 ".into()),
+                bank_account_name: Some(" 示例公司 ".into()),
+                bank_account_no: Some(" 6222000000000000000 ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(company.name, "示例公司");
+        assert_eq!(company.short_name.as_deref(), Some("示例"));
+        assert_eq!(company.unified_social_credit_code, None);
+        assert_eq!(company.contact_name.as_deref(), Some("联系人"));
+        assert_eq!(company.invoice_title.as_deref(), Some("示例公司"));
+        assert_eq!(company.tax_number.as_deref(), Some("91310000EXAMPLE0001"));
+        assert_eq!(
+            company.bank_account_no.as_deref(),
+            Some("6222000000000000000")
+        );
+        assert!(
+            company
+                .update(CompanyProfileChanges {
+                    name: "  ".into(),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(
+            company
+                .update(CompanyProfileChanges {
+                    name: "示例公司".into(),
+                    short_name: Some("简".repeat(101)),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tenant_defaults_cover_common_dictionaries_and_safe_settings() {
+        let tenant_id = TenantId::new();
+        let dictionaries = default_dictionary_entries(tenant_id);
+        assert_eq!(dictionaries.len(), 19);
+        assert!(dictionaries.iter().any(|entry| {
+            entry.dictionary_type == DictionaryType::Currency
+                && entry.code == "CNY"
+                && entry.name == "人民币"
+        }));
+        assert!(dictionaries.iter().any(|entry| {
+            entry.dictionary_type == DictionaryType::MovementType && entry.code == "inventory_loss"
+        }));
+
+        let settings = default_system_settings(tenant_id, None);
+        assert_eq!(settings.len(), 6);
+        for setting in &settings {
+            setting.validate().unwrap();
+        }
+        let food = settings
+            .iter()
+            .find(|setting| setting.setting_key == FOOD_EXTENSION_SETTING_KEY)
+            .unwrap();
+        assert_eq!(food.value, serde_json::json!(false));
+    }
+
+    #[test]
+    fn employee_requires_at_least_one_business_role() {
+        let error = Employee::new(
+            TenantId::new(),
+            None,
+            "E-001".into(),
+            "业务员".into(),
+            Vec::new(),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("业务角色"));
+    }
+}

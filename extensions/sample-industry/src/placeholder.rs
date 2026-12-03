@@ -1,0 +1,1 @@
+// Sample industry extension crate.
