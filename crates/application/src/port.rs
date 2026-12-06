@@ -355,16 +355,17 @@ pub trait CatalogWritePort:
 
 #[async_trait]
 pub trait PriceStrategyWritePort: Send + Sync {
+    /// 返回实际持久化的实体；幂等重放时返回首次写入的实体，避免调用方拿到未落库的对象。
     async fn create_strategy(
         &self,
         strategy: &jxc_domain::PriceStrategy,
         idempotency_key: &str,
-    ) -> Result<(), AppError>;
+    ) -> Result<jxc_domain::PriceStrategy, AppError>;
     async fn update_strategy(
         &self,
         strategy: &jxc_domain::PriceStrategy,
         idempotency_key: &str,
-    ) -> Result<(), AppError>;
+    ) -> Result<jxc_domain::PriceStrategy, AppError>;
     async fn delete_strategy(
         &self,
         tenant_id: TenantId,

@@ -114,8 +114,6 @@ async fn seed_foundation_defaults(
         .map_err(|error| AppError::infrastructure(error.to_string()))?;
     }
     for setting in default_system_settings(tenant_id, Some(user_id)) {
-        let value = serde_json::to_string(&setting.value)
-            .map_err(|error| AppError::infrastructure(error.to_string()))?;
         sqlx::query(
             r#"INSERT INTO system_settings
                 (id, tenant_id, setting_key, value_json, description, updated_by)
@@ -125,7 +123,7 @@ async fn seed_foundation_defaults(
         .bind(setting.id)
         .bind(setting.tenant_id.as_uuid())
         .bind(setting.setting_key)
-        .bind(value)
+        .bind(sqlx::types::Json(&setting.value))
         .bind(setting.description)
         .bind(setting.updated_by.map(|id| id.as_uuid()))
         .execute(&mut *transaction)

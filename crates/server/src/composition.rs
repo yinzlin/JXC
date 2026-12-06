@@ -93,7 +93,7 @@ async fn build_postgres(config: &Config) -> Result<Option<AppState>> {
             foundation: Arc::new(PgFoundationWriter::new(pool.clone())),
             opening: Arc::new(PgOpeningWriter::new(pool.clone())),
             scale: Arc::new(jxc_infrastructure::PgScaleStore::new(pool.clone())),
-            price_strategy: Arc::new(jxc_infrastructure::price_strategy_pg_stub::PgPriceStrategyWriter),
+            price_strategy: Arc::new(jxc_infrastructure::PgPriceStrategyWriter::new(pool.clone())),
         },
         Arc::new(PgDatabase(pool.clone())),
         build_rate_limiter(config).await,
@@ -251,7 +251,9 @@ impl RepositoryHandles {
             foundation: repositories.foundation_repository(),
             openings: repositories.opening_repository(),
             scale: Arc::new(jxc_infrastructure::PgScaleStore::new(repositories.pool.clone())),
-            price_strategy: Arc::new(jxc_infrastructure::price_strategy_pg_stub::PgPriceStrategyRepository),
+            price_strategy: Arc::new(jxc_infrastructure::PgPriceStrategyRepository::new(
+                repositories.pool.clone(),
+            )),
         }
     }
 }

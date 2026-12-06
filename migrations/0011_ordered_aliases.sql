@@ -17,6 +17,13 @@ ALTER TABLE warehouse_aliases
     ADD COLUMN changed_by UUID REFERENCES users(id),
     ADD COLUMN reason TEXT;
 
+-- 历史重命名可能出现同一对象改回原名（同名历史记录合法）。旧的名称唯一约束
+-- 必须在回填历史别名之前移除，否则回填会因重名冲突而失败；下面末尾原本在回填后
+-- 才 DROP，已前移至此。回填完成后由 partial unique index 仅约束手工别名。
+ALTER TABLE product_aliases DROP CONSTRAINT IF EXISTS product_aliases_tenant_id_owner_id_name_key;
+ALTER TABLE partner_aliases DROP CONSTRAINT IF EXISTS partner_aliases_tenant_id_owner_id_name_key;
+ALTER TABLE warehouse_aliases DROP CONSTRAINT IF EXISTS warehouse_aliases_tenant_id_owner_id_name_key;
+
 WITH ordered AS (
     SELECT id, ROW_NUMBER() OVER (
         PARTITION BY tenant_id, owner_id ORDER BY created_at, id
@@ -94,7 +101,6 @@ ALTER TABLE product_aliases
     ADD CONSTRAINT product_aliases_rename_audit_check CHECK (
         source = 'manual' OR (active AND historical_changed_at IS NOT NULL)
     ),
-    DROP CONSTRAINT product_aliases_tenant_id_owner_id_name_key,
     ADD CONSTRAINT product_aliases_owner_sort_unique UNIQUE (tenant_id, owner_id, sort_order);
 ALTER TABLE partner_aliases
     ALTER COLUMN sort_order SET NOT NULL,
@@ -103,7 +109,6 @@ ALTER TABLE partner_aliases
     ADD CONSTRAINT partner_aliases_rename_audit_check CHECK (
         source = 'manual' OR (active AND historical_changed_at IS NOT NULL)
     ),
-    DROP CONSTRAINT partner_aliases_tenant_id_owner_id_name_key,
     ADD CONSTRAINT partner_aliases_owner_sort_unique UNIQUE (tenant_id, owner_id, sort_order);
 ALTER TABLE warehouse_aliases
     ALTER COLUMN sort_order SET NOT NULL,
@@ -112,7 +117,6 @@ ALTER TABLE warehouse_aliases
     ADD CONSTRAINT warehouse_aliases_rename_audit_check CHECK (
         source = 'manual' OR (active AND historical_changed_at IS NOT NULL)
     ),
-    DROP CONSTRAINT warehouse_aliases_tenant_id_owner_id_name_key,
     ADD CONSTRAINT warehouse_aliases_owner_sort_unique UNIQUE (tenant_id, owner_id, sort_order);
 
 CREATE UNIQUE INDEX product_aliases_manual_name_unique

@@ -17,6 +17,7 @@ use crate::{
     mapping::{parse_purchase_status, parse_sales_status},
     sqlite::{
         catalog::{map_alias, map_barcode, map_category},
+        price_strategy::map_strategy,
         support::{datetime, decimal, optional_text, optional_uuid, text, timestamp, uuid},
     },
 };
@@ -2543,13 +2544,47 @@ impl SqlitePriceStrategyWriter {
     }
 }
 
+async fn load_price_strategy(
+    tx: &mut SqliteConnection,
+    tenant_id: TenantId,
+    id: PriceStrategyId,
+) -> Result<Option<PriceStrategy>, InfraError> {
+    let row = sqlx::query(
+        "SELECT id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at FROM price_strategies WHERE tenant_id=?1 AND id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(id.to_string())
+    .fetch_optional(&mut *tx)
+    .await?;
+    row.as_ref().map(map_strategy).transpose()
+}
+
+async fn replayed_price_strategy_create_id(
+    tx: &mut SqliteConnection,
+    tenant_id: TenantId,
+    key: &str,
+) -> Result<Option<Uuid>, InfraError> {
+    let reference_id: Option<String> = sqlx::query_scalar(
+        "SELECT reference_id FROM idempotency_records WHERE tenant_id=?1 AND idempotency_key=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    reference_id
+        .map(|value| {
+            Uuid::parse_str(&value).map_err(|_| InfraError::message("幂等记录的引用 ID 无效"))
+        })
+        .transpose()
+}
+
 #[async_trait]
 impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
     async fn create_strategy(
         &self,
         strategy: &PriceStrategy,
         key: &str,
-    ) -> Result<(), AppError> {
+    ) -> Result<PriceStrategy, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let inserted = reserve_idempotency(
             &mut tx,
@@ -2561,8 +2596,14 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
         )
         .await?;
         if !inserted {
+            let replay_id = replayed_price_strategy_create_id(&mut tx, strategy.tenant_id, key)
+                .await?
+                .ok_or_else(|| AppError::conflict("幂等记录不存在"))?;
+            let saved = load_price_strategy(&mut tx, strategy.tenant_id, replay_id.into())
+                .await?
+                .ok_or_else(|| AppError::conflict("幂等键已用于其他价格策略创建请求"))?;
             tx.commit().await.map_err(InfraError::from)?;
-            return Ok(());
+            return Ok(saved);
         }
         sqlx::query(
             "INSERT INTO price_strategies (id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
@@ -2584,14 +2625,14 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
         .await
         .map_err(InfraError::from)?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(())
+        Ok(strategy.clone())
     }
 
     async fn update_strategy(
         &self,
         strategy: &PriceStrategy,
         key: &str,
-    ) -> Result<(), AppError> {
+    ) -> Result<PriceStrategy, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let inserted = reserve_idempotency(
             &mut tx,
@@ -2603,8 +2644,11 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
         )
         .await?;
         if !inserted {
+            let saved = load_price_strategy(&mut tx, strategy.tenant_id, strategy.id)
+                .await?
+                .ok_or_else(|| AppError::conflict("幂等键已用于其他价格策略更新请求"))?;
             tx.commit().await.map_err(InfraError::from)?;
-            return Ok(());
+            return Ok(saved);
         }
         sqlx::query(
             "UPDATE price_strategies SET price=?1, effective_from=?2, effective_to=?3, remark=?4, active=?5, updated_at=?6 WHERE tenant_id=?7 AND id=?8"
@@ -2621,7 +2665,7 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
         .await
         .map_err(InfraError::from)?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(())
+        Ok(strategy.clone())
     }
 
     async fn delete_strategy(

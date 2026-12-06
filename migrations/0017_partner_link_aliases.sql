@@ -4,8 +4,10 @@
 
 ALTER TABLE product_partner_links ALTER COLUMN partner_id DROP NOT NULL;
 
+-- 0005 已将该约束显式命名为 uq_product_partner_links_identity（不再依赖
+-- PG 自动生成的 70 字节名称被截断后的不确定结果），这里按显式名精确删除。
 ALTER TABLE product_partner_links
-    DROP CONSTRAINT IF EXISTS product_partner_links_tenant_id_product_id_partner_id_partner_role_key;
+    DROP CONSTRAINT IF EXISTS uq_product_partner_links_identity;
 
 CREATE UNIQUE INDEX uq_product_partner_links_alias ON product_partner_links (
     tenant_id,

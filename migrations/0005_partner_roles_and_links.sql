@@ -19,7 +19,9 @@ CREATE TABLE product_partner_links (
     active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (tenant_id, product_id, partner_id, partner_role),
+    -- 显式命名：PG 自动生成的名称长达 70 字节，会被截断到 63 字节，
+    -- 导致后续迁移无法按完整名精确 DROP（见 0017 注释）。
+    CONSTRAINT uq_product_partner_links_identity UNIQUE (tenant_id, product_id, partner_id, partner_role),
     FOREIGN KEY (tenant_id, product_id) REFERENCES products(tenant_id, id),
     FOREIGN KEY (tenant_id, partner_id) REFERENCES partners(tenant_id, id)
 );

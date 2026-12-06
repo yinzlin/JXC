@@ -120,8 +120,8 @@ async fn migrations_tenant_isolation_constraints_and_append_only_ledger() {
     sqlx::query(
         r#"INSERT INTO stock_movements
            (id, tenant_id, warehouse_id, product_id, movement_type, quantity,
-            balance_after, reference_type, reference_id)
-           VALUES ($1,$2,$3,$4,'adjustment_in',1,1,'test',$5)"#,
+            input_quantity, balance_after, reference_type, reference_id)
+           VALUES ($1,$2,$3,$4,'adjustment_in',1,1,1,'test',$5)"#,
     )
     .bind(jxc_domain::StockMovementId::new().as_uuid())
     .bind(tenant_a.as_uuid())
@@ -195,7 +195,7 @@ async fn postgres_ordered_alias_migration_preserves_history_and_drops_legacy_tab
     ];
     let mut setup = pool.begin().await.unwrap();
     sqlx::query(
-        "INSERT INTO product_units (id, tenant_id, product_id, name, is_base) VALUES ($1,$2,$1,'个',TRUE)",
+        "INSERT INTO product_units (id, tenant_id, product_id, name, factor_to_base, is_base) VALUES ($1,$2,$1,'个',1,TRUE)",
     )
     .bind(product_id)
     .bind(tenant_id.as_uuid())
@@ -242,7 +242,12 @@ async fn postgres_ordered_alias_migration_preserves_history_and_drops_legacy_tab
         } else {
             "旧商品"
         };
-        let changed_at = format!("2026-01-0{}T00:00:00Z", index + 2);
+        let changed_at = chrono::DateTime::parse_from_rfc3339(&format!(
+            "2026-01-0{}T00:00:00Z",
+            index + 2
+        ))
+        .unwrap()
+        .with_timezone(&chrono::Utc);
         sqlx::query(
             "INSERT INTO product_name_history (id, tenant_id, owner_id, old_name, changed_at, changed_by, reason) VALUES ($1,$2,$3,$4,$5,$6,'迁移原因')",
         )

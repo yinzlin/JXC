@@ -127,8 +127,8 @@ impl PriceStrategyService {
             effective_to,
             request.remark.clone(),
         )?;
-        self.writer.create_strategy(&strategy, key).await?;
-        Ok(self.to_dto(actor.tenant_id, strategy).await?)
+        let saved = self.writer.create_strategy(&strategy, key).await?;
+        Ok(self.to_dto(actor.tenant_id, saved).await?)
     }
 
     pub async fn update(
@@ -161,8 +161,8 @@ impl PriceStrategyService {
             _ => None,
         };
         strategy.update(price, effective_from, effective_to, request.remark.clone(), request.active)?;
-        self.writer.update_strategy(&strategy, key).await?;
-        Ok(self.to_dto(actor.tenant_id, strategy).await?)
+        let saved = self.writer.update_strategy(&strategy, key).await?;
+        Ok(self.to_dto(actor.tenant_id, saved).await?)
     }
 
     pub async fn delete(

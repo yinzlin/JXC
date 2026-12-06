@@ -13,7 +13,7 @@ pub mod outbox;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "postgres")]
-pub mod price_strategy_pg_stub;
+pub mod price_strategy_pg;
 #[cfg(feature = "redis")]
 pub mod rate_limit;
 #[cfg(feature = "postgres")]
@@ -40,6 +40,8 @@ pub use outbox::PgOutboxRepository;
 pub use password::Argon2PasswordHasher;
 #[cfg(feature = "postgres")]
 pub use postgres::{PgAdminBootstrap, PgDatabase, PgMigrator};
+#[cfg(feature = "postgres")]
+pub use price_strategy_pg::{PgPriceStrategyRepository, PgPriceStrategyWriter};
 #[cfg(feature = "redis")]
 pub use rate_limit::RedisRateLimitStore;
 #[cfg(feature = "postgres")]
