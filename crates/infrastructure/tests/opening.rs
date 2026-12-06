@@ -354,6 +354,9 @@ mod sqlite {
 mod postgres {
     use std::collections::BTreeSet;
 
+    #[path = "../support/mod.rs"]
+    mod support;
+
     use jxc_application::OpeningWritePort;
     use jxc_domain::*;
     use jxc_infrastructure::{PgOpeningWriter, PgRepositories};
@@ -361,10 +364,7 @@ mod postgres {
     use sqlx::PgPool;
 
     fn database_url() -> String {
-        let url = std::env::var("JXC_INFRA_TEST_DATABASE_URL")
-            .expect("JXC_INFRA_TEST_DATABASE_URL 必须指向专用测试库");
-        assert!(url.contains("_test"), "拒绝在非测试数据库执行重置");
-        url
+        support::postgres_test_database_url("JXC_INFRA_TEST_DATABASE_URL")
     }
 
     #[tokio::test]
@@ -379,7 +379,10 @@ mod postgres {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
+        sqlx::migrate!("../../migrations-v2/postgres")
+            .run(&pool)
+            .await
+            .unwrap();
 
         let tenant_id = TenantId::new();
         let user_id = UserId::new();

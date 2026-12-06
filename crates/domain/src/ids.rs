@@ -4,13 +4,15 @@ use uuid::Uuid;
 
 macro_rules! typed_id {
     ($name:ident) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+        )]
         #[serde(transparent)]
         pub struct $name(pub Uuid);
 
         impl $name {
             pub fn new() -> Self {
-                Self(Uuid::new_v4())
+                Self(Uuid::now_v7())
             }
 
             pub fn from_uuid(value: Uuid) -> Self {
@@ -78,3 +80,18 @@ typed_id!(OpeningBalanceId);
 typed_id!(OpeningInitializationId);
 typed_id!(IndustryExtensionId);
 typed_id!(PriceStrategyId);
+typed_id!(GoodsId);
+typed_id!(SkuId);
+typed_id!(SkuUnitId);
+typed_id!(WarehouseScopeId);
+typed_id!(ExternalMappingId);
+typed_id!(UnitId);
+typed_id!(StockId);
+typed_id!(StockFlowId);
+typed_id!(StockCostFlowId);
+typed_id!(StockBillId);
+typed_id!(StockBillDetailId);
+typed_id!(StockReservationId);
+typed_id!(StockReservationEventId);
+typed_id!(CostLayerId);
+typed_id!(AccountingPeriodId);

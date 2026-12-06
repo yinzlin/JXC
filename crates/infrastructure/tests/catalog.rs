@@ -172,8 +172,15 @@ async fn sqlite_upgrade_from_0003_preserves_legacy_data_and_tenant_foreign_keys(
         query.execute(&pool).await.unwrap();
     }
 
-    SqliteMigrator(pool.clone()).migrate().await.unwrap();
-    SqliteMigrator(pool.clone()).migrate().await.unwrap();
+    // 这是归档 v1 迁移链的升级测试，不经过 v2 启动代际守卫。
+    sqlx::migrate!("../../migrations-sqlite")
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-sqlite")
+        .run(&pool)
+        .await
+        .unwrap();
 
     let defaults: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM dictionary_entries WHERE tenant_id=?1), (SELECT COUNT(*) FROM system_settings WHERE tenant_id=?1)",
@@ -379,8 +386,15 @@ async fn sqlite_ordered_alias_migration_preserves_history_and_drops_legacy_table
         .await
         .unwrap();
 
-    SqliteMigrator(pool.clone()).migrate().await.unwrap();
-    SqliteMigrator(pool.clone()).migrate().await.unwrap();
+    // 这是归档 v1 迁移链的升级测试，不经过 v2 启动代际守卫。
+    sqlx::migrate!("../../migrations-sqlite")
+        .run(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-sqlite")
+        .run(&pool)
+        .await
+        .unwrap();
 
     type MigratedAlias = (
         String,
@@ -956,6 +970,9 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
     let inventory = InventoryService::new(
         repositories.stock_repository(),
         Arc::new(SqliteInventoryWriter::new(pool.clone())),
+        Arc::new(jxc_infrastructure::SqliteWarehouseScopeRepository::new(
+            pool.clone(),
+        )),
     );
 
     let product_root =

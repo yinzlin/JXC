@@ -1,20 +1,28 @@
 mod auth;
 mod foundation;
+mod goods;
 mod inventory;
 mod master_data;
 mod opening;
 mod orders;
 mod price_strategy;
 mod scale;
+mod stock_bills;
+mod stock_ledger;
+mod stock_reservations;
 
 pub use auth::*;
 pub use foundation::*;
+pub use goods::*;
 pub use inventory::*;
 pub use master_data::*;
 pub use opening::*;
 pub use orders::*;
 pub use price_strategy::*;
 pub use scale::*;
+pub use stock_bills::*;
+pub use stock_ledger::*;
+pub use stock_reservations::*;
 
 use crate::error::ApiErrorResponse;
 use axum::{

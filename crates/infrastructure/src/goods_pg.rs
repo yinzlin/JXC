@@ -1,0 +1,448 @@
+#![cfg(feature = "postgres")]
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use sqlx::{
+    Row,
+    postgres::{PgPool, PgRow},
+};
+use uuid::Uuid;
+
+use jxc_domain::*;
+
+pub struct PgGoodsRepository {
+    pool: PgPool,
+}
+
+impl PgGoodsRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl GoodsRepository for PgGoodsRepository {
+    async fn create_goods(&self, goods: &Goods) -> Result<(), DomainError> {
+        goods.validate()?;
+        sqlx::query(
+            r#"INSERT INTO goods (
+                id, tenant_id, category_id, goods_code, name, spec_base, image_url,
+                base_unit_id, track_batch, track_expiry, track_serial, is_service,
+                is_bom_root, purchase_allowed, sales_allowed, production_consumable,
+                manufactured, track_inventory, allow_negative_stock,
+                reference_purchase_price, reference_sale_price, minimum_stock,
+                maximum_stock, tax_rate, note, active, merged_to_goods_id,
+                created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
+                      $20,$21,$22,$23,$24,$25,$26,$27,$28,$29)"#,
+        )
+        .bind(goods.id.as_uuid())
+        .bind(goods.tenant_id.as_uuid())
+        .bind(goods.category_id.map(|id| id.as_uuid()))
+        .bind(&goods.goods_code)
+        .bind(&goods.name)
+        .bind(&goods.spec_base)
+        .bind(&goods.image_url)
+        .bind(goods.base_unit_id.map(|id| id.as_uuid()))
+        .bind(goods.flags.has_batch)
+        .bind(goods.flags.has_expire)
+        .bind(goods.flags.has_serial_number)
+        .bind(goods.flags.is_service)
+        .bind(goods.flags.is_bom_root)
+        .bind(goods.flags.purchase_allowed)
+        .bind(goods.flags.sales_allowed)
+        .bind(goods.flags.production_consumable)
+        .bind(goods.flags.manufactured)
+        .bind(goods.flags.track_inventory)
+        .bind(goods.flags.allow_negative_stock)
+        .bind(goods.reference_purchase_price.map(Price6::to_decimal))
+        .bind(goods.reference_sale_price.map(Price6::to_decimal))
+        .bind(goods.minimum_stock.map(Qty4::to_decimal))
+        .bind(goods.maximum_stock.map(Qty4::to_decimal))
+        .bind(goods.tax_rate.to_decimal())
+        .bind(&goods.note)
+        .bind(goods.active)
+        .bind(goods.merged_to_goods_id.map(|id| id.as_uuid()))
+        .bind(goods.created_at)
+        .bind(goods.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
+    async fn update_goods(&self, goods: &Goods) -> Result<(), DomainError> {
+        goods.validate()?;
+        let result = sqlx::query(
+            r#"UPDATE goods SET
+                category_id=$3, name=$4, spec_base=$5, image_url=$6, base_unit_id=$7,
+                track_batch=$8, track_expiry=$9, track_serial=$10, is_service=$11,
+                is_bom_root=$12, purchase_allowed=$13, sales_allowed=$14,
+                production_consumable=$15, manufactured=$16, track_inventory=$17,
+                allow_negative_stock=$18, reference_purchase_price=$19,
+                reference_sale_price=$20, minimum_stock=$21, maximum_stock=$22,
+                tax_rate=$23, note=$24, active=$25, merged_to_goods_id=$26, updated_at=$27
+               WHERE tenant_id=$1 AND id=$2"#,
+        )
+        .bind(goods.tenant_id.as_uuid())
+        .bind(goods.id.as_uuid())
+        .bind(goods.category_id.map(|id| id.as_uuid()))
+        .bind(&goods.name)
+        .bind(&goods.spec_base)
+        .bind(&goods.image_url)
+        .bind(goods.base_unit_id.map(|id| id.as_uuid()))
+        .bind(goods.flags.has_batch)
+        .bind(goods.flags.has_expire)
+        .bind(goods.flags.has_serial_number)
+        .bind(goods.flags.is_service)
+        .bind(goods.flags.is_bom_root)
+        .bind(goods.flags.purchase_allowed)
+        .bind(goods.flags.sales_allowed)
+        .bind(goods.flags.production_consumable)
+        .bind(goods.flags.manufactured)
+        .bind(goods.flags.track_inventory)
+        .bind(goods.flags.allow_negative_stock)
+        .bind(goods.reference_purchase_price.map(Price6::to_decimal))
+        .bind(goods.reference_sale_price.map(Price6::to_decimal))
+        .bind(goods.minimum_stock.map(Qty4::to_decimal))
+        .bind(goods.maximum_stock.map(Qty4::to_decimal))
+        .bind(goods.tax_rate.to_decimal())
+        .bind(&goods.note)
+        .bind(goods.active)
+        .bind(goods.merged_to_goods_id.map(|id| id.as_uuid()))
+        .bind(goods.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        if result.rows_affected() == 0 {
+            return Err(DomainError::not_found("物料不存在"));
+        }
+        Ok(())
+    }
+
+    async fn find_goods(
+        &self,
+        tenant_id: TenantId,
+        id: GoodsId,
+    ) -> Result<Option<Goods>, DomainError> {
+        let row = sqlx::query(
+            r#"SELECT g.*, u.name AS base_unit_name
+               FROM goods g
+               LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id
+               WHERE g.tenant_id=$1 AND g.id=$2"#,
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        row.as_ref().map(map_goods).transpose()
+    }
+
+    async fn find_goods_by_code(
+        &self,
+        tenant_id: TenantId,
+        code: &str,
+    ) -> Result<Option<Goods>, DomainError> {
+        let row = sqlx::query(
+            r#"SELECT g.*, u.name AS base_unit_name
+               FROM goods g
+               LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id
+               WHERE g.tenant_id=$1 AND g.goods_code=$2"#,
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(code.trim().to_uppercase())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        row.as_ref().map(map_goods).transpose()
+    }
+
+    async fn create_sku(&self, sku: &Sku) -> Result<(), DomainError> {
+        sku.validate()?;
+        sqlx::query(
+            r#"INSERT INTO skus (
+                id, tenant_id, goods_id, sku_code, package_spec, unit_id,
+                conversion_rate, barcode, is_enabled, created_at, updated_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"#,
+        )
+        .bind(sku.id.as_uuid())
+        .bind(sku.tenant_id.as_uuid())
+        .bind(sku.goods_id.as_uuid())
+        .bind(&sku.sku_code)
+        .bind(&sku.package_spec)
+        .bind(sku.unit_id.map(|id| id.as_uuid()))
+        .bind(sku.conversion_rate.to_decimal())
+        .bind(&sku.barcode)
+        .bind(sku.active)
+        .bind(sku.created_at)
+        .bind(sku.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
+    async fn update_sku(&self, sku: &Sku) -> Result<(), DomainError> {
+        sku.validate()?;
+        let result = sqlx::query(
+            r#"UPDATE skus SET package_spec=$3, unit_id=$4, conversion_rate=$5,
+                   barcode=$6, is_enabled=$7, updated_at=$8
+               WHERE tenant_id=$1 AND id=$2"#,
+        )
+        .bind(sku.tenant_id.as_uuid())
+        .bind(sku.id.as_uuid())
+        .bind(&sku.package_spec)
+        .bind(sku.unit_id.map(|id| id.as_uuid()))
+        .bind(sku.conversion_rate.to_decimal())
+        .bind(&sku.barcode)
+        .bind(sku.active)
+        .bind(sku.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        if result.rows_affected() == 0 {
+            return Err(DomainError::not_found("SKU 不存在"));
+        }
+        Ok(())
+    }
+
+    async fn find_sku(&self, tenant_id: TenantId, id: SkuId) -> Result<Option<Sku>, DomainError> {
+        let row = sqlx::query(
+            r#"SELECT s.*, u.name AS unit_name
+               FROM skus s
+               LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id
+               WHERE s.tenant_id=$1 AND s.id=$2"#,
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        row.as_ref().map(map_sku).transpose()
+    }
+
+    async fn find_sku_by_code(
+        &self,
+        tenant_id: TenantId,
+        code: &str,
+    ) -> Result<Option<Sku>, DomainError> {
+        let row = sqlx::query(
+            r#"SELECT s.*, u.name AS unit_name
+               FROM skus s
+               LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id
+               WHERE s.tenant_id=$1 AND s.sku_code=$2"#,
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(code.trim().to_uppercase())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        row.as_ref().map(map_sku).transpose()
+    }
+
+    async fn list_skus(
+        &self,
+        tenant_id: TenantId,
+        goods_id: Option<GoodsId>,
+    ) -> Result<Vec<Sku>, DomainError> {
+        let rows = if let Some(goods_id) = goods_id {
+            sqlx::query(
+                r#"SELECT s.*, u.name AS unit_name
+                   FROM skus s
+                   LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id
+                   WHERE s.tenant_id=$1 AND s.goods_id=$2
+                   ORDER BY s.sku_code"#,
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(goods_id.as_uuid())
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                r#"SELECT s.*, u.name AS unit_name
+                   FROM skus s
+                   LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id
+                   WHERE s.tenant_id=$1
+                   ORDER BY s.sku_code"#,
+            )
+            .bind(tenant_id.as_uuid())
+            .fetch_all(&self.pool)
+            .await
+        }
+        .map_err(map_sqlx_error)?;
+        rows.iter().map(map_sku).collect()
+    }
+
+    async fn create_sku_unit(&self, unit: &SkuUnit) -> Result<(), DomainError> {
+        sqlx::query(
+            r#"INSERT INTO sku_units
+             (id,tenant_id,sku_id,name,factor_to_base,is_base,active,created_at,updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)"#,
+        )
+        .bind(unit.id.as_uuid())
+        .bind(unit.tenant_id.as_uuid())
+        .bind(unit.sku_id.as_uuid())
+        .bind(&unit.name)
+        .bind(unit.factor_to_base.to_decimal())
+        .bind(unit.is_base)
+        .bind(unit.active)
+        .bind(unit.created_at)
+        .bind(unit.updated_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
+    async fn list_sku_units(
+        &self,
+        tenant_id: TenantId,
+        sku_id: SkuId,
+    ) -> Result<Vec<SkuUnit>, DomainError> {
+        let rows = sqlx::query(
+            r#"SELECT * FROM sku_units
+               WHERE tenant_id=$1 AND sku_id=$2
+               ORDER BY is_base DESC,name"#,
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(sku_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        rows.iter()
+            .map(|row| {
+                Ok(SkuUnit {
+                    id: read_uuid(row, "id")?.into(),
+                    tenant_id: read_uuid(row, "tenant_id")?.into(),
+                    sku_id: read_uuid(row, "sku_id")?.into(),
+                    name: read_string(row, "name")?,
+                    factor_to_base: Rate6::from_decimal(read_decimal(row, "factor_to_base")?)?,
+                    is_base: read_bool(row, "is_base")?,
+                    active: read_bool(row, "active")?,
+                    created_at: read_datetime(row, "created_at")?,
+                    updated_at: read_datetime(row, "updated_at")?,
+                })
+            })
+            .collect()
+    }
+}
+
+fn map_goods(row: &PgRow) -> Result<Goods, DomainError> {
+    let reference_purchase_price = read_optional_decimal(row, "reference_purchase_price")?
+        .map(Price6::from_decimal)
+        .transpose()?;
+    let reference_sale_price = read_optional_decimal(row, "reference_sale_price")?
+        .map(Price6::from_decimal)
+        .transpose()?;
+    let minimum_stock = read_optional_decimal(row, "minimum_stock")?
+        .map(Qty4::from_decimal)
+        .transpose()?;
+    let maximum_stock = read_optional_decimal(row, "maximum_stock")?
+        .map(Qty4::from_decimal)
+        .transpose()?;
+
+    Ok(Goods {
+        id: read_uuid(row, "id")?.into(),
+        tenant_id: read_uuid(row, "tenant_id")?.into(),
+        category_id: read_optional_uuid(row, "category_id")?.map(CategoryId::from),
+        goods_code: read_string(row, "goods_code")?,
+        name: read_string(row, "name")?,
+        spec_base: read_optional_string(row, "spec_base")?,
+        image_url: read_optional_string(row, "image_url")?,
+        base_unit_id: read_optional_uuid(row, "base_unit_id")?.map(UnitId::from),
+        base_unit_name: read_optional_string(row, "base_unit_name")?.unwrap_or_default(),
+        flags: GoodsFlags {
+            has_batch: read_bool(row, "track_batch")?,
+            has_expire: read_bool(row, "track_expiry")?,
+            has_serial_number: read_bool(row, "track_serial")?,
+            is_service: read_bool(row, "is_service")?,
+            is_bom_root: read_bool(row, "is_bom_root")?,
+            purchase_allowed: read_bool(row, "purchase_allowed")?,
+            sales_allowed: read_bool(row, "sales_allowed")?,
+            production_consumable: read_bool(row, "production_consumable")?,
+            manufactured: read_bool(row, "manufactured")?,
+            track_inventory: read_bool(row, "track_inventory")?,
+            allow_negative_stock: read_bool(row, "allow_negative_stock")?,
+        },
+        reference_purchase_price,
+        reference_sale_price,
+        minimum_stock,
+        maximum_stock,
+        tax_rate: Rate6::from_decimal(read_decimal(row, "tax_rate")?)?,
+        note: read_optional_string(row, "note")?,
+        active: read_bool(row, "active")?,
+        merged_to_goods_id: read_optional_uuid(row, "merged_to_goods_id")?.map(GoodsId::from),
+        created_at: read_datetime(row, "created_at")?,
+        updated_at: read_datetime(row, "updated_at")?,
+    })
+}
+
+fn map_sku(row: &PgRow) -> Result<Sku, DomainError> {
+    Ok(Sku {
+        id: read_uuid(row, "id")?.into(),
+        tenant_id: read_uuid(row, "tenant_id")?.into(),
+        goods_id: read_uuid(row, "goods_id")?.into(),
+        sku_code: read_string(row, "sku_code")?,
+        barcode: read_optional_string(row, "barcode")?,
+        package_spec: read_optional_string(row, "package_spec")?,
+        unit_id: read_optional_uuid(row, "unit_id")?.map(UnitId::from),
+        unit_name: read_optional_string(row, "unit_name")?.unwrap_or_default(),
+        conversion_rate: Rate6::from_decimal(read_decimal(row, "conversion_rate")?)?,
+        active: read_bool(row, "is_enabled")?,
+        created_at: read_datetime(row, "created_at")?,
+        updated_at: read_datetime(row, "updated_at")?,
+    })
+}
+
+fn read_uuid(row: &PgRow, column: &str) -> Result<Uuid, DomainError> {
+    row.try_get::<Uuid, _>(column).map_err(map_sqlx_error)
+}
+
+fn read_optional_uuid(row: &PgRow, column: &str) -> Result<Option<Uuid>, DomainError> {
+    row.try_get::<Option<Uuid>, _>(column)
+        .map_err(map_sqlx_error)
+}
+
+fn read_string(row: &PgRow, column: &str) -> Result<String, DomainError> {
+    row.try_get::<String, _>(column).map_err(map_sqlx_error)
+}
+
+fn read_optional_string(row: &PgRow, column: &str) -> Result<Option<String>, DomainError> {
+    row.try_get::<Option<String>, _>(column)
+        .map_err(map_sqlx_error)
+}
+
+fn read_bool(row: &PgRow, column: &str) -> Result<bool, DomainError> {
+    row.try_get::<bool, _>(column).map_err(map_sqlx_error)
+}
+
+fn read_decimal(row: &PgRow, column: &str) -> Result<Decimal, DomainError> {
+    row.try_get::<Decimal, _>(column).map_err(map_sqlx_error)
+}
+
+fn read_optional_decimal(row: &PgRow, column: &str) -> Result<Option<Decimal>, DomainError> {
+    row.try_get::<Option<Decimal>, _>(column)
+        .map_err(map_sqlx_error)
+}
+
+fn read_datetime(row: &PgRow, column: &str) -> Result<DateTime<Utc>, DomainError> {
+    row.try_get::<DateTime<Utc>, _>(column)
+        .map_err(map_sqlx_error)
+}
+
+fn map_sqlx_error(error: sqlx::Error) -> DomainError {
+    if let Some(database_error) = error.as_database_error() {
+        if database_error.is_unique_violation() {
+            return DomainError::conflict("编码或唯一约束冲突");
+        }
+        if database_error.is_foreign_key_violation() {
+            return DomainError::not_found("关联的租户、分类、单位、物料或 SKU 不存在");
+        }
+        if database_error.is_check_violation() {
+            return DomainError::validation(database_error.message());
+        }
+    }
+    DomainError::infrastructure(error.to_string())
+}

@@ -43,7 +43,7 @@ impl FoodProductProfile {
     ) -> Result<Self, DomainError> {
         let now = Utc::now();
         let mut profile = Self {
-            id: Uuid::new_v4(),
+            id: Uuid::now_v7(),
             tenant_id,
             product_id,
             shelf_life_days,

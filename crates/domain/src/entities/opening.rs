@@ -75,7 +75,7 @@ impl OpeningStockLine {
         validate_base_quantity(quantity)?;
         validate_money(unit_cost, "期初单位成本")?;
         let line = Self {
-            id: uuid::Uuid::new_v4(),
+            id: uuid::Uuid::now_v7(),
             warehouse_id,
             product_id,
             quantity,

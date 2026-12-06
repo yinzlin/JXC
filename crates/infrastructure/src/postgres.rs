@@ -22,7 +22,8 @@ pub struct PgMigrator(pub PgPool);
 #[async_trait]
 impl Migrator for PgMigrator {
     async fn migrate(&self) -> Result<(), AppError> {
-        sqlx::migrate!("../../migrations")
+        crate::generation::ensure_postgres_generation(&self.0).await?;
+        sqlx::migrate!("../../migrations-v2/postgres")
             .run(&self.0)
             .await
             .map_err(|error| AppError::infrastructure(error.to_string()))

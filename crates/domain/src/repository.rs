@@ -123,6 +123,27 @@ pub trait SalesOrderRepository: Send + Sync {
     ) -> Result<Page<SalesOrder>, DomainError>;
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StockScope {
+    /// `None` means all warehouses and is reserved for explicitly privileged
+    /// system/application callers. `Some(empty)` means no accessible warehouse.
+    pub warehouse_ids: Option<BTreeSet<WarehouseId>>,
+}
+
+impl StockScope {
+    pub fn all() -> Self {
+        Self {
+            warehouse_ids: None,
+        }
+    }
+
+    pub fn restricted(ids: impl IntoIterator<Item = WarehouseId>) -> Self {
+        Self {
+            warehouse_ids: Some(ids.into_iter().collect()),
+        }
+    }
+}
+
 #[async_trait]
 pub trait StockRepository: Send + Sync {
     async fn list_balances(
@@ -130,6 +151,7 @@ pub trait StockRepository: Send + Sync {
         tenant_id: TenantId,
         warehouse_id: Option<WarehouseId>,
         product_id: Option<ProductId>,
+        scope: &StockScope,
         pagination: Pagination,
     ) -> Result<Page<StockBalance>, DomainError>;
     async fn list_movements(
@@ -137,6 +159,7 @@ pub trait StockRepository: Send + Sync {
         tenant_id: TenantId,
         warehouse_id: Option<WarehouseId>,
         product_id: Option<ProductId>,
+        scope: &StockScope,
         pagination: Pagination,
     ) -> Result<Page<StockMovement>, DomainError>;
 }
@@ -389,7 +412,11 @@ pub trait AuditLogRepository: Send + Sync {
 pub trait PriceStrategyRepository: Send + Sync {
     async fn create(&self, strategy: &crate::PriceStrategy) -> Result<(), DomainError>;
     async fn update(&self, strategy: &crate::PriceStrategy) -> Result<(), DomainError>;
-    async fn delete(&self, tenant_id: TenantId, id: crate::PriceStrategyId) -> Result<(), DomainError>;
+    async fn delete(
+        &self,
+        tenant_id: TenantId,
+        id: crate::PriceStrategyId,
+    ) -> Result<(), DomainError>;
     async fn find(
         &self,
         tenant_id: TenantId,

@@ -8,6 +8,31 @@ use jxc_domain::*;
 
 use crate::{error::database_to_domain, mapping::parse_movement_type};
 
+fn push_pg_scope(
+    query: &mut QueryBuilder<Postgres>,
+    scope: &StockScope,
+    requested_warehouse: Option<WarehouseId>,
+) -> Result<bool, DomainError> {
+    let Some(ids) = &scope.warehouse_ids else {
+        return Ok(true);
+    };
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    if let Some(requested) = requested_warehouse
+        && !ids.contains(&requested)
+    {
+        return Ok(false);
+    }
+    query.push(" AND warehouse_id IN (");
+    let mut separated = query.separated(", ");
+    for id in ids {
+        separated.push_bind(id.as_uuid());
+    }
+    separated.push_unseparated(")");
+    Ok(true)
+}
+
 #[derive(Debug, FromRow)]
 struct StockBalanceRow {
     warehouse_id: Uuid,
@@ -52,6 +77,7 @@ impl StockRepository for PgStockRepository {
         tenant_id: TenantId,
         warehouse_id: Option<WarehouseId>,
         product_id: Option<ProductId>,
+        scope: &StockScope,
         pagination: Pagination,
     ) -> Result<Page<StockBalance>, DomainError> {
         let mut count_query =
@@ -66,6 +92,12 @@ impl StockRepository for PgStockRepository {
             count_query
                 .push(" AND product_id = ")
                 .push_bind(product_id.as_uuid());
+        }
+        if !push_pg_scope(&mut count_query, scope, warehouse_id)? {
+            return Ok(Page {
+                items: Vec::new(),
+                total: 0,
+            });
         }
         let total: i64 = count_query
             .build_query_scalar()
@@ -87,6 +119,7 @@ impl StockRepository for PgStockRepository {
                 .push(" AND product_id = ")
                 .push_bind(product_id.as_uuid());
         }
+        push_pg_scope(&mut query, scope, warehouse_id)?;
         query
             .push(" ORDER BY updated_at DESC, product_id DESC LIMIT ")
             .push_bind(pagination.limit)
@@ -115,6 +148,7 @@ impl StockRepository for PgStockRepository {
         tenant_id: TenantId,
         warehouse_id: Option<WarehouseId>,
         product_id: Option<ProductId>,
+        scope: &StockScope,
         pagination: Pagination,
     ) -> Result<Page<StockMovement>, DomainError> {
         let mut count_query = QueryBuilder::<Postgres>::new(
@@ -130,6 +164,12 @@ impl StockRepository for PgStockRepository {
             count_query
                 .push(" AND product_id = ")
                 .push_bind(product_id.as_uuid());
+        }
+        if !push_pg_scope(&mut count_query, scope, warehouse_id)? {
+            return Ok(Page {
+                items: Vec::new(),
+                total: 0,
+            });
         }
         let total: i64 = count_query
             .build_query_scalar()
@@ -151,6 +191,7 @@ impl StockRepository for PgStockRepository {
                 .push(" AND product_id = ")
                 .push_bind(product_id.as_uuid());
         }
+        push_pg_scope(&mut query, scope, warehouse_id)?;
         query
             .push(" ORDER BY created_at DESC, id DESC LIMIT ")
             .push_bind(pagination.limit)

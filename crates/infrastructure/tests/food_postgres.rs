@@ -1,5 +1,7 @@
 #![cfg(feature = "postgres")]
 
+mod support;
+
 use std::sync::Arc;
 
 use jxc_application::{ActorContext, FoundationService, FoundationWritePort, Migrator};
@@ -10,8 +12,7 @@ use serde_json::json;
 use sqlx::PgPool;
 
 fn database_url() -> String {
-    std::env::var("JXC_INFRA_TEST_DATABASE_URL")
-        .expect("JXC_INFRA_TEST_DATABASE_URL must point to a disposable PostgreSQL database")
+    support::postgres_test_database_url("JXC_INFRA_TEST_DATABASE_URL")
 }
 
 async fn bootstrap(pool: &PgPool, name: &str) -> (ActorContext, ProductId) {

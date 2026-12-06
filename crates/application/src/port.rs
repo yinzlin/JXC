@@ -460,20 +460,20 @@ pub struct DefaultDocumentNumberGenerator;
 
 impl DocumentNumberGenerator for DefaultDocumentNumberGenerator {
     fn next_purchase(&self, tenant_id: TenantId) -> String {
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let suffix = uuid::Uuid::now_v7().simple().to_string();
         format!(
             "PO-{}-{}",
             &tenant_id.to_string()[..8],
-            suffix[..8].to_uppercase()
+            suffix[20..32].to_uppercase()
         )
     }
 
     fn next_sales(&self, tenant_id: TenantId) -> String {
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let suffix = uuid::Uuid::now_v7().simple().to_string();
         format!(
             "SO-{}-{}",
             &tenant_id.to_string()[..8],
-            suffix[..8].to_uppercase()
+            suffix[20..32].to_uppercase()
         )
     }
 }

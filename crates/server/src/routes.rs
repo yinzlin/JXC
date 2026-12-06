@@ -42,6 +42,10 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/auth/me", get(me))
         .route("/auth/permissions", get(permissions))
         .route("/auth/password", post(change_password))
+        .route("/v2/goods", post(create_goods))
+        .route("/v2/goods/{id}", get(get_goods))
+        .route("/v2/skus", get(list_skus).post(create_sku))
+        .route("/v2/units", get(list_units).post(create_unit))
         .route("/products", get(list_products).post(create_product))
         .route(
             "/products/{id}",
@@ -176,6 +180,31 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/inventory/balances", get(list_stock_balances))
         .route("/inventory/movements", get(list_stock_movements))
         .route("/inventory/adjustments", post(adjust_stock))
+        .route("/stock-bills", post(create_stock_bill))
+        .route("/stock-bills/{id}", get(get_stock_bill))
+        .route("/stock-bills/{id}/submit", post(submit_stock_bill))
+        .route("/stock-bills/{id}/approve", post(approve_stock_bill))
+        .route("/stock-bills/{id}/void", post(void_stock_bill))
+        .route("/stock-bills/{id}/execute", post(execute_stock_bill))
+        .route("/v2/stocks", get(list_stock_balances_v2))
+        .route("/v2/stock-flows", get(list_stock_flows_v2))
+        .route(
+            "/v2/stock-reservations",
+            get(list_stock_reservations).post(create_stock_reservation),
+        )
+        .route("/v2/stock-reservations/{id}", get(get_stock_reservation))
+        .route(
+            "/v2/stock-reservations/{id}/events",
+            get(list_stock_reservation_events),
+        )
+        .route(
+            "/v2/stock-reservations/{id}/release",
+            post(release_stock_reservation),
+        )
+        .route(
+            "/v2/stock-reservations/{id}/consume",
+            post(consume_stock_reservation),
+        )
         .route(
             "/opening-initialization",
             get(get_opening_initialization).post(initialize_opening),
@@ -200,7 +229,10 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/dictionaries/{id}", put(update_dictionary_entry))
         .route("/settings", get(list_settings))
         .route("/settings/{key}", put(save_setting))
-        .route("/price-strategies", get(list_price_strategies).post(create_price_strategy))
+        .route(
+            "/price-strategies",
+            get(list_price_strategies).post(create_price_strategy),
+        )
         .route(
             "/price-strategies/{id}",
             put(update_price_strategy).delete(delete_price_strategy),

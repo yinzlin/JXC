@@ -1,16 +1,21 @@
 mod auth;
 mod food;
 mod foundation;
+mod goods;
 mod import;
 mod inventory;
 mod master_data;
 mod opening;
 mod orders;
 mod price_strategy;
+mod stock_bills;
+mod stock_ledger;
+mod stock_reservations;
 
 pub use auth::*;
 pub use food::*;
 pub use foundation::*;
+pub use goods::*;
 pub use import::*;
 pub use inventory::*;
 pub use jxc_domain::{DictionaryType, EmployeeRole, FoodCapabilities, OpeningBalanceKind};
@@ -18,6 +23,9 @@ pub use master_data::*;
 pub use opening::*;
 pub use orders::*;
 pub use price_strategy::*;
+pub use stock_bills::*;
+pub use stock_ledger::*;
+pub use stock_reservations::*;
 
 use serde::{Deserialize, Serialize};
 

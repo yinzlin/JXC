@@ -44,7 +44,8 @@ pub struct SqliteMigrator(pub SqlitePool);
 #[async_trait]
 impl Migrator for SqliteMigrator {
     async fn migrate(&self) -> Result<(), AppError> {
-        sqlx::migrate!("../../migrations-sqlite")
+        crate::generation::ensure_sqlite_generation(&self.0).await?;
+        sqlx::migrate!("../../migrations-v2/sqlite")
             .run(&self.0)
             .await
             .map_err(|error| AppError::infrastructure(error.to_string()))

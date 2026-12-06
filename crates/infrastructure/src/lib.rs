@@ -1,4 +1,5 @@
 pub mod error;
+pub mod generation;
 pub mod mapping;
 pub mod password;
 
@@ -6,6 +7,14 @@ pub mod password;
 pub mod bundle;
 #[cfg(feature = "postgres")]
 pub mod foundation_write;
+#[cfg(feature = "postgres")]
+pub mod goods_pg;
+#[cfg(feature = "sqlite")]
+pub mod goods_sqlite;
+#[cfg(feature = "postgres")]
+pub mod ledger_pg;
+#[cfg(feature = "sqlite")]
+pub mod ledger_sqlite;
 #[cfg(feature = "postgres")]
 pub mod opening_write;
 #[cfg(feature = "postgres")]
@@ -19,12 +28,32 @@ pub mod rate_limit;
 #[cfg(feature = "postgres")]
 pub mod repositories;
 #[cfg(feature = "postgres")]
+pub mod reservation_pg;
+#[cfg(feature = "sqlite")]
+pub mod reservation_sqlite;
+#[cfg(feature = "postgres")]
 pub mod scale_pg;
 #[cfg(feature = "sqlite")]
 pub mod scale_sqlite;
 pub mod sku;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+#[cfg(feature = "postgres")]
+pub mod stock_bill_pg;
+#[cfg(feature = "sqlite")]
+pub mod stock_bill_sqlite;
+#[cfg(feature = "postgres")]
+pub mod stock_query_pg;
+#[cfg(feature = "sqlite")]
+pub mod stock_query_sqlite;
+#[cfg(feature = "postgres")]
+pub mod unit_pg;
+#[cfg(feature = "sqlite")]
+pub mod unit_sqlite;
+#[cfg(feature = "postgres")]
+pub mod warehouse_scope_pg;
+#[cfg(feature = "sqlite")]
+pub mod warehouse_scope_sqlite;
 #[cfg(feature = "postgres")]
 pub mod write;
 
@@ -33,6 +62,14 @@ pub use bundle::PgRepositories;
 pub use error::InfraError;
 #[cfg(feature = "postgres")]
 pub use foundation_write::PgFoundationWriter;
+#[cfg(feature = "postgres")]
+pub use goods_pg::PgGoodsRepository;
+#[cfg(feature = "sqlite")]
+pub use goods_sqlite::SqliteGoodsRepository;
+#[cfg(feature = "postgres")]
+pub use ledger_pg::PgStockLedger;
+#[cfg(feature = "sqlite")]
+pub use ledger_sqlite::SqliteStockLedger;
 #[cfg(feature = "postgres")]
 pub use opening_write::PgOpeningWriter;
 #[cfg(feature = "postgres")]
@@ -44,6 +81,10 @@ pub use postgres::{PgAdminBootstrap, PgDatabase, PgMigrator};
 pub use price_strategy_pg::{PgPriceStrategyRepository, PgPriceStrategyWriter};
 #[cfg(feature = "redis")]
 pub use rate_limit::RedisRateLimitStore;
+#[cfg(feature = "postgres")]
+pub use reservation_pg::PgStockReservationRepository;
+#[cfg(feature = "sqlite")]
+pub use reservation_sqlite::SqliteStockReservationRepository;
 #[cfg(feature = "postgres")]
 pub use scale_pg::PgScaleStore;
 #[cfg(feature = "sqlite")]
@@ -57,8 +98,25 @@ pub use sqlite::{
     SqliteAdminBootstrap, SqliteCatalogWriter, SqliteDatabase, SqliteFoundationWriter,
     SqliteInventoryWriter, SqliteMasterDataWriter, SqliteMigrator, SqliteOpeningRepository,
     SqliteOpeningWriter, SqliteOutboxRepository, SqlitePriceStrategyRepository,
-    SqlitePriceStrategyWriter, SqlitePurchaseOrderWriter, SqliteRepositories, SqliteSalesOrderWriter,
+    SqlitePriceStrategyWriter, SqlitePurchaseOrderWriter, SqliteRepositories,
+    SqliteSalesOrderWriter,
 };
+#[cfg(feature = "postgres")]
+pub use stock_bill_pg::PgStockBillRepository;
+#[cfg(feature = "sqlite")]
+pub use stock_bill_sqlite::SqliteStockBillRepository;
+#[cfg(feature = "postgres")]
+pub use stock_query_pg::PgStockQueryRepository;
+#[cfg(feature = "sqlite")]
+pub use stock_query_sqlite::SqliteStockQueryRepository;
+#[cfg(feature = "postgres")]
+pub use unit_pg::PgUnitRepository;
+#[cfg(feature = "sqlite")]
+pub use unit_sqlite::SqliteUnitRepository;
+#[cfg(feature = "postgres")]
+pub use warehouse_scope_pg::PgWarehouseScopeRepository;
+#[cfg(feature = "sqlite")]
+pub use warehouse_scope_sqlite::SqliteWarehouseScopeRepository;
 #[cfg(feature = "postgres")]
 pub use write::{
     PgCatalogWriter, PgInventoryWriter, PgMasterDataWriter, PgPurchaseOrderWriter,

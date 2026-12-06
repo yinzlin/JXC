@@ -20,6 +20,31 @@ use crate::{
     },
 };
 
+fn push_sqlite_scope(
+    query: &mut QueryBuilder<Sqlite>,
+    scope: &StockScope,
+    requested_warehouse: Option<WarehouseId>,
+) -> bool {
+    let Some(ids) = &scope.warehouse_ids else {
+        return true;
+    };
+    if ids.is_empty() {
+        return false;
+    }
+    if let Some(requested) = requested_warehouse
+        && !ids.contains(&requested)
+    {
+        return false;
+    }
+    query.push(" AND warehouse_id IN (");
+    let mut separated = query.separated(", ");
+    for id in ids {
+        separated.push_bind(id.to_string());
+    }
+    separated.push_unseparated(")");
+    true
+}
+
 const PRODUCT_COLUMNS: &str = "id, tenant_id, sku, name, specification, unit, base_unit_id, category_id, purchase_allowed, sales_allowed, production_consumable, manufactured, unit_group_id, reference_purchase_price, reference_sale_price, minimum_stock, maximum_stock, track_inventory, allow_negative_stock, tax_rate, note, active, created_at, updated_at, image_url";
 const WAREHOUSE_COLUMNS: &str = "id, tenant_id, code, name, address, category_id, warehouse_type, manager_id, counts_for_availability, note, active, created_at, updated_at";
 const PARTNER_COLUMNS: &str = "id, tenant_id, kind, is_supplier, is_customer, category_id, address, taxpayer_type, tax_number, invoice_address, invoice_phone, bank_account, credit_limit, payment_term_days, region_id, note, code, name, contact_name, phone, active, created_at, updated_at";
@@ -947,6 +972,7 @@ impl StockRepository for SqliteStockRepository {
         tenant_id: TenantId,
         warehouse_id: Option<WarehouseId>,
         product_id: Option<ProductId>,
+        scope: &StockScope,
         pagination: Pagination,
     ) -> Result<Page<StockBalance>, DomainError> {
         let mut count =
@@ -957,6 +983,12 @@ impl StockRepository for SqliteStockRepository {
         }
         if let Some(id) = product_id {
             count.push(" AND product_id = ").push_bind(id.to_string());
+        }
+        if !push_sqlite_scope(&mut count, scope, warehouse_id) {
+            return Ok(Page {
+                items: Vec::new(),
+                total: 0,
+            });
         }
         let total = count
             .build_query_scalar()
@@ -974,6 +1006,7 @@ impl StockRepository for SqliteStockRepository {
         if let Some(id) = product_id {
             query.push(" AND product_id = ").push_bind(id.to_string());
         }
+        push_sqlite_scope(&mut query, scope, warehouse_id);
         query
             .push(" ORDER BY updated_at DESC, product_id DESC LIMIT ")
             .push_bind(pagination.limit)
@@ -1005,6 +1038,7 @@ impl StockRepository for SqliteStockRepository {
         tenant_id: TenantId,
         warehouse_id: Option<WarehouseId>,
         product_id: Option<ProductId>,
+        scope: &StockScope,
         pagination: Pagination,
     ) -> Result<Page<StockMovement>, DomainError> {
         let mut count =
@@ -1015,6 +1049,12 @@ impl StockRepository for SqliteStockRepository {
         }
         if let Some(id) = product_id {
             count.push(" AND product_id = ").push_bind(id.to_string());
+        }
+        if !push_sqlite_scope(&mut count, scope, warehouse_id) {
+            return Ok(Page {
+                items: Vec::new(),
+                total: 0,
+            });
         }
         let total = count
             .build_query_scalar()
@@ -1032,6 +1072,7 @@ impl StockRepository for SqliteStockRepository {
         if let Some(id) = product_id {
             query.push(" AND product_id = ").push_bind(id.to_string());
         }
+        push_sqlite_scope(&mut query, scope, warehouse_id);
         query
             .push(" ORDER BY created_at DESC, id DESC LIMIT ")
             .push_bind(pagination.limit)

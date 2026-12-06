@@ -175,7 +175,7 @@ mod sqlite {
             item.dictionary_type == DictionaryType::Currency && item.code == "CNY"
         }));
         let settings = service.list_settings(actor).await.unwrap();
-        assert_eq!(settings.len(), 5);
+        assert_eq!(settings.len(), 6);
         assert!(settings.iter().any(|item| {
             item.setting_key == "inventory.costing_method" && item.value == json!("moving_average")
         }));
@@ -316,12 +316,15 @@ mod sqlite {
             .unwrap();
         assert_eq!(setting.value, json!("monthly_average"));
         assert_eq!(replayed_setting.value, json!("monthly_average"));
-        assert_eq!(service.list_settings(actor).await.unwrap().len(), 5);
+        assert_eq!(service.list_settings(actor).await.unwrap().len(), 6);
     }
 }
 
 #[cfg(feature = "postgres")]
 mod postgres {
+    #[path = "../support/mod.rs"]
+    mod support;
+
     use chrono::Utc;
     use jxc_application::{
         ActorContext, AdminBootstrap, FoundationService, FoundationWritePort, Migrator,
@@ -333,8 +336,7 @@ mod postgres {
     use sqlx::PgPool;
 
     fn database_url() -> String {
-        std::env::var("JXC_INFRA_TEST_DATABASE_URL")
-            .expect("JXC_INFRA_TEST_DATABASE_URL must point to a disposable PostgreSQL database")
+        support::postgres_test_database_url("JXC_INFRA_TEST_DATABASE_URL")
     }
 
     #[tokio::test]

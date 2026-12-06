@@ -1,0 +1,61 @@
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateStockBillRequest {
+    pub bill_type: String,
+    pub warehouse_id: Option<Uuid>,
+    pub target_warehouse_id: Option<Uuid>,
+    pub partner_id: Option<Uuid>,
+    pub remark: Option<String>,
+    #[serde(default)]
+    pub lines: Vec<CreateStockBillLineRequest>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateStockBillLineRequest {
+    pub sku_id: Uuid,
+    #[serde(default)]
+    pub batch_no: Option<String>,
+    pub quantity: String,
+    pub unit_price: Option<String>,
+    pub remark: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecuteStockBillRequest {
+    #[serde(default)]
+    pub lines: Vec<ExecuteStockBillLineRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecuteStockBillLineRequest {
+    pub detail_id: Uuid,
+    pub quantity: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StockBillDto {
+    pub id: Uuid,
+    pub bill_type: String,
+    pub bill_no: String,
+    pub status: String,
+    pub warehouse_id: Option<Uuid>,
+    pub target_warehouse_id: Option<Uuid>,
+    pub version: i64,
+    pub details: Vec<StockBillDetailDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StockBillDetailDto {
+    pub id: Uuid,
+    pub line_no: i32,
+    pub sku_id: Uuid,
+    pub batch_no: String,
+    pub quantity: String,
+    pub executed_quantity: String,
+    pub unit_price: Option<String>,
+    pub amount: Option<String>,
+    pub cost_price: Option<String>,
+    pub cost_amount: Option<String>,
+}

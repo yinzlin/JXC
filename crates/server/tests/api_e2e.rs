@@ -28,7 +28,15 @@ impl Drop for ServerProcess {
 fn test_database_url() -> String {
     let url = std::env::var("JXC_TEST_DATABASE_URL")
         .expect("JXC_TEST_DATABASE_URL 必须指向专用测试库（数据库名应以 _test 结尾）");
-    assert!(url.contains("_test"), "拒绝在非测试数据库执行重置");
+    let (before_query, _) = url.split_once('?').unwrap_or((&url, ""));
+    let database = before_query
+        .rsplit_once('/')
+        .map(|(_, database)| database)
+        .unwrap_or_default();
+    assert!(
+        database.ends_with("_test"),
+        "拒绝在非测试数据库执行重置：数据库名 `{database}` 必须以 `_test` 结尾"
+    );
     url
 }
 

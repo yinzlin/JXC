@@ -10,7 +10,8 @@ use jxc_domain::{
     NameOwnerKind, Page, PartnerRepository, PartnerRole, ProductId, ProductRepository,
     PurchaseOrder, PurchaseOrderId, PurchaseOrderLine, PurchaseOrderRepository, ReceiptLine,
     SalesOrder, SalesOrderId, SalesOrderLine, SalesOrderRepository, ShipmentLine, StockBalance,
-    StockMovement, StockRepository, TenantId, WarehouseId, WarehouseRepository,
+    StockMovement, StockRepository, StockScope, TenantId, WarehouseAccess, WarehouseId,
+    WarehouseRepository, WarehouseScopeRepository,
 };
 
 use crate::{
@@ -659,11 +660,62 @@ async fn resolve_order_unit(
 pub struct InventoryService {
     stock: Arc<dyn StockRepository>,
     writer: Arc<dyn InventoryWritePort>,
+    warehouse_scopes: Arc<dyn WarehouseScopeRepository>,
 }
 
 impl InventoryService {
-    pub fn new(stock: Arc<dyn StockRepository>, writer: Arc<dyn InventoryWritePort>) -> Self {
-        Self { stock, writer }
+    pub fn new(
+        stock: Arc<dyn StockRepository>,
+        writer: Arc<dyn InventoryWritePort>,
+        warehouse_scopes: Arc<dyn WarehouseScopeRepository>,
+    ) -> Self {
+        Self {
+            stock,
+            writer,
+            warehouse_scopes,
+        }
+    }
+
+    async fn access(&self, actor: &ActorContext) -> Result<Vec<WarehouseAccess>, AppError> {
+        Ok(self
+            .warehouse_scopes
+            .effective_access(actor.tenant_id, actor.user_id, actor.role)
+            .await?)
+    }
+
+    async fn require_write(
+        &self,
+        actor: &ActorContext,
+        warehouse_id: WarehouseId,
+    ) -> Result<(), AppError> {
+        let access = self.access(actor).await?;
+        if access
+            .iter()
+            .any(|item| item.warehouse_id == warehouse_id && item.can_write)
+        {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
+    }
+
+    fn read_scope(
+        access: &[WarehouseAccess],
+        requested: Option<WarehouseId>,
+    ) -> Result<StockScope, AppError> {
+        if let Some(requested) = requested
+            && !access
+                .iter()
+                .any(|item| item.warehouse_id == requested && item.effective_read())
+        {
+            return Err(AppError::Forbidden);
+        }
+        Ok(StockScope::restricted(
+            access
+                .iter()
+                .filter(|item| item.effective_read())
+                .map(|item| item.warehouse_id),
+        ))
     }
 
     pub async fn adjust(
@@ -680,6 +732,8 @@ impl InventoryService {
                 "库存调整数量不能为 0",
             )));
         }
+        self.require_write(&actor, request.warehouse_id.into())
+            .await?;
         let balance = self
             .writer
             .adjust(
@@ -703,12 +757,15 @@ impl InventoryService {
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> Result<Page<StockBalanceDto>, AppError> {
+        let access = self.access(&actor).await?;
+        let scope = Self::read_scope(&access, warehouse_id)?;
         let page = self
             .stock
             .list_balances(
                 actor.tenant_id,
                 warehouse_id,
                 product_id,
+                &scope,
                 pagination(limit, offset)?,
             )
             .await?;
@@ -726,12 +783,15 @@ impl InventoryService {
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> Result<Page<StockMovementDto>, AppError> {
+        let access = self.access(&actor).await?;
+        let scope = Self::read_scope(&access, warehouse_id)?;
         let page = self
             .stock
             .list_movements(
                 actor.tenant_id,
                 warehouse_id,
                 product_id,
+                &scope,
                 pagination(limit, offset)?,
             )
             .await?;

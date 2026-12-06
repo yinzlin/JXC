@@ -1,3 +1,7 @@
+#![cfg(feature = "postgres")]
+
+mod support;
+
 use std::sync::Arc;
 
 use jxc_application::{
@@ -16,10 +20,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 fn database_url() -> String {
-    let url = std::env::var("JXC_INFRA_TEST_DATABASE_URL")
-        .expect("JXC_INFRA_TEST_DATABASE_URL 必须指向专用测试库（数据库名应以 _test 结尾）");
-    assert!(url.contains("_test"), "拒绝在非测试数据库执行重置");
-    url
+    support::postgres_test_database_url("JXC_INFRA_TEST_DATABASE_URL")
 }
 
 #[tokio::test]
@@ -35,7 +36,7 @@ async fn migrations_tenant_isolation_constraints_and_append_only_ledger() {
         .execute(&pool)
         .await
         .unwrap();
-    let migrator = sqlx::migrate!("../../migrations");
+    let migrator = sqlx::migrate!("../../migrations-v2/postgres");
     migrator.run(&pool).await.unwrap();
     migrator.run(&pool).await.unwrap();
 
@@ -165,7 +166,7 @@ async fn postgres_ordered_alias_migration_preserves_history_and_drops_legacy_tab
         .execute(&pool)
         .await
         .unwrap();
-    let migrator = sqlx::migrate!("../../migrations");
+    let migrator = sqlx::migrate!("../../migrations-v2/postgres");
     migrator.run_to(10, &pool).await.unwrap();
 
     let tenant_id = TenantId::new();
@@ -242,12 +243,10 @@ async fn postgres_ordered_alias_migration_preserves_history_and_drops_legacy_tab
         } else {
             "旧商品"
         };
-        let changed_at = chrono::DateTime::parse_from_rfc3339(&format!(
-            "2026-01-0{}T00:00:00Z",
-            index + 2
-        ))
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+        let changed_at =
+            chrono::DateTime::parse_from_rfc3339(&format!("2026-01-0{}T00:00:00Z", index + 2))
+                .unwrap()
+                .with_timezone(&chrono::Utc);
         sqlx::query(
             "INSERT INTO product_name_history (id, tenant_id, owner_id, old_name, changed_at, changed_by, reason) VALUES ($1,$2,$3,$4,$5,$6,'迁移原因')",
         )
@@ -372,7 +371,10 @@ async fn postgres_idempotency_replay_matrix_preserves_entities_and_side_effects(
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::migrate!("../../migrations").run(&pool).await.unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
 
     let tenant_id = TenantId::new();
     let user_id = jxc_domain::UserId::new();
@@ -438,6 +440,9 @@ async fn postgres_idempotency_replay_matrix_preserves_entities_and_side_effects(
     let inventory = InventoryService::new(
         repositories.stock_repository(),
         Arc::new(PgInventoryWriter::new(pool.clone())),
+        Arc::new(jxc_infrastructure::PgWarehouseScopeRepository::new(
+            pool.clone(),
+        )),
     );
 
     let category_request = CreateCategoryRequest {

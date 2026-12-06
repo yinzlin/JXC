@@ -32,4 +32,5 @@ redis = { workspace = true, optional = true }
 tokio.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+futures-util = "0.3.31"

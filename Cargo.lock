@@ -2056,6 +2056,7 @@ dependencies = [
  "argon2",
  "async-trait",
  "chrono",
+ "futures-util",
  "jxc-application",
  "jxc-contracts",
  "jxc-domain",

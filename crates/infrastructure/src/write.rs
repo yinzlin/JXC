@@ -2317,7 +2317,7 @@ pub(crate) async fn reserve_idempotency(
             (id, tenant_id, idempotency_key, operation, reference_type, reference_id)
            VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id"#,
     )
-    .bind(Uuid::new_v4())
+    .bind(Uuid::now_v7())
     .bind(tenant_id.as_uuid())
     .bind(key)
     .bind(operation)
@@ -2383,7 +2383,7 @@ async fn insert_outbox(tx: &mut PgConnection, event: &DomainEvent) -> Result<(),
         r#"INSERT INTO outbox_events (id, tenant_id, event_name, payload)
            VALUES ($1,$2,$3,$4)"#,
     )
-    .bind(Uuid::new_v4())
+    .bind(Uuid::now_v7())
     .bind(event.tenant_id().as_uuid())
     .bind(event.event_name())
     .bind(serde_json::to_value(event).map_err(|error| InfraError::message(error.to_string()))?)

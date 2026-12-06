@@ -1,0 +1,320 @@
+# 进销存双引擎多仓重构 - 实施计划
+
+> 实施原则：每个任务完成后保持 workspace 可编译；先建立新模型和共享测试，再迁移页面与流程。旧库不自动迁移、不自动删除。任务可在不依赖的情况下并行，但同一文件/迁移目录的写入必须串行协调。
+
+## Task 1: 建立重构安全基线与旧库保护
+- **Status**: `completed`
+- **Priority**: `high`
+- **Depends On**: None
+- **Description**:
+  - 盘点并保留认证、RBAC、幂等、Outbox、别名、条码、电子秤、价格策略、组织设置和部署脚本的现有回归测试。
+  - 建立 v2 独立迁移目录和“旧 schema 检测”：发现旧 `products`/`purchase_orders` 等结构而缺少 v2 标志时，启动失败并输出备份、新建数据库路径的明确指引。
+  - 强化测试数据库名称保护，确保任何会清空 schema 的测试只能连接 `_test` 数据库。
+  - 增加 SQLite/PostgreSQL 共享集成测试 harness 与迁移版本清单检查。
+- **Acceptance Criteria Addressed**: AC-13, AC-15, AC-18
+- **Test Requirements**:
+  - `rule` TR-1.1: 旧 schema 副本启动新二进制时返回可操作错误，数据库文件哈希和行数不变；空测试库可执行完整 v2 迁移。
+  - `rule` TR-1.2: 非 `_test` 数据库的重置操作被测试 harness 拒绝，SQLite 测试仅使用临时文件或内存隔离。
+  - `rule` TR-1.3: 两份迁移的版本号由测试自动比对，缺一端或版本不一致即失败；逻辑表集合在 Task 4 新模型稳定后纳入自动比对，避免把历史重建临时表误判为漂移。
+- **Notes**: 不删除 `e:\JXC\.dev-data` 或任何现有正式数据库。
+- **Completion Evidence**:
+  - `migrations-v2/postgres` 与 `migrations-v2/sqlite` 从已审核的 0024 基线复制，并新增 0000 schema generation；原 `migrations/`、`migrations-sqlite/` 保留为 v1 历史迁移。
+  - `SqliteMigrator`、`PgMigrator` 与组合根均在迁移前调用代际守卫；关闭自动迁移也不绕过。旧库错误提示备份和更换数据库路径，不提供自动删除。
+  - `cargo test -p jxc-infrastructure --no-default-features --features sqlite` 全绿：catalog 8、food 2、foundation 1、opening 3、price strategy 1、schema generation 2、sqlite 1、lib 1。
+  - `cargo check --workspace` 与 `cargo check -p jxc-server --no-default-features --features sqlite` 均通过。
+  - 使用 `.dev-data/jxc-dev.db` 的临时副本启动真实 server：退出码 1，返回旧库不兼容错误；启动前后文件 SHA-256 相同。原数据库未被直接操作。
+  - 新增解析数据库名的 `_test` 校验；修正 PG 测试 feature 门控和默认系统设置数量从 5 到 6 的过时断言。
+  - PostgreSQL 旧库守卫已在 PG19 专用 `jxc_v2_infra_test` 库实测：旧 `products` 表和一行数据在拒绝后保持不变，`_sqlx_migrations` 未创建；完整 v2 基线迁移及既有 append-only/租户隔离测试通过。
+
+## Task 2: 验证 Windows 7 工具链与依赖可行性
+- **Status**: `in_progress`
+- **Priority**: `high`
+- **Depends On**: None
+- **Description**:
+  - 固定一个可构建 `x86_64-win7-windows-msvc` 或 `x86_64-win7-windows-gnu` 的 Rust 工具链，验证 build-std、链接器和 Windows SDK/MinGW 方案。
+  - 对 Tokio、SQLx/SQLite、Axum、rustls/native-tls、getrandom、argon2 等依赖做最小 Win7 目标构建和 PE 导入表检查。
+  - 新增可重复执行的 Win7 构建脚本与 CI/本地验收清单；记录必须补丁、TLS 和浏览器前提。
+  - 若当前依赖版本无法支持 Win7，提出并实施经回归验证的版本锁定/替代依赖，而不是仅修改文档。
+- **Acceptance Criteria Addressed**: AC-17, AC-18
+- **Test Requirements**:
+  - `rule` TR-2.1: 最小服务端可针对 Win7 target 编译链接，PE 导入表不存在未经兼容层处理的 Win8+ 必需 API。
+  - `rule` TR-2.2: 在 Win7 SP1 x64（或用户认可的等价环境）启动 `/health/live` 并完成一次 SQLite 读写；保留版本、日志和截图证据。
+  - `rubric` TR-2.3: 构建与排障文档可复现性；scale 1-5；anchors 1 = 只有口头结论，3 = 有命令但依赖大量手工环境，5 = 脚本化准备/构建/检查且明确限制；threshold >= 4；evidence 为干净环境执行记录。
+- **Notes**: 真实 Win7 环境不可用时任务最终为 blocked；不阻塞其他与环境无关的编码任务，但不能据此宣称 AC-17 通过。
+- **Current Evidence**:
+  - 修正 workspace SQLx 无条件启用 `postgres` 的特性泄漏后，`cargo tree -p jxc-infrastructure --no-default-features --features sqlite -i sqlx-postgres` 无匹配，纯 SQLite 服务端可编译。
+  - 使用 `nightly-x86_64-pc-windows-msvc`（1.102.0-nightly，2026-12-02）、VS2026 DevShell、`link.exe` 和 `-Z build-std`，`cargo +nightly build -p jxc-server --no-default-features --features sqlite --target x86_64-win7-windows-msvc` 于 4m12s 成功，产物约 19.76 MB（debug）。
+  - 动态 CRT 产物依赖 `VCRUNTIME140.dll` 和多个 `api-ms-win-crt-*.dll`，不满足干净 Win7 无额外运行时前提；正在验证 `+crt-static`。
+  - 尚未在 Win7 SP1 实机启动，也未完成全部入口点的 OS 版本核对；Task 2 与 AC-17 不能标记完成。
+
+## Task 3: 建立 UUIDv7、UTC 与整数定点基础类型
+- **Status**: `in_progress`
+- **Priority**: `high`
+- **Depends On**: Task 1
+- **Description**:
+  - 启用 uuid v7，统一所有业务 ID 生成器；为测试提供可注入时钟/ID 源。
+  - 新增数量 `Qty4`、单价/成本 `Price6`、金额 `Money4`、换算率 `Rate6` newtype，明确 checked 运算、舍入、零值、溢出、序列化和 Decimal 仅用于展示/导入边界。
+  - 建立 UTC 固定宽度时间、日期、租户时区显示和 i128 聚合工具。
+  - 将订单、库存、期初、价格等边界逐步切换到新类型，禁止业务层裸 `i64`/`Decimal` 流转；更新 contracts 的字符串传输格式。
+- **Acceptance Criteria Addressed**: AC-2, AC-3, AC-18
+- **Test Requirements**:
+  - `rule` TR-3.1: 连续 ID 通过 UUIDv7 版本/变体验证且时间有序；源码搜索不存在新业务实体的 `new_v4()`。
+  - `rule` TR-3.2: `0.1 + 0.2`、四位数量、六位成本、四位金额、舍入、超精度和 i64/i128 边界测试通过。
+  - `rule` TR-3.3: SQLite 存取不经过 REAL，PG numeric 与 Rust 定点值往返一致；UTC 时间双端往返一致。
+- **Notes**: 可保留 `Decimal` 仅作为 API 输入解析与展示转换，不作为内部记账运算类型。
+
+## Task 4: 落地物料/SKU/单位/外部映射与仓库授权 schema
+- **Status**: `in_progress`
+- **Priority**: `high`
+- **Depends On**: Task 3
+- **Description**:
+  - 新建分类、unit、goods、sku、sku_barcode、external_entity_mapping、仓库、warehouse_scope 及必要审计表；所有主键、外键、租户复合唯一约束和索引双端对应。
+  - 迁移并重构别名、往来单位商品关系、商品图片、电子秤 PLU、价格策略所需的主数据外键到 goods/sku；保留现有功能语义。
+  - 增加物料合并目标、批次/效期/序列号/服务/BOM 开关、仓库类型及授权表。
+  - 实现共享仓储查询、SQL 层仓库 scope 注入和 PG/SQLite 锁/事务基础组件。
+- **Acceptance Criteria Addressed**: AC-4, AC-5, AC-13, AC-15
+- **Test Requirements**:
+  - `rule` TR-4.1: 双端空库迁移成功，重复租户业务键、跨租户外键、非法开关和重复外部映射被数据库或领域规则拒绝。
+  - `rule` TR-4.2: 用户/角色授权并集、写隐含读、默认无权限在列表、分页、导出和按 ID 查询中一致生效。
+  - `rule` TR-4.3: 商品/SKU 的租户隔离、单位换算、条码、别名和 PLU 外键往返测试通过。
+- **Notes**: 旧功能可在新 schema 上重新实现，不要求保留旧表数据。
+
+- **Current Evidence**:
+  - 0025 双端迁移建立 units/goods/skus/sku_units/sku_barcodes/external_entity_mapping/warehouse_scope；修正图片长度、DATE 效期、可空单位编码、服务类禁跟踪库存及授权并集语义。
+  - `Goods`/`Sku`/`SkuUnit` 领域不变量与 `SqliteGoodsRepository` 完成；goods_v2 两个测试验证整数价格/库存往返、UUIDv7、租户隔离、重复编码和复合 FK。
+  - SQLite/PG `WarehouseScopeRepository` 完成；用户直接授权 + 角色授权取并集，写隐含读，管理员显式全量，普通用户默认无权限。
+  - `StockScope` 已接入库存余额和流水的 COUNT/列表 SQL，授权集合在数据库层过滤；指定越权仓库返回 Forbidden，库存调整要求写权限。
+  - SQLite 全量基础设施测试通过；PG19 迁移、旧库守卫及幂等库存/订单核心测试通过。
+  - 尚未完成：PG GoodsRepository 的最终接入与复验（子任务结果待核）、外部映射 API、主数据合并用例及 Web 切换，因此 Task 4/5 不标记完成。
+
+## Task 5: 完成主数据用例、物料合并与 Web 录入
+- **Status**: `pending`
+- **Priority**: `high`
+- **Depends On**: Task 4
+- **Description**:
+  - 实现物料与 SKU 的创建、编辑、启停、详情、分页搜索和扫码解析；支持简易模式与标准模式。
+  - 实现停用前未审核单据检查、物料合并影响预览和事务化合并；历史单据保留原 SKU 引用。
+  - 将现有别名、商品往来关系、条码、电子秤、图片、参考价和分类页面接入新模型，保持操作习惯。
+  - 增加外部编码手工绑定/解绑入口和主数据审计差异。
+- **Acceptance Criteria Addressed**: AC-4, AC-16, AC-18
+- **Test Requirements**:
+  - `rule` TR-5.1: 简易创建同时生成一条 goods 与一个 rate=1 的默认 SKU；标准模式可创建多 SKU 且编码唯一。
+  - `rule` TR-5.2: 有未审核单据时停用/合并被拒绝；合并后 SKU 当前归属改变而历史明细 ID 不变，源物料停用且有审计。
+  - `rule` TR-5.3: 别名选择、条码解析、PLU 解析和往来单位商品编码 API 回归通过。
+  - `rubric` TR-5.4: 主数据 Web 易用性；scale 1-5；anchors 1 = 无法完成多规格，3 = 能创建但反馈/布局混乱，5 = 两种模式顺畅且现有功能无回退；threshold >= 4；evidence 为浏览器走查。
+
+## Task 6: 建立批次库存、预占与不可变库存台账
+- **Status**: `in_progress`
+- **Priority**: `high`
+- **Depends On**: Task 4
+- **Description**:
+  - 新建 stock、stock_reservation、stock_flow 及追加写触发器；库存键包含 warehouse、sku、batch_no。
+  - 实现库存行锁定/立即事务、稳定多 SKU 加锁、version 二次校验、可用量计算、负库存策略和库存重算服务。
+  - 将采购/销售及调整写路径切换为统一库存记账入口，记录单位快照、批次、来源单据、操作前后数量和幂等引用。
+  - 提供按仓库/SKU/批次的余额、流水、预占和效期查询，并在 SQL 层应用仓库权限。
+- **Acceptance Criteria Addressed**: AC-5, AC-6, AC-13
+- **Test Requirements**:
+  - `rule` TR-6.1: 同 SKU 不同仓库/批次余额独立，无批次统一使用空串；并发扣减无丢失更新，禁止负库存时不超卖。
+  - `rule` TR-6.2: 预占、释放、转出库的可用量正确，草稿不改变账面数量；流水 balance_after 可逐笔重算。
+  - `rule` TR-6.3: 直接 UPDATE/DELETE stock_flow 被双端数据库拒绝；所有库存变化均有单据/调整来源。
+- **Notes**: 此阶段可先使用显式批次字段，成本计算在 Task 8 接入。
+- **Current Evidence**:
+  - 0026 双端迁移建立 stocks/stock_reservations/stock_flows/stock_cost_flows；数量/金额/成本使用整数或 PG numeric，来源行键非空以避免 NULL 唯一约束失效；数量流水禁止 UPDATE/DELETE，成本流水只允许标记 reversed。
+  - `CostBalance` 与 `MovingAverageCosting` 完成：入库加权、出库结转、最后一笔清尾差、零库存重入和负库存校验；32 个领域测试全绿。
+  - `SqliteStockLedger` 使用 BEGIN IMMEDIATE、库存版本校验和同事务流水/成本写入；ledger_v2 实测两笔入库 + 一笔出库后数量 15、金额 45.0000，重放不新增流水，超量出库回滚，UPDATE/DELETE 流水被拒绝。
+  - `PgStockLedger` 使用 `FOR UPDATE` 行锁、锁后重放二次检查和 numeric 定点映射；`ledger_pg_v2` 在 `jxc_v2_infra_test` 实测通过。
+  - 0028 双端迁移增加预占 `remaining_qty` 与不可变 `stock_reservation_events`；支持部分释放、部分消耗、终态校验和按租户请求键幂等重放。
+  - `StockReservationService` + SQLite/PG 仓储 + `/api/v2/stock-reservations` 列表/详情/事件/创建/释放/消耗接口完成；创建与变更均校验仓库写权限，列表和详情按可读仓库集合过滤。
+  - 消耗与库存出库、移动平均成本、预占扣减在同一事务提交；释放只增加可用量，不产生数量流水。共享记账入口新增 `released_reserved_quantity`，并校验其不超过本次出库量。
+  - `reservation_v2` 与 `reservation_pg_v2` 均验证：10 件入库、6 件预占、释放 2 件、分两次消耗 4 件后数量 6、预占 0、金额 15.0000、成本出库 10.0000，重放不重复生成流水，事件表禁止 UPDATE/DELETE。
+  - 尚未完成：采购/销售旧流程切换、库存重算服务、预占与来源订单/发货单的自动绑定、部分暂估拆分；因此 Task 6/8 均未整体完成。
+
+## Task 7: 统一库存单据模型、状态机与采购销售闭环
+- **Status**: `in_progress`
+- **Priority**: `high`
+- **Depends On**: Task 6
+- **Description**:
+  - 新建 stock_bill/stock_bill_detail 及执行行/来源关系表，覆盖设计中的全部单据类型和状态；保留采购订单、销售订单作为上游合同/订单文档或明确合并为单据类型。
+  - 实现统一状态机、审核记账、部分执行、关闭、作废、幂等重放和并发版本控制；交易价、金额、成本字段分离。
+  - 将采购收货、销售发货从“直接改订单余额”迁移到来源订单 + 库存单据/明细，保留部分收货/发货和现有 API 兼容层或明确版本化 API。
+  - 实现其他入库、其他出库及单据查询/详情 API。
+- **Acceptance Criteria Addressed**: AC-7, AC-16
+- **Test Requirements**:
+  - `rule` TR-7.1: 状态转换表中的合法/非法路径全部通过测试，草稿/待审核不产生库存流水，审核只记账一次。
+  - `rule` TR-7.2: 同一幂等键并发重放返回同一单据和同一执行结果，不新增库存/成本流水。
+  - `rule` TR-7.3: 采购多次收货、销售多次发货、超量执行、取消后执行和越权仓库操作均返回一致错误且事务回滚。
+  - `rubric` TR-7.4: 单据页面可理解性；scale 1-5；anchors 1 = 无法完成部分执行，3 = 主流程可用但状态/错误不清晰，5 = 列表、详情、审核、执行与来源追溯完整；threshold >= 4。
+- **Current Evidence**:
+  - 0027 双端迁移建立 `stock_bills`、`stock_bill_details`、`stock_bill_executions`、`accounting_periods`；领域覆盖 11 种单据与状态机，调拨要求源/目标仓不同。
+  - SQLite/PG 单据仓储支持创建/状态变更幂等、审批后部分执行、超量与取消后执行拦截、执行记录防重、累计成本快照和关闭状态。
+  - `stock_bill_v2` 与 `stock_bill_pg_v2` 均验证采购入库分两次执行：4 + 6 件、最终 closed、累计成本 20.0000、单位成本 2.000000、库存数量 10。
+  - 真实 HTTP 冒烟通过：登录、建仓、物料/SKU、采购入库单创建/提交/审核/执行/详情，返回 closed、数量 10.0000、成本 25.0000、单价 2.500000。
+  - TR-7.1 自验通过：领域测试遍历 6×6 共 36 个状态起点/终点，逐一核对合法迁移矩阵；仓储层再次校验当前状态到目标状态的迁移。集成测试确认草稿、待审核及审核通过本身均不产生库存流水，只有执行成功后记账；关闭/作废状态不能发起新执行。
+  - TR-7.2 自验通过：SQLite 使用独立临时文件和 6 个连接，PG 使用连接池，分别对同键创建、提交和执行发起 6 路并发；均返回同一单据 ID/版本/累计执行量，单据、执行记录和库存流水只新增一次。另以两个不同执行键竞争同一剩余数量，双端均只有一个成功，失败事务不生成流水；关闭后重放首次执行键成功且不重复记账。
+  - 本轮修复：SQLite `stock_bill_executions` 的 cost/idempotency/executed_at 占位符错位；状态幂等未绑定单据 ID；状态保存成功返回旧 version；SQLite 执行主单更新缺少 version 二次校验；执行重放被 closed 状态提前拦截。
+  - 验证命令：`cargo test -p jxc-domain --lib` 32 通过；`cargo test -p jxc-infrastructure --no-default-features --features sqlite` 全绿（其中 stock_bill_v2 3 个测试）；PG `stock_bill_pg_v2` 2 个 ignored 测试在 `jxc_v2_infra_test` 实测通过；`cargo check --workspace` 通过。
+  - 尚未完成：TR-7.3 的销售多次发货、取消后执行和越权仓库 API 场景，调拨/盘点/报损 `Mixed` 专用执行路径、退货来源单与可退数量控制、采购/销售旧流程迁移、单据列表/导出及 Web 页面；TR-7.4 未评分，因此 Task 7 仍不能标记完成。
+
+## Task 8: 实现按仓移动加权平均与期初建账
+- **Status**: `pending`
+- **Priority**: `high`
+- **Depends On**: Task 7
+- **Description**:
+  - 新建 stock_cost_flow，库存行保存 total_amount/avg_cost；实现移动加权入库、出库、尾差、清零和暂估负库存。
+  - 将审核记账与成本计算放在同一事务，写交易价和成本快照；提供按仓成本重算与对账查询。
+  - 重构期初库存为仓库 + SKU + 批次 + 成本，生成可审计的期初单据/成本流水或设计认可的初始化记录；期初完成后锁定。
+  - 保留往来期初能力并接入新合作伙伴模型。
+- **Acceptance Criteria Addressed**: AC-3, AC-8, AC-14
+- **Test Requirements**:
+  - `rule` TR-8.1: A/B 仓不同均价的固定样例结果精确到四位金额/六位成本，出库、清零、再入库和最后一笔尾差测试通过。
+  - `rule` TR-8.2: 成本流水按仓库 + SKU + 批次汇总等于库存数量/金额，重复执行不产生重复成本。
+  - `rule` TR-8.3: 期初重复提交被拒绝，数量 × 成本与总金额误差符合尾差规则，期初后只能通过调整单修正。
+
+## Task 9: 完成调拨、盘点、报损报溢与效期作业
+- **Status**: `pending`
+- **Priority**: `medium`
+- **Depends On**: Task 8
+- **Description**:
+  - 实现即时调拨、在途调拨、部分到货、在途差异和成本随货迁移；接入默认在途仓配置。
+  - 实现盘点快照、实盘录入、差异计算、盘盈盘亏审核和冻结/重算策略。
+  - 实现报损报溢原因、责任人、审批及损失出库；实现批次效期、临期预警、过期拦截和放行审计。
+  - 在 Web 增加对应单据、到货/盘点录入、预警和差异处理页面。
+- **Acceptance Criteria Addressed**: AC-6, AC-9, AC-16
+- **Test Requirements**:
+  - `rule` TR-9.1: 即时调拨同事务完成，在途调拨的源仓/在途仓/目标仓数量与成本连续，任何失败均无单边成功。
+  - `rule` TR-9.2: 盘点快照与差异可追溯，未审核不修改库存；报损缺少原因/责任人时不能审核。
+  - `rule` TR-9.3: 过期批次默认禁止出库，授权放行必须有原因和审计；临期列表按仓库权限过滤。
+  - `rubric` TR-9.4: 仓储作业 Web 流程；scale 1-5；anchors 1 = 不能录入实盘/到货，3 = 可操作但缺少差异反馈，5 = 全流程清晰且移动端可完成审核；threshold >= 4。
+
+## Task 10: 实现退货、成本调整、反审核与期间冲销基础
+- **Status**: `pending`
+- **Priority**: `medium`
+- **Depends On**: Task 9
+- **Description**:
+  - 实现销售退货按原出库成本回冲、采购退货按原入库成本冲减，并关联来源明细。
+  - 实现只调金额不调数量的成本调整单、反关闭/反审核前置检查和反向流水；原流水只标记冲销关系，不删除。
+  - 建立会计期间表和期间锁，支持结账、反结账及跨期补单控制；审计所有期间变更。
+- **Acceptance Criteria Addressed**: AC-7, AC-10, AC-14
+- **Test Requirements**:
+  - `rule` TR-10.1: 退货数量不得超过可退数量，退货成本取自原出库/入库而非当前售价；成本调整不改变数量。
+  - `rule` TR-10.2: 反审核生成反向流水并恢复单据状态，重复反审核幂等；已结账期间和存在后续成本消耗时按规则拦截。
+  - `rule` TR-10.3: 结账后直接补单/改单被拒绝，反结账需权限且有审计。
+
+## Task 11: 实现 FIFO 与个别计价
+- **Status**: `pending`
+- **Priority**: `medium`
+- **Depends On**: Task 10
+- **Description**:
+  - 新建 stock_cost_layer，实现 FIFO 入库建层、按 in_date/created_at 排序、跨层出库扣减、层关闭、成本流水和调拨拆层/目标仓重建层。
+  - 实现个别计价的批次/序列号指定校验和原成本定位。
+  - 支持租户默认方法与物料覆盖的审批/生效边界，禁止静默切换方法重算历史。
+- **Acceptance Criteria Addressed**: AC-10, AC-13
+- **Test Requirements**:
+  - `rule` TR-11.1: 多层入库、跨层出库、部分出库、层关闭、退货回层和调拨拆层样例的数量/成本完全正确。
+  - `rule` TR-11.2: 个别计价未指定批次或序列号时拒绝过账，指定后成本等于对应入库成本。
+  - `rule` TR-11.3: 有后续消耗的 FIFO 层不能被随意反审核还原；方法变更不改变已结账期间历史。
+
+## Task 12: 实现全月一次加权平均与月结差异
+- **Status**: `pending`
+- **Priority**: `medium`
+- **Depends On**: Task 10
+- **Description**:
+  - 实现月内暂估出库、月末加权单价计算、出库成本差异调整和原流水保留。
+  - 实现按期间、仓库、SKU 的月结计算、复核、锁定和反结账；提供月结报告。
+  - 明确月度方法与 FIFO/移动平均的数据隔离和切换约束。
+- **Acceptance Criteria Addressed**: AC-10, AC-14
+- **Test Requirements**:
+  - `rule` TR-12.1: 期初 + 本期入库、暂估出库、月末重算和差异调整的固定样例与手工账一致。
+  - `rule` TR-12.2: 重复月结不重复生成调整流水，结账后写入被拦截，反结账后可按权限重算。
+  - `rule` TR-12.3: 双引擎对同一数据集生成相同的月结数量、单价和金额。
+
+## Task 13: 完成外部映射、智能匹配、导入批次与核对回滚
+- **Status**: `pending`
+- **Priority**: `medium`
+- **Depends On**: Task 8
+- **Description**:
+  - 建立 import_batch、import_staging、external_entity_mapping 和来源单据幂等表，支持 goods/sku/partner/warehouse。
+  - 实现归一化、强键匹配、弱键评分、候选差异、人工确认、单位换算校验和冲突队列。
+  - 实现期初、主数据、只读历史单据归档和运行中单据导入策略；保留原始 JSON、行号、错误和报告。
+  - 实现四项核对、受控批次回滚/已记账冲销，以及 Web 导入向导和冲突处理。
+- **Acceptance Criteria Addressed**: AC-11, AC-16, AC-18
+- **Test Requirements**:
+  - `rule` TR-13.1: 已确认映射优先；多候选且分差 < 0.10 或最高分 < 0.90 时不得自动绑定；无换算关系时禁止导入。
+  - `rule` TR-13.2: 重复推送按来源系统 + 来源单据号幂等，已记账行不被覆盖；人工选择持久化到映射表。
+  - `rule` TR-13.3: 数量、金额、映射覆盖率和单据条数报告准确；未记账批次可回滚，已记账批次只能冲销。
+  - `rubric` TR-13.4: 导入向导可用性；scale 1-5；anchors 1 = 只能上传不能处理冲突，3 = 可导入但报告/候选不足，5 = 上传、映射、冲突、核对、回滚全程可操作；threshold >= 4。
+
+## Task 14: 完成价格体系、BOM、序列号与自定义属性
+- **Status**: `pending`
+- **Priority**: `medium`
+- **Depends On**: Task 11
+- **Description**:
+  - 统一现有价格策略为价格表/明细模型，支持往来单位、角色、渠道、优先级、生效期和订单取价解释。
+  - 新增 BOM/配方及版本明细，引用 goods；增加序列号全生命周期与个别计价联动。
+  - 新增 goods_attr 或等价强类型属性定义/值表，提供 API、Web 和行业扩展接入示例。
+- **Acceptance Criteria Addressed**: AC-12, AC-16
+- **Test Requirements**:
+  - `rule` TR-14.1: 多重价格命中按明确优先级和生效期返回唯一结果，订单保存价格来源/策略快照。
+  - `rule` TR-14.2: BOM 父子件均引用 goods，版本/默认版本校验有效；序列号租户内唯一且出入库状态一致。
+  - `rule` TR-14.3: 自定义属性受定义类型、租户和长度约束，行业扩展不直接写 stock/stock_flow。
+  - `rubric` TR-14.4: 扩展配置界面完整性；scale 1-5；anchors 1 = 仅数据表无入口，3 = 基础 CRUD 可用，5 = 版本/生效期/状态与错误提示完整；threshold >= 4。
+
+## Task 15: 完成一致性巡检、分区运维与 SQLite→PG 升级
+- **Status**: `pending`
+- **Priority**: `medium`
+- **Depends On**: Task 12
+- **Description**:
+  - 实现库存 vs 流水、库存金额 vs 成本流水、已审核单据 vs 执行/成本流水的日检和月结检查，支持定位差异与告警。
+  - 为 PG 大流水表提供按月分区、预建分区和维护任务；SQLite 提供归档/低峰 VACUUM 方案。
+  - 实现 SQLite→PostgreSQL 只读迁移工具：原样保留 UUID，批量导入，校验行数、数量、金额、成本汇总和映射。
+  - 完善备份恢复、WAL、连接池、busy_timeout、PG 锁与统计信息运维配置。
+- **Acceptance Criteria Addressed**: AC-13, AC-14, AC-18
+- **Test Requirements**:
+  - `rule` TR-15.1: 注入库存数量/金额差异和缺失成本流水后，巡检能定位到租户、仓库、SKU/单据且正常账簿零误报。
+  - `rule` TR-15.2: 同一 SQLite 数据集迁移到 PG 后 UUID、业务键、行数、数量、金额和成本汇总一致，重复执行不产生重复数据。
+  - `rule` TR-15.3: PG19 迁移、分区创建和滚动维护脚本在 PG19 环境执行成功；低版本 PG 的差异被明确检测。
+  - `rubric` TR-15.4: 运维手册可执行性；scale 1-5；anchors 1 = 只有概念，3 = 有命令但未验证，5 = 备份/恢复/巡检/升级命令均实际演练；threshold >= 4。
+
+## Task 16: 整合 Web 导航、移动作业与视觉/交互回归
+- **Status**: `pending`
+- **Priority**: `medium`
+- **Depends On**: Task 14
+- **Description**:
+  - 按“主数据、采购、销售、库存、成本、导入、基础资料、系统设置”重组导航和权限菜单。
+  - 补齐所有新 API 的 Dioxus 页面、加载/空/错误状态、表单校验、单据详情与审计追溯；统一十进制字符串输入。
+  - 完成从商品/SKU 到采购入库、销售出库、调拨盘点、成本查询和导入冲突的浏览器 E2E 走查。
+  - 回归列表高度/sticky 表头、别名单行、图片、移动 Web 和现有“现代账房”变量体系。
+- **Acceptance Criteria Addressed**: AC-16, AC-18
+- **Test Requirements**:
+  - `rule` TR-16.1: 核心角色在桌面和移动视口均可完成登录、查商品、审核/执行单据和查看库存；直接访问无权限页面不泄露数据。
+  - `rule` TR-16.2: 所有金额/数量输入在前端不使用浮点运算，非法精度和溢出显示明确错误，API 错误能在表单附近可见。
+  - `rubric` TR-16.3: 完整 Web 工作流质量；scale 1-5；anchors 同 AC-16；threshold >= 4；evidence 为浏览器走查记录和截图。
+
+## Task 17: 单文件打包、Win7 实机验收与发布
+- **Status**: `pending`
+- **Priority**: `high`
+- **Depends On**: Task 2, Task 15, Task 16
+- **Description**:
+  - 以 release Dioxus 产物重新嵌入 server，执行后端 release 构建、单 exe 干净目录冒烟、数据库重启持久化和 SHA-256 清单。
+  - 使用 Task 2 确定的 Win7 工具链构建发布二进制，检查 PE 依赖，并在 Win7 SP1 x64 完成登录、入库、出库、重启查询。
+  - 验证单机不需要 PostgreSQL、Redis、WebView2 或额外运行时；更新部署脚本、Caddy/备份脚本兼容性和浏览器说明。
+  - 若 Win7 实机不可得，记录 blocked 并保留未完成验收项，不发布“已验证 Win7”的结论。
+- **Acceptance Criteria Addressed**: AC-17, AC-18
+- **Test Requirements**:
+  - `rule` TR-17.1: 单 exe 在仅含该文件的干净目录启动，Web、SQLite、登录和核心 API 正常；重启后数据保留。
+  - `rule` TR-17.2: Win7 实机完成 AC-17 规定操作，记录系统版本、补丁、浏览器、二进制哈希、日志/截图。
+  - `rule` TR-17.3: 发布文档中的构建、打包、备份、恢复和升级命令按顺序实际执行成功。
+
+## Task 18: 全量验证、文档校准与交付审查
+- **Status**: `pending`
+- **Priority**: `high`
+- **Depends On**: Task 17
+- **Description**:
+  - 执行 fmt、clippy、workspace tests、SQLite/PG 共享测试、API E2E、并发/幂等/精度测试和性能基线。
+  - 更新 README、architecture、domain-model、api、operations、extension-guide 与 code-wiki 差距清单，删除“Decimal 记账”“Win7 不支持”等过时结论。
+  - 核对每个 AC 的证据，整理未覆盖环境项和后续限制；冻结可重建的发布版本。
+- **Acceptance Criteria Addressed**: AC-1, AC-13, AC-18
+- **Test Requirements**:
+  - `rule` TR-18.1: `cargo fmt --check`、clippy `-D warnings`、workspace 测试和双引擎测试通过；无未登记的 ignored 关键测试。
+  - `rule` TR-18.2: 架构依赖检查确认 domain/application/infrastructure/server/web 边界符合 AC-1，引擎分支不出现在业务层。
+  - `rubric` TR-18.3: 文档与工程质量；scale 1-5；anchors 同 AC-18；threshold >= 4；evidence 为命令输出、文档链接核对和独立审查结论。

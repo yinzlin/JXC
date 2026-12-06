@@ -2264,7 +2264,7 @@ pub(crate) async fn reserve_idempotency(
     let result = sqlx::query(
         "INSERT INTO idempotency_records (id, tenant_id, idempotency_key, operation, reference_type, reference_id) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT DO NOTHING",
     )
-    .bind(Uuid::new_v4().to_string())
+    .bind(Uuid::now_v7().to_string())
     .bind(tenant_id.to_string())
     .bind(key)
     .bind(operation)
@@ -2342,7 +2342,7 @@ async fn insert_outbox(tx: &mut SqliteConnection, event: &DomainEvent) -> Result
     sqlx::query(
         "INSERT INTO outbox_events (id, tenant_id, event_name, payload) VALUES (?1,?2,?3,?4)",
     )
-    .bind(Uuid::new_v4().to_string())
+    .bind(Uuid::now_v7().to_string())
     .bind(event.tenant_id().to_string())
     .bind(event.event_name())
     .bind(serde_json::to_string(event).map_err(InfraError::message)?)

@@ -301,7 +301,7 @@ async fn upsert_categories(
             let id = if let Some(existing_id) = existing_map.get(&key) {
                 *existing_id
             } else {
-                let id = Uuid::new_v4();
+                let id = Uuid::now_v7();
                 let (sql, kind_str) = match row.kind.as_str() {
                     "product" => (
                         "INSERT INTO product_categories (tenant_id, id, parent_id, kind, code, name, sort_order, active) \
@@ -369,7 +369,7 @@ async fn upsert_warehouses(
         let id = match exist {
             Some((existing_id_str,)) => Uuid::parse_str(&existing_id_str)?,
             None => {
-                let id = Uuid::new_v4();
+                let id = Uuid::now_v7();
                 let cat_id = row
                     .category_code
                     .as_ref()
@@ -415,7 +415,7 @@ async fn upsert_partners(
         let id = match exist {
             Some((existing_id_str,)) => Uuid::parse_str(&existing_id_str)?,
             None => {
-                let id = Uuid::new_v4();
+                let id = Uuid::now_v7();
                 let cat_id = row
                     .category_code
                     .as_ref()
@@ -466,7 +466,7 @@ async fn upsert_products(
         let product_uuid = match exist {
             Some((existing_id_str,)) => Uuid::parse_str(&existing_id_str)?,
             None => {
-                let id = Uuid::new_v4();
+                let id = Uuid::now_v7();
                 let cat_id = row
                     .category_code
                     .as_ref()
@@ -492,7 +492,7 @@ async fn upsert_products(
 
                 // 0006 + 0015 migration: product base_unit_id 必须 NOT NULL，指向 product_units.id
                 // 每个 product 需要一个 base product_unit（is_base=1, factor=1, name=unit）
-                let product_unit_id = Uuid::new_v4();
+                let product_unit_id = Uuid::now_v7();
                 sqlx::query(
                     "INSERT INTO product_units (tenant_id, id, product_id, name, factor_to_base, is_base, active, created_at, updated_at) \
                      VALUES (?, ?, ?, ?, '1', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
@@ -573,7 +573,7 @@ async fn upsert_purchase_orders(
         let order_id = match exist {
             Some((existing_id_str,)) => Uuid::parse_str(&existing_id_str)?,
             None => {
-                let id = Uuid::new_v4();
+                let id = Uuid::now_v7();
                 sqlx::query(
                     "INSERT INTO purchase_orders (tenant_id, id, order_no, supplier_id, warehouse_id, \
                      status, total_amount, created_at, updated_at) \
@@ -643,7 +643,7 @@ async fn upsert_sales_orders(
         let order_id = match exist {
             Some((existing_id_str,)) => Uuid::parse_str(&existing_id_str)?,
             None => {
-                let id = Uuid::new_v4();
+                let id = Uuid::now_v7();
                 sqlx::query(
                     "INSERT INTO sales_orders (tenant_id, id, order_no, customer_id, warehouse_id, \
                      status, total_amount, created_at, updated_at) \
@@ -707,7 +707,7 @@ async fn insert_order_lines(
             .transpose()?
             .unwrap_or_else(|| "0".into());
 
-        let id = Uuid::new_v4();
+        let id = Uuid::now_v7();
         // 0006 multi_unit migration: base_quantity 必须 > 0 否则 trigger 会 RAISE ABORT
         let base_qty = qty.clone();
         let recv_base = recv.clone();
@@ -799,7 +799,7 @@ async fn append_stock_movements(
             "wh_code",
         )?;
         let product_id = lookup(product_sku_to_uuid, &row.product_sku, "商品", "product_sku")?;
-        let id = Uuid::new_v4();
+        let id = Uuid::now_v7();
         let qty = parse_decimal(&row.quantity, "quantity")?.to_string();
         let bal = parse_decimal(&row.balance_after, "balance_after")?.to_string();
         let created = parse_datetime(&row.created_at)?.map(|dt| dt.to_rfc3339());

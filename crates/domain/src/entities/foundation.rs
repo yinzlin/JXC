@@ -612,7 +612,7 @@ pub fn default_system_settings(
     ]
     .into_iter()
     .map(|(setting_key, value, description)| SystemSetting {
-        id: Uuid::new_v4(),
+        id: Uuid::now_v7(),
         tenant_id,
         setting_key: setting_key.into(),
         value,

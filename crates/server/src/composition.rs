@@ -4,9 +4,10 @@ use anyhow::Result;
 use jxc_application::{
     AdminBootstrap, AppError, AuthService, CatalogService, DatabaseHealth,
     DefaultDocumentNumberGenerator, DefaultPriceStrategy, DocumentNumberGenerator,
-    FoundationService, InventoryService, MasterDataService, OpeningService, OutboxDispatcher,
-    OutboxRepository, PasswordHasher, PriceStrategy, PriceStrategyService, PurchaseService,
-    RateLimitStore, SalesService, ScaleService,
+    FoundationService, GoodsService, InventoryService, MasterDataService, OpeningService,
+    OutboxDispatcher, OutboxRepository, PasswordHasher, PriceStrategy, PriceStrategyService,
+    PurchaseService, RateLimitStore, SalesService, ScaleService, StockBillService,
+    StockQueryService, StockReservationService,
 };
 use jxc_domain::*;
 use jxc_infrastructure::Argon2PasswordHasher;
@@ -65,6 +66,7 @@ async fn build_postgres(config: &Config) -> Result<Option<AppState>> {
         .connect(database_url)
         .await
         .map_err(|error| AppError::infrastructure(format!("无法连接 PostgreSQL: {error}")))?;
+    jxc_infrastructure::generation::ensure_postgres_generation(&pool).await?;
     run_migrations(Arc::new(PgMigrator(pool.clone())), config).await?;
     if config.migrate_only {
         return Ok(None);
@@ -141,6 +143,7 @@ async fn build_sqlite(config: &Config) -> Result<Option<AppState>> {
         .connect_with(options)
         .await
         .map_err(|error| AppError::infrastructure(format!("无法打开 SQLite: {error}")))?;
+    jxc_infrastructure::generation::ensure_sqlite_generation(&pool).await?;
     run_migrations(Arc::new(SqliteMigrator(pool.clone())), config).await?;
     if config.migrate_only {
         return Ok(None);
@@ -170,7 +173,9 @@ async fn build_sqlite(config: &Config) -> Result<Option<AppState>> {
             foundation: Arc::new(SqliteFoundationWriter::new(pool.clone())),
             opening: Arc::new(SqliteOpeningWriter::new(pool.clone())),
             scale: Arc::new(jxc_infrastructure::SqliteScaleStore::new(pool.clone())),
-            price_strategy: Arc::new(jxc_infrastructure::SqlitePriceStrategyWriter::new(pool.clone())),
+            price_strategy: Arc::new(jxc_infrastructure::SqlitePriceStrategyWriter::new(
+                pool.clone(),
+            )),
         },
         Arc::new(SqliteDatabase(pool.clone())),
         build_rate_limiter(config).await,
@@ -232,6 +237,12 @@ struct RepositoryHandles {
     openings: Arc<dyn OpeningRepository>,
     scale: Arc<dyn jxc_domain::ScaleRepository>,
     price_strategy: Arc<dyn jxc_domain::PriceStrategyRepository>,
+    warehouse_scopes: Arc<dyn WarehouseScopeRepository>,
+    stock_bill_repository: Arc<dyn jxc_application::StockBillRepository>,
+    goods: Arc<dyn GoodsRepository>,
+    units: Arc<dyn UnitRepository>,
+    stock_query: Arc<dyn jxc_application::StockLedgerQueryRepository>,
+    stock_reservations: Arc<dyn jxc_application::StockReservationRepository>,
 }
 
 #[cfg(feature = "postgres")]
@@ -250,10 +261,30 @@ impl RepositoryHandles {
             catalog: repositories.catalog_repository(),
             foundation: repositories.foundation_repository(),
             openings: repositories.opening_repository(),
-            scale: Arc::new(jxc_infrastructure::PgScaleStore::new(repositories.pool.clone())),
+            scale: Arc::new(jxc_infrastructure::PgScaleStore::new(
+                repositories.pool.clone(),
+            )),
             price_strategy: Arc::new(jxc_infrastructure::PgPriceStrategyRepository::new(
                 repositories.pool.clone(),
             )),
+            warehouse_scopes: Arc::new(jxc_infrastructure::PgWarehouseScopeRepository::new(
+                repositories.pool.clone(),
+            )),
+            stock_bill_repository: Arc::new(jxc_infrastructure::PgStockBillRepository::new(
+                repositories.pool.clone(),
+            )),
+            goods: Arc::new(jxc_infrastructure::PgGoodsRepository::new(
+                repositories.pool.clone(),
+            )),
+            units: Arc::new(jxc_infrastructure::PgUnitRepository::new(
+                repositories.pool.clone(),
+            )),
+            stock_query: Arc::new(jxc_infrastructure::PgStockQueryRepository::new(
+                repositories.pool.clone(),
+            )),
+            stock_reservations: Arc::new(
+                jxc_infrastructure::PgStockReservationRepository::new(repositories.pool.clone()),
+            ),
         }
     }
 }
@@ -280,6 +311,26 @@ impl RepositoryHandles {
             price_strategy: Arc::new(jxc_infrastructure::SqlitePriceStrategyRepository::new(
                 repositories.pool().clone(),
             )),
+            warehouse_scopes: Arc::new(jxc_infrastructure::SqliteWarehouseScopeRepository::new(
+                repositories.pool().clone(),
+            )),
+            stock_bill_repository: Arc::new(jxc_infrastructure::SqliteStockBillRepository::new(
+                repositories.pool().clone(),
+            )),
+            goods: Arc::new(jxc_infrastructure::SqliteGoodsRepository::new(
+                repositories.pool().clone(),
+            )),
+            units: Arc::new(jxc_infrastructure::SqliteUnitRepository::new(
+                repositories.pool().clone(),
+            )),
+            stock_query: Arc::new(jxc_infrastructure::SqliteStockQueryRepository::new(
+                repositories.pool().clone(),
+            )),
+            stock_reservations: Arc::new(
+                jxc_infrastructure::SqliteStockReservationRepository::new(
+                    repositories.pool().clone(),
+                ),
+            ),
         }
     }
 }
@@ -307,6 +358,20 @@ async fn assemble_state(
 ) -> AppState {
     let numbers: Arc<dyn DocumentNumberGenerator> = Arc::new(DefaultDocumentNumberGenerator);
     let pricing: Arc<dyn PriceStrategy> = Arc::new(DefaultPriceStrategy);
+    let stock_bills = Arc::new(StockBillService::new(
+        repositories.stock_bill_repository,
+        repositories.warehouse_scopes.clone(),
+        numbers.clone(),
+    ));
+    let goods = Arc::new(GoodsService::new(repositories.goods, repositories.units));
+    let stock_query = Arc::new(StockQueryService::new(
+        repositories.stock_query,
+        repositories.warehouse_scopes.clone(),
+    ));
+    let stock_reservations = Arc::new(StockReservationService::new(
+        repositories.stock_reservations,
+        repositories.warehouse_scopes.clone(),
+    ));
     let auth = Arc::new(AuthService::new(
         repositories.users,
         repositories.sessions.clone(),
@@ -355,7 +420,15 @@ async fn assemble_state(
             pricing,
             repositories.catalog.clone(),
         )),
-        inventory: Arc::new(InventoryService::new(repositories.stock, writers.inventory)),
+        stock_bills,
+        goods,
+        stock_query,
+        stock_reservations,
+        inventory: Arc::new(InventoryService::new(
+            repositories.stock,
+            writers.inventory,
+            repositories.warehouse_scopes,
+        )),
         scale: Arc::new(ScaleService::new(
             repositories.scale,
             writers.scale,
