@@ -59,6 +59,8 @@ struct DetailRow {
     expire_date: Option<NaiveDate>,
     qty: Decimal,
     executed_qty: Decimal,
+    counted_qty: Option<Decimal>,
+    post_direction: Option<String>,
     unit_price: Option<Decimal>,
     amount: Option<Decimal>,
     cost_price: Option<Decimal>,
@@ -154,10 +156,31 @@ impl StockBillRepository for PgStockBillRepository {
         .map_err(InfraError::from)?;
 
         for line in &bill.details {
-            insert_detail(&mut tx, bill, line).await?;
+            let mut line = line.clone();
+            if bill.bill_type == StockBillType::Check {
+                let warehouse_id = bill
+                    .warehouse_id
+                    .ok_or_else(|| AppError::validation("盘点单缺少仓库"))?;
+                let snapshot = sqlx::query_scalar::<_, Decimal>(
+                    "SELECT COALESCE((SELECT qty FROM stocks WHERE tenant_id=$1 \
+                      AND warehouse_id=$2 AND sku_id=$3 AND batch_no=$4),0)",
+                )
+                .bind(bill.tenant_id.as_uuid())
+                .bind(warehouse_id.as_uuid())
+                .bind(line.sku_id.as_uuid())
+                .bind(&line.batch_no)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(InfraError::from)?;
+                line.quantity = Qty4::from_decimal(snapshot)?;
+            }
+            insert_detail(&mut tx, bill, &line).await?;
         }
+        let saved = load_bill(&mut tx, bill.tenant_id, bill.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("创建后单据不存在"))?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(bill.clone())
+        Ok(saved)
     }
 
     async fn find(
@@ -285,6 +308,20 @@ impl StockBillRepository for PgStockBillRepository {
             }));
         }
 
+        if matches!(
+            bill.bill_type,
+            StockBillType::Transfer
+                | StockBillType::Check
+                | StockBillType::Damage
+                | StockBillType::ReturnIn
+                | StockBillType::ReturnOut
+        ) {
+            let expected_version = bill_version(bill.version)?;
+            let result = execute_special(&mut tx, &mut bill, command, expected_version).await?;
+            tx.commit().await.map_err(InfraError::from)?;
+            return Ok(result);
+        }
+
         let requested: HashMap<StockBillDetailId, Qty4> = if command.lines.is_empty() {
             bill.details
                 .iter()
@@ -359,6 +396,7 @@ impl StockBillRepository for PgStockBillRepository {
                 movement_type: bill.bill_type.as_str().into(),
                 quantity,
                 unit_cost: line.unit_price.unwrap_or(Price6::ZERO),
+                cost_override: None,
                 allow_negative_stock: false,
                 released_reserved_quantity: Qty4::ZERO,
                 reference_type: "stock_bill".into(),
@@ -457,6 +495,386 @@ fn bill_version(version: i64) -> Result<i32, AppError> {
     i32::try_from(version).map_err(|_| AppError::validation("单据版本超出 PostgreSQL INTEGER 范围"))
 }
 
+async fn execute_special(
+    tx: &mut PgConnection,
+    bill: &mut StockBill,
+    command: &ExecuteStockBill,
+    expected_version: i32,
+) -> Result<StockBill, AppError> {
+    bill.validate_operation_requirements()?;
+    if let Some(employee_id) = bill.responsible_employee_id {
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM employees WHERE tenant_id=$1 AND id=$2",
+        )
+        .bind(bill.tenant_id.as_uuid())
+        .bind(employee_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+        if exists != 1 {
+            return Err(AppError::validation("责任人不属于当前租户"));
+        }
+    }
+    let requested: HashMap<StockBillDetailId, Qty4> = if command.lines.is_empty() {
+        bill.details
+            .iter()
+            .map(|line| (line.id, line.quantity))
+            .collect()
+    } else {
+        command
+            .lines
+            .iter()
+            .map(|line| (line.detail_id, line.quantity))
+            .collect()
+    };
+    if requested.is_empty() {
+        return Err(AppError::validation("单据没有可执行明细"));
+    }
+
+    let source_warehouse = bill
+        .warehouse_id
+        .ok_or_else(|| AppError::validation("单据缺少源仓库"))?;
+    let target_warehouse = bill.target_warehouse_id;
+    let bill_type = bill.bill_type;
+    let bill_id = bill.id;
+    let tenant_id = bill.tenant_id;
+    let source_bill_id = bill.source_bill_id;
+    let occurred_at = bill.updated_at;
+    let mut executed_any = false;
+
+    for line in &mut bill.details {
+        let Some(&input_qty) = requested.get(&line.id) else {
+            continue;
+        };
+        if execution_exists(tx, tenant_id, &command.idempotency_key, line.id).await? {
+            continue;
+        }
+        let mut qty = input_qty;
+        let direction = match bill_type {
+            StockBillType::Transfer => LedgerDirection::Out,
+            StockBillType::Damage => line
+                .post_direction
+                .and_then(|direction| match direction {
+                    BillDirection::In => Some(LedgerDirection::In),
+                    BillDirection::Out => Some(LedgerDirection::Out),
+                    BillDirection::Mixed => None,
+                })
+                .ok_or_else(|| AppError::validation("报损明细方向无效"))?,
+            StockBillType::Check => {
+                let current_qty = sqlx::query_scalar::<_, Decimal>(
+                    "SELECT COALESCE((SELECT qty FROM stocks WHERE tenant_id=$1 \
+                      AND warehouse_id=$2 AND sku_id=$3 AND batch_no=$4),0)",
+                )
+                .bind(tenant_id.as_uuid())
+                .bind(source_warehouse.as_uuid())
+                .bind(line.sku_id.as_uuid())
+                .bind(&line.batch_no)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(InfraError::from)?;
+                let current_qty = Qty4::from_decimal(current_qty)?;
+                if current_qty != line.quantity {
+                    return Err(AppError::conflict(format!(
+                        "盘点行 {} 的账面数量在快照后已变化，请重新生成盘点单",
+                        line.line_no
+                    )));
+                }
+                if input_qty.is_negative() {
+                    return Err(AppError::validation("实盘数量不能为负数"));
+                }
+                line.counted_quantity = Some(input_qty);
+                let diff = input_qty.raw() - line.quantity.raw();
+                qty = Qty4::from_raw(diff.abs());
+                if diff > 0 {
+                    LedgerDirection::In
+                } else {
+                    LedgerDirection::Out
+                }
+            }
+            StockBillType::ReturnIn => LedgerDirection::In,
+            StockBillType::ReturnOut => LedgerDirection::Out,
+            _ => unreachable!(),
+        };
+
+        if matches!(
+            bill_type,
+            StockBillType::Transfer | StockBillType::ReturnIn | StockBillType::ReturnOut
+        ) && (input_qty.raw() <= 0 || input_qty > line.remaining_quantity()?)
+        {
+            return Err(AppError::validation(format!(
+                "单据行 {} 的执行数量超过剩余数量",
+                line.line_no
+            )));
+        }
+        if matches!(
+            bill_type,
+            StockBillType::ReturnIn | StockBillType::ReturnOut
+        ) {
+            validate_return_quantity(tx, tenant_id, bill_id, source_bill_id, line, input_qty)
+                .await?;
+        }
+
+        let unit_cost = if matches!(
+            bill_type,
+            StockBillType::ReturnIn | StockBillType::ReturnOut
+        ) {
+            return_source_cost(tx, tenant_id, bill_type, line).await?
+        } else if direction == LedgerDirection::In {
+            line.unit_price.unwrap_or(Price6::ZERO)
+        } else {
+            Price6::ZERO
+        };
+        if qty.raw() > 0 {
+            let out_entry = special_entry(
+                tenant_id,
+                bill_id,
+                bill_type,
+                occurred_at,
+                line,
+                command,
+                source_warehouse,
+                direction,
+                qty,
+                unit_cost,
+            );
+            let posted = post_bill_entry(&mut *tx, &out_entry, bill_id, line.id).await?;
+            line.cost_amount = Some(
+                line.cost_amount
+                    .unwrap_or(Money4::ZERO)
+                    .checked_add(posted.cost_amount)?,
+            );
+
+            if bill_type == StockBillType::Transfer {
+                let target =
+                    target_warehouse.ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
+                let in_entry = special_entry(
+                    tenant_id,
+                    bill_id,
+                    bill_type,
+                    occurred_at,
+                    line,
+                    command,
+                    target,
+                    LedgerDirection::In,
+                    qty,
+                    posted.cost_unit_price,
+                );
+                let _received = post_bill_entry(&mut *tx, &in_entry, bill_id, line.id).await?;
+                // Source transfer cost is recorded once on the bill detail;
+                // target receipt cost remains in stock_cost_flows.
+            }
+        }
+
+        line.record_execution(if bill_type == StockBillType::Check {
+            line.quantity
+        } else {
+            input_qty
+        })?;
+        if line.executed_quantity.raw() > 0 {
+            line.cost_price = Some(Price6::from_amount_and_qty(
+                line.cost_amount.unwrap_or(Money4::ZERO),
+                line.executed_quantity,
+            )?);
+        }
+        let updated = sqlx::query(
+            "UPDATE stock_bill_details SET executed_qty=$3,counted_qty=$4,cost_price=$5,cost_amount=$6 \
+             WHERE tenant_id=$1 AND id=$2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(line.id.as_uuid())
+        .bind(line.executed_quantity.to_decimal())
+        .bind(line.counted_quantity.map(Qty4::to_decimal))
+        .bind(line.cost_price.map(Price6::to_decimal))
+        .bind(line.cost_amount.map(Money4::to_decimal))
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+        if updated.rows_affected() != 1 {
+            return Err(AppError::conflict("库存单据明细更新失败"));
+        }
+
+        let execution_direction = if bill_type == StockBillType::Transfer {
+            LedgerDirection::Out
+        } else {
+            direction
+        };
+        sqlx::query(
+            "INSERT INTO stock_bill_executions \
+             (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount,idempotency_key,executed_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+        )
+        .bind(StockFlowId::new().as_uuid())
+        .bind(tenant_id.as_uuid())
+        .bind(bill_id.as_uuid())
+        .bind(line.id.as_uuid())
+        .bind(execution_direction.as_str())
+        .bind(qty.to_decimal())
+        .bind(line.cost_amount.unwrap_or(Money4::ZERO).to_decimal())
+        .bind(&command.idempotency_key)
+        .bind(occurred_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+        executed_any = true;
+    }
+    if !executed_any {
+        return Ok(bill.clone());
+    }
+
+    bill.status = if bill.all_lines_executed() {
+        StockBillStatus::Closed
+    } else {
+        StockBillStatus::Executing
+    };
+    bill.version += 1;
+    bill.updated_at = Utc::now();
+    let updated = sqlx::query(
+        "UPDATE stock_bills SET status=$3,version=version+1,updated_at=$4 \
+         WHERE tenant_id=$1 AND id=$2 AND version=$5",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(bill_id.as_uuid())
+    .bind(bill.status.as_str())
+    .bind(bill.updated_at)
+    .bind(expected_version)
+    .execute(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    if updated.rows_affected() != 1 {
+        return Err(AppError::conflict("单据已被其他操作修改，请重新加载"));
+    }
+    Ok(bill.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn special_entry(
+    tenant_id: TenantId,
+    bill_id: StockBillId,
+    bill_type: StockBillType,
+    occurred_at: DateTime<Utc>,
+    line: &StockBillDetail,
+    command: &ExecuteStockBill,
+    warehouse_id: WarehouseId,
+    direction: LedgerDirection,
+    quantity: Qty4,
+    unit_cost: Price6,
+) -> LedgerEntry {
+    LedgerEntry {
+        tenant_id,
+        warehouse_id,
+        sku_id: line.sku_id,
+        batch_no: line.batch_no.clone(),
+        expire_date: line.expire_date,
+        direction,
+        movement_type: bill_type.as_str().into(),
+        quantity,
+        unit_cost,
+        cost_override: (bill_type == StockBillType::ReturnOut && direction == LedgerDirection::Out)
+            .then_some(unit_cost),
+        allow_negative_stock: false,
+        released_reserved_quantity: Qty4::ZERO,
+        reference_type: "stock_bill".into(),
+        reference_id: bill_id.to_string(),
+        bill_id: Some(bill_id),
+        bill_detail_id: Some(line.id),
+        source_line_key: format!(
+            "{}:{}:{}",
+            line.id,
+            command.idempotency_key,
+            direction.as_str()
+        ),
+        request_key: command.idempotency_key.clone(),
+        occurred_at,
+    }
+}
+
+async fn validate_return_quantity(
+    tx: &mut PgConnection,
+    tenant_id: TenantId,
+    bill_id: StockBillId,
+    source_bill_id: Option<StockBillId>,
+    line: &StockBillDetail,
+    quantity: Qty4,
+) -> Result<(), AppError> {
+    let source_bill_id = source_bill_id.ok_or_else(|| AppError::validation("退货单缺少来源单"))?;
+    let source_detail_id = line
+        .source_detail_id
+        .as_deref()
+        .ok_or_else(|| AppError::validation("退货明细缺少来源明细"))?;
+    let source_detail_uuid = Uuid::parse_str(source_detail_id)
+        .map_err(|_| AppError::validation("退货来源明细 UUID 无效"))?;
+    let source = load_bill(tx, tenant_id, source_bill_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("库存单据不存在"))?;
+    let source_detail = source
+        .details
+        .iter()
+        .find(|detail| detail.id.as_uuid() == source_detail_uuid)
+        .ok_or_else(|| AppError::validation("来源明细不属于来源单"))?;
+    if source_detail.sku_id != line.sku_id {
+        return Err(AppError::validation("退货 SKU 与来源明细不一致"));
+    }
+    let already_returned = sqlx::query_scalar::<_, Decimal>(
+        "SELECT COALESCE(SUM(e.qty),0) FROM stock_bill_executions e \
+         JOIN stock_bill_details d ON d.tenant_id=e.tenant_id AND d.id=e.bill_detail_id \
+         WHERE e.tenant_id=$1 AND d.source_detail_id=$2 AND e.bill_id<>$3",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(source_detail_uuid)
+    .bind(bill_id.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    let returned = Qty4::from_decimal(already_returned)?;
+    let remaining = source_detail
+        .executed_quantity
+        .checked_sub(returned)
+        .map_err(AppError::from)?;
+    if quantity > remaining {
+        return Err(AppError::validation(format!(
+            "退货数量超过来源明细可退数量 {remaining}"
+        )));
+    }
+    Ok(())
+}
+
+async fn return_source_cost(
+    tx: &mut PgConnection,
+    tenant_id: TenantId,
+    bill_type: StockBillType,
+    line: &StockBillDetail,
+) -> Result<Price6, AppError> {
+    let source_detail_id = line
+        .source_detail_id
+        .as_deref()
+        .ok_or_else(|| AppError::validation("退货明细缺少来源明细"))?;
+    let source_detail_id = Uuid::parse_str(source_detail_id)
+        .map_err(|_| AppError::validation("退货来源明细 UUID 无效"))?;
+    let row = sqlx::query_as::<_, (String, Decimal, Decimal)>(
+        "SELECT direction,SUM(cost_amount) AS cost_amount,SUM(qty) AS qty \
+         FROM stock_bill_executions \
+         WHERE tenant_id=$1 AND bill_detail_id=$2 GROUP BY direction",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(source_detail_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?
+    .ok_or_else(|| AppError::validation("来源明细尚无已执行成本，不能退货"))?;
+    let (direction, cost_amount, qty) = row;
+    let expected = match bill_type {
+        StockBillType::ReturnIn => "out",
+        StockBillType::ReturnOut => "in",
+        _ => unreachable!(),
+    };
+    if direction != expected {
+        return Err(AppError::validation("退货类型与来源单方向不一致"));
+    }
+    let amount = Money4::from_decimal(cost_amount)?;
+    let qty = Qty4::from_decimal(qty)?;
+    Price6::from_amount_and_qty(amount, qty).map_err(AppError::from)
+}
+
 async fn reserve_bill_key(
     tx: &mut PgConnection,
     tenant_id: TenantId,
@@ -533,8 +951,9 @@ async fn insert_detail(
     sqlx::query(
         "INSERT INTO stock_bill_details \
          (id,tenant_id,bill_id,line_no,sku_id,batch_no,expire_date,qty,executed_qty, \
-          unit_price,amount,cost_price,cost_amount,source_detail_id,remark) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)",
+          unit_price,amount,cost_price,cost_amount,source_detail_id,remark, \
+          post_direction,counted_qty) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
     )
     .bind(line.id.as_uuid())
     .bind(line.tenant_id.as_uuid())
@@ -551,6 +970,8 @@ async fn insert_detail(
     .bind(line.cost_amount.map(Money4::to_decimal))
     .bind(source_detail_id)
     .bind(&line.remark)
+    .bind(line.post_direction.map(|direction| direction.as_str()))
+    .bind(line.counted_quantity.map(Qty4::to_decimal))
     .execute(&mut *tx)
     .await
     .map_err(InfraError::from)?;
@@ -640,6 +1061,8 @@ fn map_detail(row: DetailRow) -> Result<StockBillDetail, InfraError> {
         expire_date: row.expire_date,
         quantity: Qty4::from_decimal(row.qty)?,
         executed_quantity: Qty4::from_decimal(row.executed_qty)?,
+        counted_quantity: row.counted_qty.map(Qty4::from_decimal).transpose()?,
+        post_direction: row.post_direction.as_deref().and_then(BillDirection::parse),
         unit_price: row.unit_price.map(Price6::from_decimal).transpose()?,
         amount: row.amount.map(Money4::from_decimal).transpose()?,
         cost_price: row.cost_price.map(Price6::from_decimal).transpose()?,
@@ -757,12 +1180,16 @@ async fn post_bill_entry(
                     requested: entry.quantity.to_string(),
                 }));
             }
-            MovingAverageCosting::issue(
-                balance,
-                entry.quantity,
-                entry.allow_negative_stock,
-                Some(entry.unit_cost),
-            )
+            if let Some(source_cost) = entry.cost_override {
+                MovingAverageCosting::issue_at_source_cost(balance, entry.quantity, source_cost)
+            } else {
+                MovingAverageCosting::issue(
+                    balance,
+                    entry.quantity,
+                    entry.allow_negative_stock,
+                    Some(entry.unit_cost),
+                )
+            }
         }
     }
     .map_err(AppError::from)?;

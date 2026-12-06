@@ -694,3 +694,360 @@ fn purchase_multiple_receipts_overreceive_replay_and_void() {
     assert_eq!(execution_count, 3, "超量失败与重放不增加执行记录");
     assert_eq!(void_flow_count, 0, "作废单不能产生库存流水");
 }
+
+fn employee_id(server: &TestServer, admin: &Client) -> Uuid {
+    let employee: jxc_contracts::EmployeeDto = server.write(
+        admin,
+        Method::POST,
+        "/api/employees",
+        "mixed-employee-create-0001",
+        json!({
+            "code": "EMP-MIXED",
+            "name": "仓储责任人",
+            "roles": ["warehouse"],
+            "active": true
+        }),
+    );
+    employee.id
+}
+
+fn approve(server: &TestServer, client: &Client, bill: &StockBillDto, key: &str) {
+    let submitted: StockBillDto = server.write(
+        client,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", bill.id),
+        &format!("{key}-submit"),
+        json!({}),
+    );
+    assert_eq!(submitted.status, "submitted");
+    let approved: StockBillDto = server.write(
+        client,
+        Method::POST,
+        &format!("/api/stock-bills/{}/approve", bill.id),
+        &format!("{key}-approve"),
+        json!({}),
+    );
+    assert_eq!(approved.status, "approved");
+}
+
+fn execute_lines(
+    server: &TestServer,
+    client: &Client,
+    bill: &StockBillDto,
+    key: &str,
+    lines: Value,
+) -> StockBillDto {
+    server.write(
+        client,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", bill.id),
+        key,
+        json!({ "lines": lines }),
+    )
+}
+
+#[test]
+fn transfer_count_and_damage_use_directional_ledger() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let source = create_warehouse(&server, &admin, "MIX-SRC");
+    let target = create_warehouse(&server, &admin, "MIX-DST");
+    let (_, sku) = create_sku(&server, &admin);
+
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "mixed-receipt-create-0001",
+        stock_bill_body(source, sku, "10"),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "mixed-receipt");
+
+    let transfer: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "transfer-create-0001",
+        json!({
+            "bill_type": "transfer",
+            "warehouse_id": source,
+            "target_warehouse_id": target,
+            "lines": [{ "sku_id": sku, "quantity": "4" }]
+        }),
+    );
+    approve(&server, &admin, &transfer, "transfer");
+    let transferred = execute_lines(
+        &server,
+        &admin,
+        &transfer,
+        "transfer-execute-0001",
+        json!([{ "detail_id": transfer.details[0].id, "quantity": "4" }]),
+    );
+    assert_eq!(transferred.status, "closed");
+    assert_eq!(
+        transferred.details[0].cost_amount.as_deref(),
+        Some("10.0000")
+    );
+
+    let count: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "check-create-0001",
+        json!({
+            "bill_type": "check",
+            "warehouse_id": source,
+            "lines": [{ "sku_id": sku, "quantity": "0" }]
+        }),
+    );
+    assert_eq!(count.details[0].quantity, "6.0000", "创建时冻结账面数量");
+    approve(&server, &admin, &count, "check");
+    let counted = execute_lines(
+        &server,
+        &admin,
+        &count,
+        "check-execute-0001",
+        json!([{ "detail_id": count.details[0].id, "quantity": "5" }]),
+    );
+    assert_eq!(counted.status, "closed");
+    assert_eq!(
+        counted.details[0].counted_quantity.as_deref(),
+        Some("5.0000")
+    );
+    assert_eq!(counted.details[0].cost_amount.as_deref(), Some("2.5000"));
+
+    let responsible = employee_id(&server, &admin);
+    let missing_reason: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "damage-missing-reason-0001",
+        json!({
+            "bill_type": "damage",
+            "warehouse_id": source,
+            "lines": [{ "sku_id": sku, "quantity": "1", "direction": "out" }]
+        }),
+    );
+    let damage = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", missing_reason.id),
+        "damage-missing-reason-submit",
+        json!({}),
+    );
+    assert_eq!(damage.status(), StatusCode::BAD_REQUEST);
+
+    let damage: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "damage-create-0001",
+        json!({
+            "bill_type": "damage",
+            "warehouse_id": source,
+            "reason": "破损",
+            "responsible_employee_id": responsible,
+            "lines": [{ "sku_id": sku, "quantity": "1", "direction": "out" }]
+        }),
+    );
+    approve(&server, &admin, &damage, "damage");
+    let damaged = execute_lines(
+        &server,
+        &admin,
+        &damage,
+        "damage-execute-0001",
+        json!([{ "detail_id": damage.details[0].id, "quantity": "1" }]),
+    );
+    assert_eq!(damaged.status, "closed");
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let balances: Vec<StockBalanceV2Dto> = runtime.block_on(async {
+        let pool = sqlx::SqlitePool::connect(server.process.database.to_str().unwrap())
+            .await
+            .unwrap();
+        let rows =
+            sqlx::query("SELECT warehouse_id,qty,reserved_qty FROM stocks ORDER BY warehouse_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let result = rows
+            .iter()
+            .map(|row| {
+                use sqlx::Row;
+                StockBalanceV2Dto {
+                    id: Uuid::now_v7(),
+                    warehouse_id: row.get::<String, _>("warehouse_id").parse().unwrap(),
+                    sku_id: sku,
+                    batch_no: String::new(),
+                    expire_date: None,
+                    quantity: jxc_domain::Qty4::from_raw(row.get("qty")).to_string(),
+                    reserved_quantity: "0.0000".into(),
+                    available_quantity: String::new(),
+                    average_cost: String::new(),
+                    total_amount: String::new(),
+                    version: 0,
+                }
+            })
+            .collect();
+        pool.close().await;
+        result
+    });
+    assert_eq!(balances.len(), 2);
+    let source_balance = balances
+        .iter()
+        .find(|balance| balance.warehouse_id == source)
+        .unwrap();
+    let target_balance = balances
+        .iter()
+        .find(|balance| balance.warehouse_id == target)
+        .unwrap();
+    assert_eq!(
+        source_balance.quantity, "4.0000",
+        "10 - 4 调拨 - 1 盘亏 - 1 报损"
+    );
+    assert_eq!(target_balance.quantity, "4.0000");
+}
+
+#[test]
+fn returns_require_source_and_respect_returnable_quantity() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "RETURN-A");
+    let (_, sku) = create_sku(&server, &admin);
+
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "return-receipt-create-0001",
+        stock_bill_body(warehouse, sku, "10"),
+    );
+    let receipt = approve_and_execute(&server, &admin, &receipt, None, "return-receipt");
+
+    let sale: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "return-sale-create-0001",
+        json!({
+            "bill_type": "sale_out",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "quantity": "6", "unit_price": "4" }]
+        }),
+    );
+    approve(&server, &admin, &sale, "return-sale");
+    let sale = execute_lines(
+        &server,
+        &admin,
+        &sale,
+        "return-sale-execute-0001",
+        json!([{ "detail_id": sale.details[0].id, "quantity": "6" }]),
+    );
+    assert_eq!(sale.status, "closed");
+
+    let missing_source: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "return-missing-source-0001",
+        json!({
+            "bill_type": "return_in",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "quantity": "1", "source_detail_id": sale.details[0].id }]
+        }),
+    );
+    let missing_source_submit = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", missing_source.id),
+        "return-missing-source-submit",
+        json!({}),
+    );
+    assert_eq!(missing_source_submit.status(), StatusCode::BAD_REQUEST);
+
+    let return_bill: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "return-in-create-0001",
+        json!({
+            "bill_type": "return_in",
+            "warehouse_id": warehouse,
+            "source_bill_id": sale.id,
+            "lines": [{
+                "sku_id": sku,
+                "quantity": "2",
+                "source_detail_id": sale.details[0].id
+            }]
+        }),
+    );
+    approve(&server, &admin, &return_bill, "return-in");
+    let returned = execute_lines(
+        &server,
+        &admin,
+        &return_bill,
+        "return-in-execute-0001",
+        json!([{ "detail_id": return_bill.details[0].id, "quantity": "2" }]),
+    );
+    assert_eq!(returned.status, "closed");
+    assert_eq!(returned.details[0].cost_amount.as_deref(), Some("5.0000"));
+
+    let over: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "return-over-create-0001",
+        json!({
+            "bill_type": "return_in",
+            "warehouse_id": warehouse,
+            "source_bill_id": sale.id,
+            "lines": [{
+                "sku_id": sku,
+                "quantity": "5",
+                "source_detail_id": sale.details[0].id
+            }]
+        }),
+    );
+    approve(&server, &admin, &over, "return-over");
+    let over_execute = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", over.id),
+        "return-over-execute-0001",
+        json!({ "lines": [{ "detail_id": over.details[0].id, "quantity": "5" }] }),
+    );
+    assert_eq!(over_execute.status(), StatusCode::BAD_REQUEST);
+
+    // Purchase return uses the original receipt cost and source detail.
+    let purchase_return: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "return-out-create-0001",
+        json!({
+            "bill_type": "return_out",
+            "warehouse_id": warehouse,
+            "source_bill_id": receipt.id,
+            "lines": [{
+                "sku_id": sku,
+                "quantity": "1",
+                "source_detail_id": receipt.details[0].id
+            }]
+        }),
+    );
+    approve(&server, &admin, &purchase_return, "return-out");
+    let purchase_returned = execute_lines(
+        &server,
+        &admin,
+        &purchase_return,
+        "return-out-execute-0001",
+        json!([{ "detail_id": purchase_return.details[0].id, "quantity": "1" }]),
+    );
+    assert_eq!(purchase_returned.status, "closed");
+    assert_eq!(
+        purchase_returned.details[0].cost_amount.as_deref(),
+        Some("2.5000")
+    );
+}

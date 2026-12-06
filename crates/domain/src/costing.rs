@@ -98,6 +98,26 @@ impl MovingAverageCosting {
         allow_negative: bool,
         latest_receipt_cost: Option<Price6>,
     ) -> Result<(CostBalance, CostMovement), DomainError> {
+        Self::issue_inner(balance, quantity, allow_negative, latest_receipt_cost, None)
+    }
+
+    /// Issue at a documented source cost (for example a purchase return).
+    /// Final-quantity tail clearing remains controlled by `issue_inner`.
+    pub fn issue_at_source_cost(
+        balance: CostBalance,
+        quantity: Qty4,
+        source_cost: Price6,
+    ) -> Result<(CostBalance, CostMovement), DomainError> {
+        Self::issue_inner(balance, quantity, false, None, Some(source_cost))
+    }
+
+    fn issue_inner(
+        balance: CostBalance,
+        quantity: Qty4,
+        allow_negative: bool,
+        latest_receipt_cost: Option<Price6>,
+        source_cost: Option<Price6>,
+    ) -> Result<(CostBalance, CostMovement), DomainError> {
         if quantity.raw() <= 0 {
             return Err(DomainError::validation("出库数量必须大于 0"));
         }
@@ -108,7 +128,7 @@ impl MovingAverageCosting {
             });
         }
 
-        let is_final = quantity == balance.quantity;
+        let is_final = quantity == balance.quantity && source_cost.is_none();
         if is_final {
             let amount = balance.total_amount;
             let unit_cost = if quantity.raw() == 0 {
@@ -134,12 +154,12 @@ impl MovingAverageCosting {
             ));
         }
 
-        let estimated = balance.quantity.raw() <= 0;
-        let unit_cost = if estimated {
+        let estimated = source_cost.is_none() && balance.quantity.raw() <= 0;
+        let unit_cost = source_cost.unwrap_or(if estimated {
             latest_receipt_cost.unwrap_or(Price6::ZERO)
         } else {
             balance.avg_cost
-        };
+        });
         let amount = Money4::from_qty_and_price(quantity, unit_cost)?;
         let new_qty = balance.quantity.checked_sub(quantity)?;
         let new_amount = balance.total_amount.checked_sub(amount)?;
@@ -223,6 +243,17 @@ mod tests {
         let (_, estimated) =
             MovingAverageCosting::issue(empty, qty("1"), true, Some(price("1.2"))).unwrap();
         assert!(estimated.estimated);
+    }
+
+    #[test]
+    fn documented_source_cost_overrides_current_average_for_return() {
+        let balance = CostBalance::new(qty("10"), Money4::from_raw(100_000), price("1"));
+        let (balance, movement) =
+            MovingAverageCosting::issue_at_source_cost(balance, qty("2"), price("2.5")).unwrap();
+        assert_eq!(movement.amount.raw(), 50_000);
+        assert_eq!(balance.quantity, qty("8"));
+        assert_eq!(balance.total_amount.raw(), 50_000);
+        assert_eq!(balance.avg_cost, price("1"));
     }
 
     #[test]

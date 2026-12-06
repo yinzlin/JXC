@@ -105,6 +105,7 @@ fn entry(
         },
         quantity: qty.parse().unwrap(),
         unit_cost: cost.parse().unwrap(),
+        cost_override: None,
         allow_negative_stock: false,
         released_reserved_quantity: Qty4::ZERO,
         reference_type: "test_bill".into(),

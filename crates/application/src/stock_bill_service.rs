@@ -83,24 +83,62 @@ impl StockBillService {
                 .ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
             self.require_warehouse_write(&actor, target.into()).await?;
         }
+        if matches!(bill_type, StockBillType::Check) {
+            let access = self
+                .warehouses
+                .effective_access(actor.tenant_id, actor.user_id, actor.role)
+                .await?;
+            let warehouse_id = request
+                .warehouse_id
+                .ok_or_else(|| AppError::validation("盘点单缺少仓库"))?;
+            if !access
+                .iter()
+                .any(|item| item.warehouse_id == warehouse_id.into() && item.can_write)
+            {
+                return Err(AppError::Forbidden);
+            }
+        }
         let bill_id = StockBillId::new();
         let mut details = Vec::with_capacity(request.lines.len());
-        for (index, line) in request.lines.into_iter().enumerate() {
+        for (index, line) in request.lines.iter().enumerate() {
             let quantity = line.quantity.parse::<Qty4>()?;
             let unit_price = line
                 .unit_price
+                .as_deref()
                 .map(|value| value.parse::<Price6>())
                 .transpose()?;
-            let mut detail = StockBillDetail::new(
-                actor.tenant_id,
-                bill_id,
-                (index + 1) as i32,
-                line.sku_id.into(),
-                line.batch_no,
-                quantity,
-                unit_price,
-            )?;
-            detail.remark = line.remark;
+            let mut detail = if bill_type == StockBillType::Check {
+                StockBillDetail::new_count_snapshot(
+                    actor.tenant_id,
+                    bill_id,
+                    (index + 1) as i32,
+                    line.sku_id.into(),
+                    line.batch_no.clone(),
+                )?
+            } else {
+                StockBillDetail::new(
+                    actor.tenant_id,
+                    bill_id,
+                    (index + 1) as i32,
+                    line.sku_id.into(),
+                    line.batch_no.clone(),
+                    quantity,
+                    unit_price,
+                )?
+            };
+            if bill_type == StockBillType::Damage {
+                let direction = line
+                    .direction
+                    .as_deref()
+                    .and_then(BillDirection::parse)
+                    .filter(|direction| matches!(direction, BillDirection::In | BillDirection::Out))
+                    .ok_or_else(|| {
+                        AppError::validation("报损报溢明细必须指定 direction=in 或 out")
+                    })?;
+                detail.post_direction = Some(direction);
+            }
+            detail.source_detail_id = line.source_detail_id.map(|id| id.to_string());
+            detail.remark = line.remark.clone();
             details.push(detail);
         }
         let bill_no = format!(
@@ -117,7 +155,24 @@ impl StockBillService {
             details,
         )?;
         bill.partner_id = request.partner_id.map(Into::into);
+        bill.source_bill_id = request.source_bill_id.map(Into::into);
+        bill.source_doc_no = request.source_doc_no;
+        bill.reason = request.reason;
+        bill.responsible_employee_id = request.responsible_employee_id.map(Into::into);
         bill.remark = request.remark;
+        if let Some(source_bill_id) = bill.source_bill_id {
+            let source = self.load(actor.tenant_id, source_bill_id).await?;
+            let expected_source = match bill_type {
+                StockBillType::ReturnIn => StockBillType::SaleOut,
+                StockBillType::ReturnOut => StockBillType::PurchaseIn,
+                _ => {
+                    return Err(AppError::validation("只有退货单允许在创建时指定来源单"));
+                }
+            };
+            if source.bill_type != expected_source {
+                return Err(AppError::validation("退货来源单类型不匹配"));
+            }
+        }
         let bill = self.repository.create(&bill, idempotency_key).await?;
         Ok(stock_bill_dto(&bill))
     }
@@ -245,6 +300,9 @@ pub fn stock_bill_dto(bill: &StockBill) -> StockBillDto {
         status: bill.status.as_str().into(),
         warehouse_id: bill.warehouse_id.map(|id| id.as_uuid()),
         target_warehouse_id: bill.target_warehouse_id.map(|id| id.as_uuid()),
+        source_bill_id: bill.source_bill_id.map(|id| id.as_uuid()),
+        reason: bill.reason.clone(),
+        responsible_employee_id: bill.responsible_employee_id.map(|id| id.as_uuid()),
         version: bill.version,
         details: bill
             .details
@@ -256,6 +314,9 @@ pub fn stock_bill_dto(bill: &StockBill) -> StockBillDto {
                 batch_no: line.batch_no.clone(),
                 quantity: line.quantity.to_string(),
                 executed_quantity: line.executed_quantity.to_string(),
+                counted_quantity: line.counted_quantity.map(|value| value.to_string()),
+                direction: line.post_direction.map(|value| value.as_str().into()),
+                source_detail_id: line.source_detail_id.clone(),
                 unit_price: line.unit_price.map(|value| value.to_string()),
                 amount: line.amount.map(|value| value.to_string()),
                 cost_price: line.cost_price.map(|value| value.to_string()),

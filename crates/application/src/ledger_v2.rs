@@ -34,6 +34,9 @@ pub struct LedgerEntry {
     /// Actual transaction unit price for receipts. Ignored for normal issues,
     /// whose cost comes from the current warehouse average.
     pub unit_cost: Price6,
+    /// Explicit source cost for purchase returns and other documented cost
+    /// reversals. `None` means normal moving-average issue valuation.
+    pub cost_override: Option<Price6>,
     pub allow_negative_stock: bool,
     /// For reservation consumption: release this much of `reserved_qty` in the
     /// same transaction before checking available quantity and posting issue.

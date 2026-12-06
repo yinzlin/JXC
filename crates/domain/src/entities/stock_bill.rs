@@ -72,11 +72,30 @@ impl StockBillType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BillDirection {
     In,
     Out,
     Mixed,
+}
+
+impl BillDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+            Self::Mixed => "mixed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "in" => Some(Self::In),
+            "out" => Some(Self::Out),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,8 +175,13 @@ pub struct StockBillDetail {
     pub sku_id: SkuId,
     pub batch_no: String,
     pub expire_date: Option<chrono::NaiveDate>,
+    /// Ordered/expected quantity. For count bills this is the frozen snapshot.
     pub quantity: Qty4,
     pub executed_quantity: Qty4,
+    /// Physical count for check bills; execution derives the signed difference.
+    pub counted_quantity: Option<Qty4>,
+    /// Explicit direction for mixed damage/loss lines. `None` follows bill type.
+    pub post_direction: Option<BillDirection>,
     pub unit_price: Option<Price6>,
     pub amount: Option<Money4>,
     pub cost_price: Option<Price6>,
@@ -177,10 +201,44 @@ impl StockBillDetail {
         quantity: Qty4,
         unit_price: Option<Price6>,
     ) -> Result<Self, DomainError> {
+        Self::new_with_options(
+            tenant_id, bill_id, line_no, sku_id, batch_no, quantity, unit_price, false,
+        )
+    }
+
+    pub fn new_count_snapshot(
+        tenant_id: TenantId,
+        bill_id: StockBillId,
+        line_no: i32,
+        sku_id: SkuId,
+        batch_no: Option<String>,
+    ) -> Result<Self, DomainError> {
+        Self::new_with_options(
+            tenant_id,
+            bill_id,
+            line_no,
+            sku_id,
+            batch_no,
+            Qty4::ZERO,
+            None,
+            true,
+        )
+    }
+
+    fn new_with_options(
+        tenant_id: TenantId,
+        bill_id: StockBillId,
+        line_no: i32,
+        sku_id: SkuId,
+        batch_no: Option<String>,
+        quantity: Qty4,
+        unit_price: Option<Price6>,
+        allow_zero_quantity: bool,
+    ) -> Result<Self, DomainError> {
         if line_no <= 0 {
             return Err(DomainError::validation("单据行号必须大于 0"));
         }
-        if quantity.raw() <= 0 {
+        if quantity.raw() < 0 || (quantity.raw() == 0 && !allow_zero_quantity) {
             return Err(DomainError::validation("单据数量必须大于 0"));
         }
         if let Some(price) = unit_price {
@@ -199,6 +257,8 @@ impl StockBillDetail {
             expire_date: None,
             quantity,
             executed_quantity: Qty4::ZERO,
+            counted_quantity: None,
+            post_direction: None,
             unit_price,
             amount,
             cost_price: None,
@@ -213,8 +273,11 @@ impl StockBillDetail {
     }
 
     pub fn record_execution(&mut self, quantity: Qty4) -> Result<(), DomainError> {
-        if quantity.raw() <= 0 {
+        if quantity.raw() < 0 || (quantity.raw() == 0 && self.quantity.raw() > 0) {
             return Err(DomainError::validation("执行数量必须大于 0"));
+        }
+        if quantity.raw() == 0 {
+            return Ok(());
         }
         let new_executed = self.executed_quantity.checked_add(quantity)?;
         if new_executed > self.quantity {
@@ -301,7 +364,35 @@ impl StockBill {
         })
     }
 
+    pub fn validate_operation_requirements(&self) -> Result<(), DomainError> {
+        if self.bill_type == StockBillType::Damage
+            && (self.reason.as_deref().unwrap_or("").trim().is_empty()
+                || self.responsible_employee_id.is_none())
+        {
+            return Err(DomainError::validation("报损报溢单必须填写原因和责任人"));
+        }
+        if matches!(
+            self.bill_type,
+            StockBillType::ReturnIn | StockBillType::ReturnOut
+        ) && (self.source_bill_id.is_none()
+            || self.details.iter().any(|line| {
+                line.source_detail_id
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+            }))
+        {
+            return Err(DomainError::validation("退货单必须关联来源单和来源明细"));
+        }
+        Ok(())
+    }
+
     pub fn transition(&mut self, target: StockBillStatus) -> Result<(), DomainError> {
+        if matches!(
+            target,
+            StockBillStatus::Submitted | StockBillStatus::Approved
+        ) {
+            self.validate_operation_requirements()?;
+        }
         self.status = self.status.transition(target)?;
         self.updated_at = Utc::now();
         Ok(())

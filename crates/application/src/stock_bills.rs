@@ -35,5 +35,6 @@ pub struct ExecuteStockBill {
 #[derive(Debug, Clone, Copy)]
 pub struct ExecuteStockBillLine {
     pub detail_id: jxc_domain::StockBillDetailId,
+    /// Physical count for check bills; execution/receipt quantity otherwise.
     pub quantity: jxc_domain::Qty4,
 }

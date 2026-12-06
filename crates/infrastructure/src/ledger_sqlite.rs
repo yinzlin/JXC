@@ -159,12 +159,16 @@ pub(crate) async fn post_in_transaction(
                     requested: entry.quantity.to_string(),
                 }));
             }
-            MovingAverageCosting::issue(
-                balance,
-                entry.quantity,
-                entry.allow_negative_stock,
-                Some(entry.unit_cost),
-            )
+            if let Some(source_cost) = entry.cost_override {
+                MovingAverageCosting::issue_at_source_cost(balance, entry.quantity, source_cost)
+            } else {
+                MovingAverageCosting::issue(
+                    balance,
+                    entry.quantity,
+                    entry.allow_negative_stock,
+                    Some(entry.unit_cost),
+                )
+            }
         }
     }
     .map_err(AppError::from)?;

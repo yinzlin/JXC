@@ -160,7 +160,12 @@
   - 采购多次收货 HTTP 证据：采购员仅在 A 仓授权下创建 12 件采购入库单，分 4 + 5 + 3 件收货，状态依次 executing/executing/closed，累计数量 12.0000、成本 30.0000、单位成本 2.500000；剩余 3 件时收 4 件返回 400，失败事务无执行记录；第 3 次同键重放成功且不重复记账；已提交后作废的采购单执行返回 409 且无流水。最终库存 12 件/30.0000，3 条数量流水、3 条成本流水、3 条执行记录。
   - 追溯修复：`LedgerEntry` 新增可选 `bill_id/bill_detail_id`，SQLite/PG 通用记账器将其写入 `stock_flows` 与 `stock_cost_flows`；普通调整和预占为空，单据执行与明细关联完整。PG 专用记账路径原本已有该关联。
   - 采购测试与销售测试共同运行：`cargo test -p jxc-server --no-default-features --features sqlite,test-support --test stock_bill_http_sqlite` 2 passed；SQLite ledger/reservation/stock_bill 测试通过；PG ledger/reservation/stock_bill 4 个 ignored 测试在 `jxc_v2_infra_test` 全部通过；`cargo check --workspace` 通过。
-  - 尚未完成：调拨/盘点/报损 `Mixed` 专用执行路径、退货来源单与可退数量控制、采购/销售旧流程迁移、单据列表/导出及 Web 页面；TR-7.4 未评分，因此 Task 7 仍不能标记完成。
+  - 调拨/盘点/报损与退货专用路径：0029 双端迁移增加明细 `post_direction/counted_qty`，执行记录允许 0 数量（盘点无差异）；`ExecuteStockBill` 按类型分流，不再返回“Mixed 必须使用专用路径”。
+  - 即时调拨在同一事务内源仓出库、目标仓按源仓实际成本入库，单据明细成本只记一次；盘点创建时原子冻结账面数量，执行录入实盘并仅处理盈亏差异，快照后库存变化返回冲突；报损/报溢按明细 `in/out` 方向记账，提交/审核/执行前强制原因和本租户责任人；退货强制来源单/来源明细、来源单类型、SKU 与累计可退数量，销售退货按原出库成本、采购退货按原入库成本覆盖出库计价。
+  - 新增 HTTP 场景通过：10 件库存调拨 4 件后源/目标各 6/4，盘点实盘 5 产生 1 件盘亏，报损 1 后源仓余 4；缺少原因在提交时返回 400。销售出库 6 后可退 6，退 2 成本 5.0000，再退 5（超过剩余 4）执行返回 400；采购退 1 按原成本 2.5000；缺少来源在提交时返回 400。
+  - 计价扩展：`LedgerEntry.cost_override` 与 `MovingAverageCosting::issue_at_source_cost` 支持指定来源成本，避免采购退货被当前移动均价替代；新增领域测试验证非末笔来源成本出库。
+  - 验证：`cargo test -p jxc-domain --lib` 33 passed；`stock_bill_http_sqlite` 4 passed（销售、采购、调拨/盘点/报损、退货）；SQLite ledger/reservation/stock_bill/schema 测试通过；PG 0029 迁移及 ledger/stock_bill ignored 测试通过；`cargo check --workspace` 通过。
+  - 尚未完成：采购/销售旧流程迁移、来源订单与统一单据的自动关联、单据列表/导出及 Web 页面；TR-7.4 未评分。在途调拨、部分到货/在途差异、盘点冻结策略、效期拦截与放行属于 Task 9，仍未完成。因此 Task 7 仍不能整体标记 completed。
 
 ## Task 8: 实现按仓移动加权平均与期初建账
 - **Status**: `pending`
@@ -187,6 +192,9 @@
   - 实现报损报溢原因、责任人、审批及损失出库；实现批次效期、临期预警、过期拦截和放行审计。
   - 在 Web 增加对应单据、到货/盘点录入、预警和差异处理页面。
 - **Acceptance Criteria Addressed**: AC-6, AC-9, AC-16
+- **Current Evidence**:
+  - 已完成 Task 9 的第一个垂直切片：即时调拨同事务双仓过账与成本随货迁移；盘点创建快照、实盘差异和过期快照冲突检查；报损/报溢方向、原因与责任人校验；基础 HTTP 场景通过。
+  - 尚未实现：在途调拨、分批到货与在途差异、盘点范围冻结/重算策略、盘盈成本策略配置、效期预警/过期拦截/授权放行及 Web 作业页面。TR-9.1/9.2/9.3/9.4 均不能据此标记通过，Task 9 保持 pending。
 - **Test Requirements**:
   - `rule` TR-9.1: 即时调拨同事务完成，在途调拨的源仓/在途仓/目标仓数量与成本连续，任何失败均无单边成功。
   - `rule` TR-9.2: 盘点快照与差异可追溯，未审核不修改库存；报损缺少原因/责任人时不能审核。

@@ -7,6 +7,10 @@ pub struct CreateStockBillRequest {
     pub warehouse_id: Option<Uuid>,
     pub target_warehouse_id: Option<Uuid>,
     pub partner_id: Option<Uuid>,
+    pub source_bill_id: Option<Uuid>,
+    pub source_doc_no: Option<String>,
+    pub reason: Option<String>,
+    pub responsible_employee_id: Option<Uuid>,
     pub remark: Option<String>,
     #[serde(default)]
     pub lines: Vec<CreateStockBillLineRequest>,
@@ -19,6 +23,10 @@ pub struct CreateStockBillLineRequest {
     pub batch_no: Option<String>,
     pub quantity: String,
     pub unit_price: Option<String>,
+    /// Required for damage/loss and gain lines; ignored for ordinary bills.
+    pub direction: Option<String>,
+    /// Source bill detail UUID for return lines.
+    pub source_detail_id: Option<Uuid>,
     pub remark: Option<String>,
 }
 
@@ -42,6 +50,9 @@ pub struct StockBillDto {
     pub status: String,
     pub warehouse_id: Option<Uuid>,
     pub target_warehouse_id: Option<Uuid>,
+    pub source_bill_id: Option<Uuid>,
+    pub reason: Option<String>,
+    pub responsible_employee_id: Option<Uuid>,
     pub version: i64,
     pub details: Vec<StockBillDetailDto>,
 }
@@ -54,6 +65,9 @@ pub struct StockBillDetailDto {
     pub batch_no: String,
     pub quantity: String,
     pub executed_quantity: String,
+    pub counted_quantity: Option<String>,
+    pub direction: Option<String>,
+    pub source_detail_id: Option<String>,
     pub unit_price: Option<String>,
     pub amount: Option<String>,
     pub cost_price: Option<String>,
