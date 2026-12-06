@@ -109,6 +109,8 @@ fn entry(
         released_reserved_quantity: Qty4::ZERO,
         reference_type: "test_bill".into(),
         reference_id: "bill-1".into(),
+        bill_id: None,
+        bill_detail_id: None,
         source_line_key: source_line.into(),
         request_key: format!("request-{source_line}"),
         occurred_at: Utc::now(),

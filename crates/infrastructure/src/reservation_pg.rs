@@ -329,6 +329,8 @@ async fn consume(pool: &PgPool, command: &ChangeReservation) -> Result<StockRese
         released_reserved_quantity: quantity,
         reference_type: "stock_reservation".into(),
         reference_id: reservation.id.to_string(),
+        bill_id: None,
+        bill_detail_id: None,
         source_line_key: format!("{}:{}", reservation.id, command.request_key),
         request_key: command.request_key.clone(),
         occurred_at: command.occurred_at,

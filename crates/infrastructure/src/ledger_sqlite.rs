@@ -196,8 +196,9 @@ pub(crate) async fn post_in_transaction(
     sqlx::query(
         "INSERT INTO stock_flows \
              (id,tenant_id,warehouse_id,sku_id,batch_no,direction,movement_type,qty,qty_after, \
-              reference_type,reference_id,source_line_key,request_key,occurred_at,created_at) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+              reference_type,reference_id,source_line_key,request_key,occurred_at,created_at, \
+              bill_id,bill_detail_id) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?15,?16)",
     )
     .bind(flow_id.to_string())
     .bind(entry.tenant_id.to_string())
@@ -213,6 +214,8 @@ pub(crate) async fn post_in_transaction(
     .bind(&entry.source_line_key)
     .bind(&entry.request_key)
     .bind(support::timestamp(entry.occurred_at))
+    .bind(entry.bill_id.map(|id| id.to_string()))
+    .bind(entry.bill_detail_id.map(|id| id.to_string()))
     .execute(&mut *tx)
     .await
     .map_err(InfraError::from)?;
@@ -220,8 +223,8 @@ pub(crate) async fn post_in_transaction(
     sqlx::query(
         "INSERT INTO stock_cost_flows \
              (id,tenant_id,warehouse_id,sku_id,batch_no,direction,qty,unit_cost,amount,method, \
-              is_estimated,reversed,occurred_at,created_at) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'moving_avg',?10,0,?11,?11)",
+              is_estimated,reversed,occurred_at,created_at,bill_id,bill_detail_id) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'moving_avg',?10,0,?11,?11,?12,?13)",
     )
     .bind(StockCostFlowId::new().to_string())
     .bind(entry.tenant_id.to_string())
@@ -234,6 +237,8 @@ pub(crate) async fn post_in_transaction(
     .bind(movement.amount.raw())
     .bind(i64::from(movement.estimated))
     .bind(support::timestamp(entry.occurred_at))
+    .bind(entry.bill_id.map(|id| id.to_string()))
+    .bind(entry.bill_detail_id.map(|id| id.to_string()))
     .execute(&mut *tx)
     .await
     .map_err(InfraError::from)?;

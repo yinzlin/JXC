@@ -97,6 +97,8 @@ fn entry(
         released_reserved_quantity: Qty4::ZERO,
         reference_type: "test_bill_pg".into(),
         reference_id: "bill-pg-1".into(),
+        bill_id: None,
+        bill_detail_id: None,
         source_line_key: line.into(),
         request_key: format!("request-{line}"),
         occurred_at: Utc::now(),

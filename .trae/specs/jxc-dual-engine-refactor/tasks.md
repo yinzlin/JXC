@@ -157,7 +157,10 @@
   - 越权 HTTP 证据：销售员对未授权 B 仓创建单据返回 403；读取 B 仓单据返回 403；`/api/v2/stocks` 仅返回 A 仓；其他租户即使知道单据 UUID 也返回 404；最终数据库只有 2 条该销售单出库流水。
   - 权限规则与旧采购/销售入口对齐：采购入库允许采购或仓管，销售出库/销售退货入库允许销售或仓管，其余库存作业限仓管；所有角色仍必须具备仓库写授权。单据详情同时校验源仓与目标仓读权限。
   - HTTP 测试使用独立临时 SQLite 文件和真实服务进程；仅测试特性 `test-support` + `JXC_TEST_ALLOW_EXTERNAL_WEB` 允许不构建 Dioxus 资源，默认及发布构建仍强制内嵌 Web。运行命令：`cargo test -p jxc-server --no-default-features --features sqlite,test-support --test stock_bill_http_sqlite` 通过；workspace、默认 PG 与 SQLite-only 编译通过。
-  - 尚未完成：采购多次收货与取消后执行的 HTTP 场景、调拨/盘点/报损 `Mixed` 专用执行路径、退货来源单与可退数量控制、采购/销售旧流程迁移、单据列表/导出及 Web 页面；TR-7.4 未评分，因此 Task 7 仍不能标记完成。
+  - 采购多次收货 HTTP 证据：采购员仅在 A 仓授权下创建 12 件采购入库单，分 4 + 5 + 3 件收货，状态依次 executing/executing/closed，累计数量 12.0000、成本 30.0000、单位成本 2.500000；剩余 3 件时收 4 件返回 400，失败事务无执行记录；第 3 次同键重放成功且不重复记账；已提交后作废的采购单执行返回 409 且无流水。最终库存 12 件/30.0000，3 条数量流水、3 条成本流水、3 条执行记录。
+  - 追溯修复：`LedgerEntry` 新增可选 `bill_id/bill_detail_id`，SQLite/PG 通用记账器将其写入 `stock_flows` 与 `stock_cost_flows`；普通调整和预占为空，单据执行与明细关联完整。PG 专用记账路径原本已有该关联。
+  - 采购测试与销售测试共同运行：`cargo test -p jxc-server --no-default-features --features sqlite,test-support --test stock_bill_http_sqlite` 2 passed；SQLite ledger/reservation/stock_bill 测试通过；PG ledger/reservation/stock_bill 4 个 ignored 测试在 `jxc_v2_infra_test` 全部通过；`cargo check --workspace` 通过。
+  - 尚未完成：调拨/盘点/报损 `Mixed` 专用执行路径、退货来源单与可退数量控制、采购/销售旧流程迁移、单据列表/导出及 Web 页面；TR-7.4 未评分，因此 Task 7 仍不能标记完成。
 
 ## Task 8: 实现按仓移动加权平均与期初建账
 - **Status**: `pending`

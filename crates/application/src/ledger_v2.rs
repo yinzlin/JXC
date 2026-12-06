@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 
-use jxc_domain::{DomainError, Money4, Price6, Qty4, SkuId, TenantId, WarehouseId};
+use jxc_domain::{
+    DomainError, Money4, Price6, Qty4, SkuId, StockBillDetailId, StockBillId, TenantId, WarehouseId,
+};
 
 use crate::AppError;
 
@@ -38,6 +40,10 @@ pub struct LedgerEntry {
     pub released_reserved_quantity: Qty4,
     pub reference_type: String,
     pub reference_id: String,
+    /// Optional unified stock-bill traceability. Reservation/adjustment entries
+    /// leave these empty because their source is not a stock bill detail.
+    pub bill_id: Option<StockBillId>,
+    pub bill_detail_id: Option<StockBillDetailId>,
     /// Non-empty idempotency discriminator within the source document, e.g.
     /// bill detail ID or adjustment ID.
     pub source_line_key: String,
@@ -71,8 +77,7 @@ pub fn validate_entry(entry: &LedgerEntry) -> Result<(), AppError> {
     }
     if entry.released_reserved_quantity.raw() < 0
         || entry.released_reserved_quantity > entry.quantity
-        || (entry.direction == LedgerDirection::In
-            && entry.released_reserved_quantity.raw() != 0)
+        || (entry.direction == LedgerDirection::In && entry.released_reserved_quantity.raw() != 0)
     {
         return Err(AppError::validation(
             "预占释放量必须非负且不超过本次出库量，入库不能释放预占",

@@ -97,6 +97,8 @@ fn receipt(tenant: TenantId, warehouse: WarehouseId, sku: SkuId) -> LedgerEntry 
         released_reserved_quantity: Qty4::ZERO,
         reference_type: "test_receipt".into(),
         reference_id: "receipt-pg-1".into(),
+        bill_id: None,
+        bill_detail_id: None,
         source_line_key: "receipt-pg-line-1".into(),
         request_key: "receipt-pg-request-1".into(),
         occurred_at: Utc::now(),

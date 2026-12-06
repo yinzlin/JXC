@@ -363,6 +363,8 @@ impl StockBillRepository for PgStockBillRepository {
                 released_reserved_quantity: Qty4::ZERO,
                 reference_type: "stock_bill".into(),
                 reference_id: bill.id.to_string(),
+                bill_id: Some(bill.id),
+                bill_detail_id: Some(line.id),
                 source_line_key: format!("{}:{}", line.id, command.idempotency_key),
                 request_key: command.idempotency_key.clone(),
                 occurred_at: executed_at,

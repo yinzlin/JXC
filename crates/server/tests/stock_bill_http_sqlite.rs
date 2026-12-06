@@ -490,3 +490,207 @@ fn sales_partial_shipment_void_overexecute_and_warehouse_scope() {
     });
     assert_eq!(flow_count, 2, "重放、超量和作废执行不得新增出库流水");
 }
+
+#[test]
+fn purchase_multiple_receipts_overreceive_replay_and_void() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let admin_login = server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "RECEIPT-A");
+    let (_, sku) = create_sku(&server, &admin);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    let password_hash: String = runtime.block_on(async {
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    let purchaser = Uuid::now_v7();
+    runtime
+        .block_on(
+            sqlx::query(
+                "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+                 VALUES (?1,?2,'purchase-http',?3,'采购测试员','purchaser',1)",
+            )
+            .bind(purchaser.to_string())
+            .bind(admin_login.user.tenant_id.to_string())
+            .bind(&password_hash)
+            .execute(&pool),
+        )
+        .unwrap();
+    runtime
+        .block_on(
+            sqlx::query(
+                "INSERT INTO warehouse_scope \
+                 (id,tenant_id,subject_type,subject_id,warehouse_id,can_read,can_write,created_at) \
+                 VALUES (?1,?2,'user',?3,?4,1,1,?5)",
+            )
+            .bind(Uuid::now_v7().to_string())
+            .bind(admin_login.user.tenant_id.to_string())
+            .bind(purchaser.to_string())
+            .bind(warehouse.to_string())
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&pool),
+        )
+        .unwrap();
+    runtime.block_on(pool.close());
+
+    let purchase = server.client();
+    server.login(&purchase, "purchase-http");
+
+    let bill: StockBillDto = server.write(
+        &purchase,
+        Method::POST,
+        "/api/stock-bills",
+        "purchase-multi-create-0001",
+        stock_bill_body(warehouse, sku, "12"),
+    );
+    let detail_id = bill.details[0].id;
+    let first = approve_and_execute(&server, &purchase, &bill, Some("4"), "purchase-multi-first");
+    assert_eq!(first.status, "executing");
+    assert_eq!(first.details[0].executed_quantity, "4.0000");
+    assert_eq!(first.details[0].cost_amount.as_deref(), Some("10.0000"));
+
+    let second: StockBillDto = server.write(
+        &purchase,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", bill.id),
+        "purchase-multi-receipt-0002",
+        json!({ "lines": [{ "detail_id": detail_id, "quantity": "5" }] }),
+    );
+    assert_eq!(second.status, "executing");
+    assert_eq!(second.details[0].executed_quantity, "9.0000");
+    assert_eq!(second.details[0].cost_amount.as_deref(), Some("22.5000"));
+
+    // Remaining quantity is three; a four-unit receipt must roll back fully.
+    let over = server.write_response(
+        &purchase,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", bill.id),
+        "purchase-multi-over-receive",
+        json!({ "lines": [{ "detail_id": detail_id, "quantity": "4" }] }),
+    );
+    assert_eq!(over.status(), StatusCode::BAD_REQUEST);
+
+    let third: StockBillDto = server.write(
+        &purchase,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", bill.id),
+        "purchase-multi-receipt-0003",
+        json!({ "lines": [{ "detail_id": detail_id, "quantity": "3" }] }),
+    );
+    assert_eq!(third.status, "closed");
+    assert_eq!(third.details[0].executed_quantity, "12.0000");
+    assert_eq!(third.details[0].cost_amount.as_deref(), Some("30.0000"));
+    assert_eq!(third.details[0].cost_price.as_deref(), Some("2.500000"));
+
+    let replay: StockBillDto = server.write(
+        &purchase,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", bill.id),
+        "purchase-multi-receipt-0003",
+        json!({ "lines": [{ "detail_id": detail_id, "quantity": "3" }] }),
+    );
+    assert_eq!(replay.status, "closed");
+    assert_eq!(replay.details[0].executed_quantity, "12.0000");
+
+    // A submitted purchase bill can be voided and must never post a receipt.
+    let cancelled: StockBillDto = server.write(
+        &purchase,
+        Method::POST,
+        "/api/stock-bills",
+        "purchase-cancel-create-0001",
+        stock_bill_body(warehouse, sku, "1"),
+    );
+    let submitted: StockBillDto = server.write(
+        &purchase,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", cancelled.id),
+        "purchase-cancel-submit-0001",
+        json!({}),
+    );
+    assert_eq!(submitted.status, "submitted");
+    let voided: StockBillDto = server.write(
+        &purchase,
+        Method::POST,
+        &format!("/api/stock-bills/{}/void", cancelled.id),
+        "purchase-cancel-void-0001",
+        json!({}),
+    );
+    assert_eq!(voided.status, "void");
+    let execute_void = server.write_response(
+        &purchase,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", cancelled.id),
+        "purchase-cancel-execute-0001",
+        json!({}),
+    );
+    assert_eq!(execute_void.status(), StatusCode::CONFLICT);
+
+    let (quantity, amount, flow_count, execution_count, void_flow_count): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = runtime.block_on(async {
+        let pool = sqlx::SqlitePool::connect(server.process.database.to_str().unwrap())
+            .await
+            .unwrap();
+        let stock: (i64, i64) =
+            sqlx::query_as("SELECT qty,total_amount FROM stocks WHERE warehouse_id=?1")
+                .bind(warehouse.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let flows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM stock_flows \
+             WHERE bill_id=?1 AND bill_detail_id IS NOT NULL AND direction='in'",
+        )
+        .bind(bill.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let executions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stock_bill_executions WHERE bill_id=?1")
+                .bind(bill.id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let void_flows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stock_flows WHERE bill_id=?1")
+                .bind(cancelled.id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        pool.close().await;
+        (stock.0, stock.1, flows, executions, void_flows)
+    });
+    assert_eq!((quantity, amount), (120_000, 300_000));
+    let cost_flow_count: i64 = runtime.block_on(async {
+        let pool = sqlx::SqlitePool::connect(server.process.database.to_str().unwrap())
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM stock_cost_flows \
+             WHERE bill_id=?1 AND bill_detail_id=?2 AND amount>0",
+        )
+        .bind(bill.id.to_string())
+        .bind(detail_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        count
+    });
+    assert_eq!(flow_count, 3, "三次合法收货各生成一条不可变流水");
+    assert_eq!(cost_flow_count, 3, "成本流水同样可追溯到单据明细");
+    assert_eq!(execution_count, 3, "超量失败与重放不增加执行记录");
+    assert_eq!(void_flow_count, 0, "作废单不能产生库存流水");
+}
