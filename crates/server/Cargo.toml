@@ -13,6 +13,7 @@ postgres = ["jxc-infrastructure/postgres"]
 sqlite = ["jxc-infrastructure/sqlite"]
 redis = ["jxc-infrastructure/redis"]
 embedded-web = []
+test-support = []
 
 [dependencies]
 jxc-domain = { path = "../domain" }

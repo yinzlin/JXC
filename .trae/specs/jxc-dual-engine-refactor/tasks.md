@@ -153,7 +153,11 @@
   - TR-7.2 自验通过：SQLite 使用独立临时文件和 6 个连接，PG 使用连接池，分别对同键创建、提交和执行发起 6 路并发；均返回同一单据 ID/版本/累计执行量，单据、执行记录和库存流水只新增一次。另以两个不同执行键竞争同一剩余数量，双端均只有一个成功，失败事务不生成流水；关闭后重放首次执行键成功且不重复记账。
   - 本轮修复：SQLite `stock_bill_executions` 的 cost/idempotency/executed_at 占位符错位；状态幂等未绑定单据 ID；状态保存成功返回旧 version；SQLite 执行主单更新缺少 version 二次校验；执行重放被 closed 状态提前拦截。
   - 验证命令：`cargo test -p jxc-domain --lib` 32 通过；`cargo test -p jxc-infrastructure --no-default-features --features sqlite` 全绿（其中 stock_bill_v2 3 个测试）；PG `stock_bill_pg_v2` 2 个 ignored 测试在 `jxc_v2_infra_test` 实测通过；`cargo check --workspace` 通过。
-  - 尚未完成：TR-7.3 的销售多次发货、取消后执行和越权仓库 API 场景，调拨/盘点/报损 `Mixed` 专用执行路径、退货来源单与可退数量控制、采购/销售旧流程迁移、单据列表/导出及 Web 页面；TR-7.4 未评分，因此 Task 7 仍不能标记完成。
+  - TR-7.3 新增真实 HTTP 端到端证据（`server/tests/stock_bill_http_sqlite.rs`）：管理员建仓、物料/SKU 并入库 10 件；销售员仅有 A 仓写授权时可创建/提交/审核/分批执行销售出库 3 + 5 件，最终 closed，累计成本 20.0000；执行中超量 6 件（剩余 5）返回 400 且事务回滚，关闭后同键重放成功，作废单执行返回 409 且不记账。
+  - 越权 HTTP 证据：销售员对未授权 B 仓创建单据返回 403；读取 B 仓单据返回 403；`/api/v2/stocks` 仅返回 A 仓；其他租户即使知道单据 UUID 也返回 404；最终数据库只有 2 条该销售单出库流水。
+  - 权限规则与旧采购/销售入口对齐：采购入库允许采购或仓管，销售出库/销售退货入库允许销售或仓管，其余库存作业限仓管；所有角色仍必须具备仓库写授权。单据详情同时校验源仓与目标仓读权限。
+  - HTTP 测试使用独立临时 SQLite 文件和真实服务进程；仅测试特性 `test-support` + `JXC_TEST_ALLOW_EXTERNAL_WEB` 允许不构建 Dioxus 资源，默认及发布构建仍强制内嵌 Web。运行命令：`cargo test -p jxc-server --no-default-features --features sqlite,test-support --test stock_bill_http_sqlite` 通过；workspace、默认 PG 与 SQLite-only 编译通过。
+  - 尚未完成：采购多次收货与取消后执行的 HTTP 场景、调拨/盘点/报损 `Mixed` 专用执行路径、退货来源单与可退数量控制、采购/销售旧流程迁移、单据列表/导出及 Web 页面；TR-7.4 未评分，因此 Task 7 仍不能标记完成。
 
 ## Task 8: 实现按仓移动加权平均与期初建账
 - **Status**: `pending`

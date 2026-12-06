@@ -211,7 +211,11 @@ impl Config {
                 if self.sqlite_path.is_none() {
                     bail!("windows-single 形态无法确定 SQLite 路径");
                 }
-                if self.web_mode != WebMode::Embedded {
+                // Integration tests exercise the HTTP API without building Dioxus
+                // assets. Production and release builds always keep this check.
+                let allow_external_web_for_test = cfg!(feature = "test-support")
+                    && env::var_os("JXC_TEST_ALLOW_EXTERNAL_WEB").is_some();
+                if self.web_mode != WebMode::Embedded && !allow_external_web_for_test {
                     bail!("windows-single 形态必须使用 embedded-web");
                 }
                 if self.rate_limit_mode == RateLimitMode::Redis {

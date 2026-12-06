@@ -1,0 +1,492 @@
+#![cfg(feature = "sqlite")]
+
+use std::{
+    net::TcpListener,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+use jxc_contracts::{ApiResponse, LoginRequest, LoginResponse, StockBalanceV2Dto, StockBillDto};
+use reqwest::{
+    Method, StatusCode,
+    blocking::{Client, Response},
+    cookie::Jar,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+struct ServerProcess {
+    child: Child,
+    database: PathBuf,
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.database);
+        let _ = std::fs::remove_file(format!("{}-shm", self.database.display()));
+        let _ = std::fs::remove_file(format!("{}-wal", self.database.display()));
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+struct TestServer {
+    base: String,
+    #[allow(dead_code)]
+    process: ServerProcess,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let port = free_port();
+        let database =
+            std::env::temp_dir().join(format!("jxc-stock-bill-http-{}.db", Uuid::now_v7()));
+        let child = Command::new(env!("CARGO_BIN_EXE_jxc-server"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("JXC_PROFILE", "windows-single")
+            .env("SQLITE_PATH", &database)
+            .env("WEB_MODE", "external")
+            .env("JXC_TEST_ALLOW_EXTERNAL_WEB", "1")
+            .env("HOST", "127.0.0.1")
+            .env("PORT", port.to_string())
+            .env("RUN_MIGRATIONS", "true")
+            .env("COOKIE_SECURE", "false")
+            .env("RATE_LIMIT_MODE", "local")
+            .env("BOOTSTRAP_ADMIN_USERNAME", "admin")
+            .env("BOOTSTRAP_ADMIN_PASSWORD", "test-admin-password")
+            .env("RUST_LOG", "error")
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut process = ServerProcess { child, database };
+        let base = format!("http://127.0.0.1:{port}");
+        let health = Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        for _ in 0..100 {
+            assert!(
+                process.child.try_wait().unwrap().is_none(),
+                "SQLite 测试服务启动失败"
+            );
+            if health
+                .get(format!("{base}/health/ready"))
+                .send()
+                .is_ok_and(|response| response.status().is_success())
+            {
+                return Self { base, process };
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("SQLite 测试服务在 10 秒内未就绪");
+    }
+
+    fn client(&self) -> Client {
+        let jar = Arc::new(Jar::default());
+        Client::builder()
+            .cookie_provider(jar)
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap()
+    }
+
+    fn login(&self, client: &Client, username: &str) -> LoginResponse {
+        decode(
+            client
+                .post(format!("{}/api/auth/login", self.base))
+                .json(&LoginRequest {
+                    username: username.into(),
+                    password: "test-admin-password".into(),
+                })
+                .send()
+                .unwrap(),
+        )
+    }
+
+    fn write<T: serde::de::DeserializeOwned>(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+        key: &str,
+        body: Value,
+    ) -> T {
+        decode(self.write_response(client, method, path, key, body))
+    }
+
+    fn write_response(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+        key: &str,
+        body: Value,
+    ) -> Response {
+        client
+            .request(method, format!("{}{path}", self.base))
+            .header("Idempotency-Key", key)
+            .json(&body)
+            .send()
+            .unwrap()
+    }
+
+    fn get_response(&self, client: &Client, path: &str) -> Response {
+        client.get(format!("{}{path}", self.base)).send().unwrap()
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(response: Response) -> T {
+    let status = response.status();
+    let text = response.text().unwrap();
+    assert!(status.is_success(), "HTTP {status}: {text}");
+    serde_json::from_str::<ApiResponse<T>>(&text)
+        .unwrap_or_else(|error| panic!("响应格式错误: {error}: {text}"))
+        .data
+}
+
+fn create_warehouse(server: &TestServer, admin: &Client, code: &str) -> Uuid {
+    let warehouse: jxc_contracts::WarehouseDto = server.write(
+        admin,
+        Method::POST,
+        "/api/warehouses",
+        &format!("warehouse-{code}"),
+        json!({ "code": code, "name": format!("{code}仓") }),
+    );
+    warehouse.id
+}
+
+fn create_sku(server: &TestServer, admin: &Client) -> (Uuid, Uuid) {
+    let goods: jxc_contracts::GoodsDto = server.write(
+        admin,
+        Method::POST,
+        "/api/v2/goods",
+        "goods-sale-http-0001",
+        json!({
+            "goods_code": "G-SALE-HTTP",
+            "name": "销售出库测试商品",
+            "base_unit_name": "个"
+        }),
+    );
+    let sku: jxc_contracts::SkuDto = server.write(
+        admin,
+        Method::POST,
+        "/api/v2/skus",
+        "sku-sale-http-0001",
+        json!({
+            "goods_id": goods.id,
+            "sku_code": "SKU-SALE-HTTP",
+            "unit_name": "个",
+            "conversion_rate": "1"
+        }),
+    );
+    (goods.id, sku.id)
+}
+
+fn stock_bill_body(warehouse: Uuid, sku: Uuid, quantity: &str) -> Value {
+    json!({
+        "bill_type": "purchase_in",
+        "warehouse_id": warehouse,
+        "lines": [{ "sku_id": sku, "quantity": quantity, "unit_price": "2.5" }]
+    })
+}
+
+fn approve_and_execute(
+    server: &TestServer,
+    client: &Client,
+    bill: &StockBillDto,
+    quantity: Option<&str>,
+    key: &str,
+) -> StockBillDto {
+    let submitted: StockBillDto = server.write(
+        client,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", bill.id),
+        &format!("{key}-submit"),
+        json!({}),
+    );
+    let approved: StockBillDto = server.write(
+        client,
+        Method::POST,
+        &format!("/api/stock-bills/{}/approve", bill.id),
+        &format!("{key}-approve"),
+        json!({}),
+    );
+    assert_eq!(submitted.status, "submitted");
+    assert_eq!(approved.status, "approved");
+    server.write(
+        client,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", bill.id),
+        &format!("{key}-execute"),
+        json!({
+            "lines": quantity.map(|quantity| {
+                json!([{ "detail_id": bill.details[0].id, "quantity": quantity }])
+            }).unwrap_or_else(|| json!([]))
+        }),
+    )
+}
+
+#[test]
+fn sales_partial_shipment_void_overexecute_and_warehouse_scope() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let admin_login = server.login(&admin, "admin");
+    assert_eq!(admin_login.user.role, "admin");
+    let warehouse = create_warehouse(&server, &admin, "SALE-A");
+    let other_warehouse = create_warehouse(&server, &admin, "SALE-B");
+    let (_, sku) = create_sku(&server, &admin);
+
+    // Give the main warehouse ten units through the unified bill ledger.
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "purchase-http-create-0001",
+        stock_bill_body(warehouse, sku, "10"),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "purchase-http");
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server
+                .process
+                .database
+                .to_str()
+                .expect("temporary SQLite path"),
+        ))
+        .unwrap();
+    let password_hash: String = runtime.block_on(async {
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    let sales_user = Uuid::now_v7();
+    let tenant_id = admin_login.user.tenant_id;
+    runtime
+        .block_on(
+            sqlx::query(
+                "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+                 VALUES (?1,?2,'sales-http',?3,'销售测试员','sales',1)",
+            )
+            .bind(sales_user.to_string())
+            .bind(tenant_id.to_string())
+            .bind(&password_hash)
+            .execute(&pool),
+        )
+        .unwrap();
+    runtime
+        .block_on(
+            sqlx::query(
+                "INSERT INTO warehouse_scope \
+                 (id,tenant_id,subject_type,subject_id,warehouse_id,can_read,can_write,created_at) \
+                 VALUES (?1,?2,'user',?3,?4,1,1,?5)",
+            )
+            .bind(Uuid::now_v7().to_string())
+            .bind(tenant_id.to_string())
+            .bind(sales_user.to_string())
+            .bind(warehouse.to_string())
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&pool),
+        )
+        .unwrap();
+    runtime.block_on(pool.close());
+
+    let sales = server.client();
+    server.login(&sales, "sales-http");
+
+    let sale_body = json!({
+        "bill_type": "sale_out",
+        "warehouse_id": warehouse,
+        "lines": [{ "sku_id": sku, "quantity": "8", "unit_price": "4" }]
+    });
+    let sale: StockBillDto = server.write(
+        &sales,
+        Method::POST,
+        "/api/stock-bills",
+        "sale-http-create-0001",
+        sale_body,
+    );
+    let submitted: StockBillDto = server.write(
+        &sales,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", sale.id),
+        "sale-http-submit-0001",
+        json!({}),
+    );
+    let approved: StockBillDto = server.write(
+        &sales,
+        Method::POST,
+        &format!("/api/stock-bills/{}/approve", sale.id),
+        "sale-http-approve-0001",
+        json!({}),
+    );
+    assert_eq!(submitted.status, "submitted");
+    assert_eq!(approved.status, "approved");
+
+    let first: StockBillDto = server.write(
+        &sales,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", sale.id),
+        "sale-http-execute-0001",
+        json!({ "lines": [{ "detail_id": sale.details[0].id, "quantity": "3" }] }),
+    );
+    assert_eq!(first.status, "executing");
+    assert_eq!(first.details[0].executed_quantity, "3.0000");
+    assert_eq!(first.details[0].cost_amount.as_deref(), Some("7.5000"));
+
+    let over = server.write_response(
+        &sales,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", sale.id),
+        "sale-http-execute-over",
+        json!({ "lines": [{ "detail_id": sale.details[0].id, "quantity": "6" }] }),
+    );
+    assert_eq!(over.status(), StatusCode::BAD_REQUEST);
+
+    let second: StockBillDto = server.write(
+        &sales,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", sale.id),
+        "sale-http-execute-0002",
+        json!({ "lines": [{ "detail_id": sale.details[0].id, "quantity": "5" }] }),
+    );
+    assert_eq!(second.status, "closed");
+    assert_eq!(second.details[0].executed_quantity, "8.0000");
+    assert_eq!(second.details[0].cost_amount.as_deref(), Some("20.0000"));
+
+    let replay: StockBillDto = server.write(
+        &sales,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", sale.id),
+        "sale-http-execute-0002",
+        json!({ "lines": [{ "detail_id": sale.details[0].id, "quantity": "5" }] }),
+    );
+    assert_eq!(replay.status, "closed");
+
+    // Direct construction for an unauthorized warehouse must be forbidden.
+    let forbidden_create = server.write_response(
+        &sales,
+        Method::POST,
+        "/api/stock-bills",
+        "sale-http-other-create",
+        json!({
+            "bill_type": "sale_out",
+            "warehouse_id": other_warehouse,
+            "lines": [{ "sku_id": sku, "quantity": "1" }]
+        }),
+    );
+    assert_eq!(forbidden_create.status(), StatusCode::FORBIDDEN);
+
+    // A bill in the other warehouse is visible to admin, but not to this sales user.
+    let other_receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "other-purchase-create-0001",
+        stock_bill_body(other_warehouse, sku, "2"),
+    );
+    let denied = server.get_response(&sales, &format!("/api/stock-bills/{}", other_receipt.id));
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    // A different tenant cannot discover the bill even when it knows the UUID.
+    runtime.block_on(async {
+        let pool = sqlx::SqlitePool::connect(server.process.database.to_str().unwrap())
+            .await
+            .unwrap();
+        let other_tenant = Uuid::now_v7().to_string();
+        let other_user = Uuid::now_v7().to_string();
+        sqlx::query("INSERT INTO tenants (id,name) VALUES (?1,'其他租户')")
+            .bind(&other_tenant)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+             VALUES (?1,?2,'other-http',?3,'其他租户','sales',1)",
+        )
+        .bind(&other_user)
+        .bind(&other_tenant)
+        .bind(&password_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    });
+    let other_tenant_api = server.client();
+    server.login(&other_tenant_api, "other-http");
+    let cross_tenant =
+        server.get_response(&other_tenant_api, &format!("/api/stock-bills/{}", sale.id));
+    assert_eq!(cross_tenant.status(), StatusCode::NOT_FOUND);
+
+    // Listing stocks must only return the authorized warehouse.
+    let balances: Vec<StockBalanceV2Dto> =
+        decode(server.get_response(&sales, "/api/v2/stocks?limit=200"));
+    assert_eq!(balances.len(), 1);
+    assert_eq!(balances[0].warehouse_id, warehouse);
+    assert_eq!(balances[0].quantity, "2.0000");
+
+    // A draft bill can be voided; voided bills cannot execute or post stock.
+    let void_bill: StockBillDto = server.write(
+        &sales,
+        Method::POST,
+        "/api/stock-bills",
+        "void-sale-create-0001",
+        json!({
+            "bill_type": "sale_out",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "quantity": "1" }]
+        }),
+    );
+    let voided: StockBillDto = server.write(
+        &sales,
+        Method::POST,
+        &format!("/api/stock-bills/{}/void", void_bill.id),
+        "void-sale-0001",
+        json!({}),
+    );
+    assert_eq!(voided.status, "void");
+    let execute_void = server.write_response(
+        &sales,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", void_bill.id),
+        "void-sale-execute-0001",
+        json!({}),
+    );
+    assert_eq!(execute_void.status(), StatusCode::CONFLICT);
+
+    let final_bill: StockBillDto =
+        decode(server.get_response(&admin, &format!("/api/stock-bills/{}", sale.id)));
+    assert_eq!(final_bill.details[0].executed_quantity, "8.0000");
+    assert_eq!(final_bill.status, "closed");
+
+    let flow_count: i64 = runtime.block_on(async {
+        let pool = sqlx::SqlitePool::connect(server.process.database.to_str().unwrap())
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM stock_flows WHERE reference_type='stock_bill' \
+                 AND reference_id=?1 AND direction='out'",
+        )
+        .bind(sale.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        count
+    });
+    assert_eq!(flow_count, 2, "重放、超量和作废执行不得新增出库流水");
+}

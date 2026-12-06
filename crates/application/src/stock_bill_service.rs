@@ -29,14 +29,28 @@ impl StockBillService {
         }
     }
 
+    fn require_bill_role(actor: &ActorContext, bill_type: StockBillType) -> Result<(), AppError> {
+        let allowed = match bill_type {
+            StockBillType::PurchaseIn => {
+                actor.role.can_manage_inventory() || actor.role.can_manage_purchase()
+            }
+            StockBillType::SaleOut | StockBillType::ReturnIn => {
+                actor.role.can_manage_inventory() || actor.role.can_manage_sales()
+            }
+            _ => actor.role.can_manage_inventory(),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden)
+        }
+    }
+
     async fn require_warehouse_write(
         &self,
         actor: &ActorContext,
         warehouse_id: WarehouseId,
     ) -> Result<(), AppError> {
-        if !actor.role.can_manage_inventory() {
-            return Err(AppError::Forbidden);
-        }
         let access = self
             .warehouses
             .effective_access(actor.tenant_id, actor.user_id, actor.role)
@@ -58,6 +72,7 @@ impl StockBillService {
         idempotency_key: &str,
     ) -> Result<StockBillDto, AppError> {
         let bill_type = StockBillType::parse(&request.bill_type)?;
+        Self::require_bill_role(&actor, bill_type)?;
         if let Some(warehouse_id) = request.warehouse_id {
             self.require_warehouse_write(&actor, warehouse_id.into())
                 .await?;
@@ -145,6 +160,7 @@ impl StockBillService {
         idempotency_key: &str,
     ) -> Result<StockBillDto, AppError> {
         let mut bill = self.load(actor.tenant_id, id).await?;
+        Self::require_bill_role(&actor, bill.bill_type)?;
         if let Some(warehouse_id) = bill.warehouse_id {
             self.require_warehouse_write(&actor, warehouse_id).await?;
         }
@@ -161,6 +177,7 @@ impl StockBillService {
         idempotency_key: &str,
     ) -> Result<StockBillDto, AppError> {
         let bill = self.load(actor.tenant_id, id).await?;
+        Self::require_bill_role(&actor, bill.bill_type)?;
         let warehouse_id = bill
             .warehouse_id
             .ok_or_else(|| AppError::validation("单据缺少记账仓库"))?;
@@ -195,17 +212,19 @@ impl StockBillService {
         id: StockBillId,
     ) -> Result<StockBillDto, AppError> {
         let bill = self.load(actor.tenant_id, id).await?;
-        if let Some(warehouse_id) = bill.warehouse_id {
-            let access = self
-                .warehouses
-                .effective_access(actor.tenant_id, actor.user_id, actor.role)
-                .await?;
-            if !access
+        let access = self
+            .warehouses
+            .effective_access(actor.tenant_id, actor.user_id, actor.role)
+            .await?;
+        let readable = |warehouse_id| {
+            access
                 .iter()
                 .any(|item| item.warehouse_id == warehouse_id && item.effective_read())
-            {
-                return Err(AppError::Forbidden);
-            }
+        };
+        let source_allowed = bill.warehouse_id.is_none_or(readable);
+        let target_allowed = bill.target_warehouse_id.is_none_or(readable);
+        if !source_allowed || !target_allowed {
+            return Err(AppError::Forbidden);
         }
         Ok(stock_bill_dto(&bill))
     }
