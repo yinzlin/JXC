@@ -78,6 +78,7 @@ fn is_return(bill_type: &str) -> bool {
 struct LineDraft {
     sku_id: String,
     batch_no: String,
+    expire_date: String,
     quantity: String,
     unit_price: String,
     direction: String,
@@ -89,6 +90,7 @@ impl LineDraft {
         Self {
             sku_id: String::new(),
             batch_no: String::new(),
+            expire_date: String::new(),
             quantity: "1".into(),
             unit_price: String::new(),
             direction: String::new(),
@@ -317,6 +319,7 @@ fn StockBillForm(
     let mut bill_type = use_signal(|| "purchase_in".to_string());
     let mut warehouse_id = use_signal(String::new);
     let mut target_warehouse_id = use_signal(String::new);
+    let mut transit_warehouse_id = use_signal(String::new);
     let mut partner_id = use_signal(String::new);
     let mut reason = use_signal(String::new);
     let mut responsible = use_signal(String::new);
@@ -377,6 +380,15 @@ fn StockBillForm(
                     }
                     Some(value)
                 } else { None };
+                let transit = if needs_target && !transit_warehouse_id().is_empty() {
+                    match transit_warehouse_id().parse::<Uuid>() {
+                        Ok(value) if value != warehouse && Some(value) != target => Some(value),
+                        _ => {
+                            error.set(Some("在途仓不能与源仓或目标仓相同".into()));
+                            return;
+                        }
+                    }
+                } else { None };
                 let source = if returns {
                     let Ok(value) = source_bill_id().parse::<Uuid>() else {
                         error.set(Some("退货单必须选择来源单据".into())); return;
@@ -425,9 +437,21 @@ fn StockBillForm(
                         };
                         Some(value)
                     } else { None };
+                    let expire_date = if line.expire_date.trim().is_empty() {
+                        None
+                    } else {
+                        match chrono::NaiveDate::parse_from_str(line.expire_date.trim(), "%Y-%m-%d") {
+                            Ok(value) => Some(value),
+                            Err(_) => {
+                                error.set(Some("效期格式必须为 YYYY-MM-DD".into()));
+                                return;
+                            }
+                        }
+                    };
                     request_lines.push(CreateStockBillLineRequest {
                         sku_id: sku,
                         batch_no: (!line.batch_no.trim().is_empty()).then(|| line.batch_no.trim().to_string()),
+                        expire_date,
                         quantity,
                         unit_price,
                         direction,
@@ -442,7 +466,7 @@ fn StockBillForm(
                     bill_type: kind.clone(),
                     warehouse_id: Some(warehouse),
                     target_warehouse_id: target,
-                    transit_warehouse_id: None,
+                    transit_warehouse_id: transit,
                     partner_id: partner_id().parse::<Uuid>().ok(),
                     source_bill_id: source,
                     source_doc_no: source_bill().map(|bill| bill.bill_no),
@@ -495,6 +519,16 @@ fn StockBillForm(
                     label { "目标仓库"
                         select { value: "{target_warehouse_id}", onchange: move |event| target_warehouse_id.set(event.value()),
                             option { value: "", "请选择" }
+                            for item in active_warehouses.clone() {
+                                option { key: "{item.id}", value: "{item.id}", "{item.display_name}（{item.code}）" }
+                            }
+                        }
+                    }
+                }
+                if needs_target {
+                    label { "在途仓"
+                        select { value: "{transit_warehouse_id}", onchange: move |event| transit_warehouse_id.set(event.value()),
+                            option { value: "", "跟随系统默认（未配置则即时调拨）" }
                             for item in active_warehouses.clone() {
                                 option { key: "{item.id}", value: "{item.id}", "{item.display_name}（{item.code}）" }
                             }
@@ -568,7 +602,7 @@ fn StockBillForm(
             div { class: "table-wrap",
                 table {
                     thead { tr {
-                        th { "SKU" } th { "批次" }
+                        th { "SKU" } th { "批次" } th { "效期" }
                         if !is_check { th { "数量" } }
                         if needs_price { th { "单价" } }
                         if is_damage { th { "方向" } }
@@ -591,6 +625,12 @@ fn StockBillForm(
                                 td { input {
                                     value: "{line.batch_no}",
                                     oninput: move |event| lines.write()[index].batch_no = event.value(),
+                                } }
+                                td { input {
+                                    r#type: "date",
+                                    title: "批次效期，可留空",
+                                    value: "{line.expire_date}",
+                                    oninput: move |event| lines.write()[index].expire_date = event.value(),
                                 } }
                                 if !is_check {
                                     td { input {
@@ -806,7 +846,7 @@ fn StockBillDetail(
                 div { class: "table-wrap",
                     table {
                         thead { tr {
-                            th { "行" } th { "SKU" } th { "批次" } th { "数量" } th { "已执行" }
+                            th { "行" } th { "SKU" } th { "批次" } th { "效期" } th { "数量" } th { "已执行" }
                             if value.bill_type == "check" { th { "实盘" } }
                             if value.bill_type == "damage" { th { "方向" } }
                             th { "单价" } th { "金额" } th { "成本单价" } th { "成本金额" }
@@ -817,6 +857,7 @@ fn StockBillDetail(
                                     td { "{line.line_no}" }
                                     td { strong { {sku_label(&skus(), line.sku_id).to_string()} } }
                                     td { if line.batch_no.is_empty() { "—" } else { "{line.batch_no}" } }
+                                    td { {line.expire_date.map(|date| date.format("%Y-%m-%d").to_string()).unwrap_or_else(|| "—".into())} }
                                     td { "{line.quantity}" }
                                     td { "{line.executed_quantity}" }
                                     if value.bill_type == "check" {
@@ -1079,6 +1120,7 @@ mod tests {
             line_no: 1,
             sku_id: Uuid::new_v4(),
             batch_no: String::new(),
+            expire_date: None,
             quantity: "8.0000".into(),
             executed_quantity: "10.0000".into(),
             counted_quantity: None,

@@ -873,6 +873,16 @@ impl ApiClient {
         self.send(Method::GET, "/api/v2/skus", None, true).await
     }
 
+    pub async fn expiring_stocks(&self, days: i64) -> Result<Vec<ExpiringStockV2Dto>, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/v2/stocks/expiring?days={days}&limit=200"),
+            None,
+            true,
+        )
+        .await
+    }
+
     async fn get_page<T: DeserializeOwned>(
         &self,
         path: &str,

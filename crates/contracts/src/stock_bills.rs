@@ -23,6 +23,9 @@ pub struct CreateStockBillLineRequest {
     pub sku_id: Uuid,
     #[serde(default)]
     pub batch_no: Option<String>,
+    /// Batch expiry date (`YYYY-MM-DD`); required for expiry-tracked goods
+    /// when the industry extension enforces it.
+    pub expire_date: Option<chrono::NaiveDate>,
     pub quantity: String,
     pub unit_price: Option<String>,
     /// Required for damage/loss and gain lines; ignored for ordinary bills.
@@ -127,6 +130,7 @@ pub struct StockBillDetailDto {
     pub line_no: i32,
     pub sku_id: Uuid,
     pub batch_no: String,
+    pub expire_date: Option<chrono::NaiveDate>,
     pub quantity: String,
     pub executed_quantity: String,
     pub counted_quantity: Option<String>,

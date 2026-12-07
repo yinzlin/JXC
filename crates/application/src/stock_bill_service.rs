@@ -82,14 +82,10 @@ impl StockBillService {
             self.require_warehouse_write(&actor, warehouse_id.into())
                 .await?;
         }
-        if bill_type == StockBillType::Transfer {
-            let target = request
-                .target_warehouse_id
-                .ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
-            self.require_warehouse_write(&actor, target.into()).await?;
-        }
-        // In-transit transfers are opt-in per bill; the system setting only
-        // supplies a default when the request omits its own transit warehouse.
+        // In-transit transfers separate shipping from receipt: target write
+        // permission is required only for immediate transfers at creation /
+        // shipping, and always at arrival confirmation. Resolve the tenant
+        // default before deciding whether the target grant is needed.
         let transit_warehouse_id = if bill_type == StockBillType::Transfer {
             match request.transit_warehouse_id {
                 Some(transit) => Some(WarehouseId::from(transit)),
@@ -102,6 +98,13 @@ impl StockBillService {
         } else {
             None
         };
+        if bill_type == StockBillType::Transfer && transit_warehouse_id.is_none() {
+            let target = request
+                .target_warehouse_id
+                .map(WarehouseId::from)
+                .ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
+            self.require_warehouse_write(&actor, target).await?;
+        }
         if let Some(transit) = transit_warehouse_id {
             self.require_warehouse_write(&actor, transit).await?;
         }
@@ -160,6 +163,7 @@ impl StockBillService {
                 detail.post_direction = Some(direction);
             }
             detail.source_detail_id = line.source_detail_id.map(|id| id.to_string());
+            detail.expire_date = line.expire_date;
             detail.remark = line.remark.clone();
             details.push(detail);
         }
@@ -262,16 +266,24 @@ impl StockBillService {
             .ok_or_else(|| AppError::validation("单据缺少记账仓库"))?;
         self.require_warehouse_write(&actor, warehouse_id).await?;
         if bill.bill_type == StockBillType::Transfer {
-            let target = bill
-                .target_warehouse_id
-                .ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
-            self.require_warehouse_write(&actor, target).await?;
+            // Shipping only consumes the source warehouse and, for in-transit
+            // bills, credits the transit warehouse. Target write permission is
+            // enforced at receipt time, so source keepers can ship independently.
+            if bill.transit_warehouse_id.is_none() {
+                let target = bill
+                    .target_warehouse_id
+                    .ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
+                self.require_warehouse_write(&actor, target).await?;
+            }
             if let Some(transit) = bill.transit_warehouse_id {
                 self.require_warehouse_write(&actor, transit).await?;
             }
         }
         let expected_version = bill.version;
         let release_reason = if request.release_expired {
+            if !actor.role.can_manage_inventory() {
+                return Err(AppError::Forbidden);
+            }
             Some(
                 request
                     .release_reason
@@ -356,6 +368,9 @@ impl StockBillService {
         self.require_warehouse_write(&actor, target).await?;
         let expected_version = bill.version;
         let release_reason = if request.release_expired {
+            if !actor.role.can_manage_inventory() {
+                return Err(AppError::Forbidden);
+            }
             Some(
                 request
                     .release_reason
@@ -612,6 +627,7 @@ pub fn stock_bill_dto(bill: &StockBill) -> StockBillDto {
                 line_no: line.line_no,
                 sku_id: line.sku_id.as_uuid(),
                 batch_no: line.batch_no.clone(),
+                expire_date: line.expire_date,
                 quantity: line.quantity.to_string(),
                 executed_quantity: line.executed_quantity.to_string(),
                 counted_quantity: line.counted_quantity.map(|value| value.to_string()),

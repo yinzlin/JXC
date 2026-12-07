@@ -86,9 +86,11 @@ impl StockBillRepository for SqliteStockBillRepository {
                 let warehouse_id = bill
                     .warehouse_id
                     .ok_or_else(|| AppError::validation("盘点单缺少仓库"))?;
-                let snapshot: i64 = sqlx::query_scalar(
+                let snapshot: (i64, Option<String>) = sqlx::query_as(
                     "SELECT COALESCE((SELECT qty FROM stocks WHERE tenant_id=?1 \
-                      AND warehouse_id=?2 AND sku_id=?3 AND batch_no=?4),0)",
+                      AND warehouse_id=?2 AND sku_id=?3 AND batch_no=?4),0), \
+                     (SELECT expire_date FROM stocks WHERE tenant_id=?1 \
+                      AND warehouse_id=?2 AND sku_id=?3 AND batch_no=?4)",
                 )
                 .bind(bill.tenant_id.to_string())
                 .bind(warehouse_id.to_string())
@@ -97,7 +99,17 @@ impl StockBillRepository for SqliteStockBillRepository {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(InfraError::from)?;
-                line.quantity = Qty4::from_raw(snapshot);
+                line.quantity = Qty4::from_raw(snapshot.0);
+                if line.expire_date.is_none() {
+                    line.expire_date = snapshot
+                        .1
+                        .as_deref()
+                        .map(|value| {
+                            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                                .map_err(|_| InfraError::message("库存批次效期格式无效"))
+                        })
+                        .transpose()?;
+                }
             }
             insert_detail(&mut tx, bill, &line).await?;
         }

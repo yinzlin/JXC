@@ -1369,9 +1369,8 @@ fn expired_batch_requires_audited_release_and_open_count_freezes_stock() {
     let warehouse = create_warehouse(&server, &admin, "EXP-FREEZE");
     let (_, sku) = create_sku(&server, &admin);
 
-    // Freeze the expiry date in the past after a valid inbound. Direct SQL is
-    // used only to arrange time, never to bypass posting invariants.
-    let receipt = server.write(
+    // Enter a past expiry date on the receipt to exercise blocking and release.
+    let receipt: StockBillDto = server.write(
         &admin,
         Method::POST,
         "/api/stock-bills",
@@ -1379,8 +1378,16 @@ fn expired_batch_requires_audited_release_and_open_count_freezes_stock() {
         json!({
             "bill_type": "purchase_in",
             "warehouse_id": warehouse,
-            "lines": [{ "sku_id": sku, "batch_no": "OLD-BATCH", "quantity": "5", "unit_price": "2" }]
+            "lines": [{
+                "sku_id": sku, "batch_no": "OLD-BATCH",
+                "expire_date": "2020-01-01",
+                "quantity": "5", "unit_price": "2"
+            }]
         }),
+    );
+    assert_eq!(
+        receipt.details[0].expire_date.map(|date| date.to_string()),
+        Some("2020-01-01".to_string())
     );
     approve_and_execute(&server, &admin, &receipt, None, "expiry-receipt");
 
@@ -1390,19 +1397,14 @@ fn expired_batch_requires_audited_release_and_open_count_freezes_stock() {
             server.process.database.to_str().unwrap(),
         ))
         .unwrap();
-    runtime.block_on(async {
-        sqlx::query("UPDATE stocks SET expire_date='2020-01-01' WHERE tenant_id=?1 AND sku_id=?2")
-            .bind(tenant_id.to_string())
-            .bind(sku.to_string())
-            .execute(&pool)
-            .await
-            .unwrap();
-    });
+    // The expiry date entered on the receipt flows through to the stock row,
+    // so no direct time arrangement is needed for this scenario.
     let expiring: Vec<jxc_contracts::ExpiringStockV2Dto> =
         decode(server.get_response(&admin, "/api/v2/stocks/expiring?days=30"));
     assert_eq!(expiring.len(), 1);
     assert!(expiring[0].days_remaining < 0);
     assert_eq!(expiring[0].batch_no, "OLD-BATCH");
+    assert_eq!(expiring[0].expire_date.to_string(), "2020-01-01");
 
     let sale: StockBillDto = server.write(
         &admin,
@@ -1448,6 +1450,12 @@ fn expired_batch_requires_audited_release_and_open_count_freezes_stock() {
             "warehouse_id": warehouse,
             "lines": [{ "sku_id": sku, "batch_no": "OLD-BATCH", "quantity": "0" }]
         }),
+    );
+    assert_eq!(count.details[0].quantity, "5.0000");
+    assert_eq!(
+        count.details[0].expire_date.map(|date| date.to_string()),
+        Some("2020-01-01".to_string()),
+        "盘点快照应继承批次效期，避免盘盈/盘亏过账丢失效期"
     );
     approve(&server, &admin, &count, "freeze-count");
     let frozen = server.write_response(
@@ -1537,4 +1545,227 @@ fn expired_batch_requires_audited_release_and_open_count_freezes_stock() {
         decode(server.get_response(&viewer_client, "/api/v2/stocks/expiring?days=30"));
     assert!(hidden.is_empty());
     runtime.block_on(pool.close());
+}
+
+fn create_scoped_user(
+    server: &TestServer,
+    tenant_id: Uuid,
+    username: &str,
+    role: &str,
+    grants: &[(Uuid, bool, bool)],
+) -> Uuid {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    let password_hash: String = runtime.block_on(async {
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    let user_id = Uuid::now_v7();
+    runtime.block_on(async {
+        sqlx::query(
+            "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+             VALUES (?1,?2,?3,?4,?5,?6,1)",
+        )
+        .bind(user_id.to_string())
+        .bind(tenant_id.to_string())
+        .bind(username)
+        .bind(&password_hash)
+        .bind(username)
+        .bind(role)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (warehouse_id, can_read, can_write) in grants {
+            sqlx::query(
+                "INSERT INTO warehouse_scope \
+                 (id,tenant_id,subject_type,subject_id,warehouse_id,can_read,can_write,created_at) \
+                 VALUES (?1,?2,'user',?3,?4,?5,?6,?7)",
+            )
+            .bind(Uuid::now_v7().to_string())
+            .bind(tenant_id.to_string())
+            .bind(user_id.to_string())
+            .bind(warehouse_id.to_string())
+            .bind(if *can_read { 1_i64 } else { 0 })
+            .bind(if *can_write { 1_i64 } else { 0 })
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+    });
+    user_id
+}
+
+#[test]
+fn expired_release_requires_inventory_role() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "EXP-ROLE");
+    let (_, sku) = create_sku(&server, &admin);
+
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "role-expiry-receipt-create",
+        json!({
+            "bill_type": "purchase_in",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "ROLE-EXP", "quantity": "5", "unit_price": "2" }]
+        }),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "role-expiry-receipt");
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let pool = sqlx::SqlitePool::connect(server.process.database.to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE stocks SET expire_date='2020-01-01' WHERE tenant_id=?1 AND sku_id=?2")
+            .bind(login.user.tenant_id.to_string())
+            .bind(sku.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    });
+
+    create_scoped_user(
+        &server,
+        login.user.tenant_id,
+        "expiry-sales",
+        "sales",
+        &[(warehouse, true, true)],
+    );
+    let sales = server.client();
+    server.login(&sales, "expiry-sales");
+
+    let sale: StockBillDto = server.write(
+        &sales,
+        Method::POST,
+        "/api/stock-bills",
+        "role-expiry-sale-create",
+        json!({
+            "bill_type": "sale_out",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "ROLE-EXP", "quantity": "1", "unit_price": "4" }]
+        }),
+    );
+    approve(&server, &sales, &sale, "role-expiry-sale");
+
+    // Sales may sell from an authorized warehouse, but may not self-approve
+    // an expired-batch release even with a reason.
+    let denied = server.write_response(
+        &sales,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", sale.id),
+        "role-expiry-sale-release",
+        json!({
+            "lines": [{ "detail_id": sale.details[0].id, "quantity": "1" }],
+            "release_expired": true,
+            "release_reason": "销售自行放行"
+        }),
+    );
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let detail: StockBillDto =
+        decode(server.get_response(&admin, &format!("/api/stock-bills/{}", sale.id)));
+    assert_eq!(detail.status, "approved");
+    assert_eq!(detail.details[0].executed_quantity, "0.0000");
+}
+
+#[test]
+fn in_transit_ship_needs_only_source_and_transit_write() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let source = create_warehouse(&server, &admin, "SHIP-SRC");
+    let transit = create_warehouse(&server, &admin, "SHIP-WAY");
+    let target = create_warehouse(&server, &admin, "SHIP-DST");
+    let (_, sku) = create_sku(&server, &admin);
+
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "ship-receipt-create",
+        stock_bill_body(source, sku, "10"),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "ship-receipt");
+
+    create_scoped_user(
+        &server,
+        login.user.tenant_id,
+        "ship-keeper",
+        "warehouse",
+        &[
+            (source, true, true),
+            (transit, true, true),
+            (target, true, false),
+        ],
+    );
+    let keeper = server.client();
+    server.login(&keeper, "ship-keeper");
+
+    let transfer: StockBillDto = server.write(
+        &keeper,
+        Method::POST,
+        "/api/stock-bills",
+        "ship-transfer-create",
+        json!({
+            "bill_type": "transfer",
+            "warehouse_id": source,
+            "target_warehouse_id": target,
+            "transit_warehouse_id": transit,
+            "lines": [{ "sku_id": sku, "quantity": "6" }]
+        }),
+    );
+    assert_eq!(transfer.transit_warehouse_id, Some(transit));
+    approve(&server, &keeper, &transfer, "ship-transfer");
+
+    // The source keeper can ship into the transit warehouse without any
+    // target-warehouse grant; target permission is checked at arrival.
+    let shipped = execute_lines(
+        &server,
+        &keeper,
+        &transfer,
+        "ship-transfer-execute",
+        json!([{ "detail_id": transfer.details[0].id, "quantity": "6" }]),
+    );
+    assert_eq!(shipped.status, "executing");
+    let visible: StockBillDto =
+        decode(server.get_response(&keeper, &format!("/api/stock-bills/{}", transfer.id)));
+    assert_eq!(visible.status, "executing");
+
+    let denied = server.write_response(
+        &keeper,
+        Method::POST,
+        &format!("/api/stock-bills/{}/receive-transit", transfer.id),
+        "ship-transfer-receive-denied",
+        json!({
+            "lines": [{ "detail_id": transfer.details[0].id, "quantity": "6" }],
+            "shortage": false
+        }),
+    );
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let rows: Vec<jxc_contracts::StockBalanceV2Dto> =
+        decode(server.get_response(&admin, &format!("/api/v2/stocks?sku_id={sku}")));
+    let quantity = |warehouse: Uuid| -> String {
+        rows.iter()
+            .find(|row| row.warehouse_id == warehouse)
+            .map(|row| row.quantity.clone())
+            .unwrap_or_else(|| "0.0000".into())
+    };
+    assert_eq!(quantity(source), "4.0000");
+    assert_eq!(quantity(transit), "6.0000");
+    assert_eq!(quantity(target), "0.0000");
 }

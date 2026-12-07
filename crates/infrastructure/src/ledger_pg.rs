@@ -132,14 +132,17 @@ pub(crate) async fn post_in_transaction(
             // Expiry gate: expired batches are blocked unless explicitly
             // released through an audited bill execution.
             if !entry.expired_release
-                && !entry.batch_no.is_empty()
                 && stock
                     .expire_date
                     .is_some_and(|date| date < entry.occurred_at.date_naive())
             {
                 return Err(AppError::validation(format!(
                     "批次 {} 已于 {} 过期，需授权放行后才能出库",
-                    entry.batch_no,
+                    if entry.batch_no.is_empty() {
+                        "无批次".to_string()
+                    } else {
+                        entry.batch_no.clone()
+                    },
                     stock.expire_date.expect("checked above")
                 )));
             }

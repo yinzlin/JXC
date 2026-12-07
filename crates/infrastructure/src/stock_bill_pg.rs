@@ -163,9 +163,11 @@ impl StockBillRepository for PgStockBillRepository {
                 let warehouse_id = bill
                     .warehouse_id
                     .ok_or_else(|| AppError::validation("盘点单缺少仓库"))?;
-                let snapshot = sqlx::query_scalar::<_, Decimal>(
+                let snapshot = sqlx::query_as::<_, (Decimal, Option<chrono::NaiveDate>)>(
                     "SELECT COALESCE((SELECT qty FROM stocks WHERE tenant_id=$1 \
-                      AND warehouse_id=$2 AND sku_id=$3 AND batch_no=$4),0)",
+                      AND warehouse_id=$2 AND sku_id=$3 AND batch_no=$4),0), \
+                     (SELECT expire_date FROM stocks WHERE tenant_id=$1 \
+                      AND warehouse_id=$2 AND sku_id=$3 AND batch_no=$4)",
                 )
                 .bind(bill.tenant_id.as_uuid())
                 .bind(warehouse_id.as_uuid())
@@ -174,7 +176,10 @@ impl StockBillRepository for PgStockBillRepository {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(InfraError::from)?;
-                line.quantity = Qty4::from_decimal(snapshot)?;
+                line.quantity = Qty4::from_decimal(snapshot.0)?;
+                if line.expire_date.is_none() {
+                    line.expire_date = snapshot.1;
+                }
             }
             insert_detail(&mut tx, bill, &line).await?;
         }

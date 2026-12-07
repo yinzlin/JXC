@@ -9,6 +9,7 @@ use crate::{api::ApiClient, layout::Pagination};
 enum InventoryTab {
     Balances,
     Movements,
+    Expiring,
 }
 
 #[component]
@@ -17,6 +18,8 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
     let mut revision = use_signal(|| 0_u64);
     let mut balances = use_signal(Vec::<StockBalanceDto>::new);
     let mut movements = use_signal(Vec::<StockMovementDto>::new);
+    let mut expiring = use_signal(Vec::<ExpiringStockV2Dto>::new);
+    let mut skus = use_signal(Vec::<SkuDto>::new);
     let mut products = use_signal(Vec::<ProductDto>::new);
     let mut warehouses = use_signal(Vec::<WarehouseDto>::new);
     let mut loading = use_signal(|| true);
@@ -30,6 +33,7 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
         let _ = revision();
         let _ = tab();
         let offset = offset();
+        let active_tab = tab();
         loading.set(true);
         error.set(None);
         spawn(async move {
@@ -53,6 +57,14 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
             }
             if let Ok(page) = api.warehouses("").await {
                 warehouses.set(page.items);
+            }
+            if active_tab == InventoryTab::Expiring {
+                if let Ok(items) = api.expiring_stocks(30).await {
+                    expiring.set(items);
+                }
+                if let Ok(items) = api.skus().await {
+                    skus.set(items);
+                }
             }
             loading.set(false);
         });
@@ -82,6 +94,7 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
         div { class: "tabs",
             button { class: if tab() == InventoryTab::Balances { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::Balances); offset.set(0); }, "库存余额" }
             button { class: if tab() == InventoryTab::Movements { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::Movements); offset.set(0); }, "库存台账" }
+            button { class: if tab() == InventoryTab::Expiring { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::Expiring); offset.set(0); }, "效期预警" }
         }
         if let Some(message) = error() { div { class: "alert error", "{message}" } }
         if loading() {
@@ -104,7 +117,7 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
                 if balances().is_empty() { div { class: "empty", "暂无库存余额。完成采购入库后会自动生成。" } }
             }
             Pagination { total: balance_total(), offset: offset(), limit: 20, on_change: move |value| offset.set(value) }
-        } else {
+        } else if tab() == InventoryTab::Movements {
             div { class: "table-wrap",
                 table {
                     thead { tr { th { "时间" } th { "商品" } th { "仓库" } th { "类型" } th { "输入数量及单位 → 基准变动" } th { "变动后" } th { "关联单据" } th { "备注" } } }
@@ -126,6 +139,36 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
                 if movements().is_empty() { div { class: "empty", "暂无库存流水。" } }
             }
             Pagination { total: movement_total(), offset: offset(), limit: 20, on_change: move |value| offset.set(value) }
+        } else {
+            div { class: "table-wrap",
+                table {
+                    thead { tr { th { "批次号" } th { "SKU" } th { "仓库" } th { "效期" } th { "剩余天数" } th { "账面数量" } th { "可用数量" } } }
+                    tbody {
+                        for item in expiring() {
+                            tr { key: "{item.stock_id}",
+                                td { strong { {batch_label(&item.batch_no)} } }
+                                td { {sku_code(&skus(), item.sku_id)} }
+                                td { {warehouse_name(&warehouses(), item.warehouse_id)} }
+                                td { {item.expire_date.format("%Y-%m-%d").to_string()} }
+                                td {
+                                    if item.days_remaining < 0 {
+                                        span { class: "tag red", "已过期 {-item.days_remaining} 天" }
+                                    } else if item.days_remaining == 0 {
+                                        span { class: "tag red", "今天到期" }
+                                    } else if item.days_remaining <= 7 {
+                                        span { class: "tag amber", "{item.days_remaining} 天" }
+                                    } else {
+                                        span { class: "tag", "{item.days_remaining} 天" }
+                                    }
+                                }
+                                td { {item.quantity.clone()} }
+                                td { {item.available_quantity.clone()} }
+                            }
+                        }
+                    }
+                }
+                if expiring().is_empty() { div { class: "empty", "未来 30 天内没有临期或已过期批次。" } }
+            }
         }
     }
 }
@@ -263,6 +306,21 @@ fn warehouse_name(warehouses: &[WarehouseDto], id: Uuid) -> String {
         .find(|item| item.id == id)
         .map(|item| item.name.clone())
         .unwrap_or_else(|| crate::app::short_id(id))
+}
+
+fn sku_code(skus: &[SkuDto], id: Uuid) -> String {
+    skus.iter()
+        .find(|item| item.id == id)
+        .map(|item| item.sku_code.clone())
+        .unwrap_or_else(|| crate::app::short_id(id))
+}
+
+fn batch_label(batch_no: &str) -> String {
+    if batch_no.trim().is_empty() {
+        "无批次".into()
+    } else {
+        batch_no.to_string()
+    }
 }
 
 fn movement_quantity(item: &StockMovementDto) -> Decimal {
