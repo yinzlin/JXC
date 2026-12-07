@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateStockBillRequest {
     pub bill_type: String,
@@ -56,6 +55,8 @@ pub struct StockBillDto {
     pub reason: Option<String>,
     pub responsible_employee_id: Option<Uuid>,
     pub version: i64,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub details: Vec<StockBillDetailDto>,
 }
 

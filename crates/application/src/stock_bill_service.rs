@@ -453,6 +453,8 @@ pub fn stock_bill_dto(bill: &StockBill) -> StockBillDto {
         reason: bill.reason.clone(),
         responsible_employee_id: bill.responsible_employee_id.map(|id| id.as_uuid()),
         version: bill.version,
+        created_at: bill.created_at,
+        updated_at: bill.updated_at,
         details: bill
             .details
             .iter()

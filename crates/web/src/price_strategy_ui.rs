@@ -10,10 +10,7 @@ enum StrategyTab {
 }
 
 #[component]
-pub fn PriceStrategyPage(
-    user: CurrentUser,
-    on_notice: EventHandler<String>,
-) -> Element {
+pub fn PriceStrategyPage(user: CurrentUser, on_notice: EventHandler<String>) -> Element {
     let mut tab = use_signal(|| StrategyTab::Purchase);
     let revision = use_signal(|| 0_u64);
     let admin = user.is_admin();

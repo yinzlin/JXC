@@ -10,5 +10,6 @@ mod opening_ui;
 mod orders;
 mod price_strategy_ui;
 mod settings_ui;
+mod stock_bills_ui;
 
 pub use app::App;

@@ -158,7 +158,8 @@ impl ApiClient {
         &self,
         request: CreatePriceStrategyRequest,
     ) -> Result<PriceStrategyDto, String> {
-        self.write(Method::POST, "/api/price-strategies", request).await
+        self.write(Method::POST, "/api/price-strategies", request)
+            .await
     }
 
     pub async fn update_price_strategy(
@@ -166,12 +167,18 @@ impl ApiClient {
         id: String,
         request: UpdatePriceStrategyRequest,
     ) -> Result<PriceStrategyDto, String> {
-        self.write(Method::PUT, &format!("/api/price-strategies/{id}"), request).await
+        self.write(Method::PUT, &format!("/api/price-strategies/{id}"), request)
+            .await
     }
 
     pub async fn delete_price_strategy(&self, id: String) -> Result<(), String> {
-        self.send(Method::DELETE, &format!("/api/price-strategies/{id}"), None, true)
-            .await
+        self.send(
+            Method::DELETE,
+            &format!("/api/price-strategies/{id}"),
+            None,
+            true,
+        )
+        .await
     }
 
     pub async fn warehouses(&self, keyword: &str) -> Result<Page<WarehouseDto>, String> {
@@ -810,6 +817,49 @@ impl ApiClient {
             .await
     }
 
+    // ============ 统一库存单据 ============
+
+    pub async fn stock_bills_page(
+        &self,
+        filters: &[(&str, String)],
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<StockBillListItemDto>, String> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+        query.extend_from_slice(filters);
+        self.get_page("/api/stock-bills", &query).await
+    }
+
+    pub async fn stock_bill(&self, id: Uuid) -> Result<StockBillDto, String> {
+        self.send(Method::GET, &format!("/api/stock-bills/{id}"), None, true)
+            .await
+    }
+
+    pub async fn create_stock_bill(
+        &self,
+        request: CreateStockBillRequest,
+    ) -> Result<StockBillDto, String> {
+        self.write(Method::POST, "/api/stock-bills", request).await
+    }
+
+    pub async fn stock_bill_action(
+        &self,
+        id: Uuid,
+        action: &str,
+        body: Option<Value>,
+    ) -> Result<StockBillDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/stock-bills/{id}/{action}"),
+            body.unwrap_or_else(|| json!({})),
+        )
+        .await
+    }
+
+    pub async fn skus(&self) -> Result<Vec<SkuDto>, String> {
+        self.send(Method::GET, "/api/v2/skus", None, true).await
+    }
+
     async fn get_page<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -888,6 +938,28 @@ impl ApiClient {
 fn add_search_query(query: &mut Vec<(&str, String)>, keyword: &str) {
     if !keyword.trim().is_empty() {
         query.push(("keyword", keyword.trim().to_string()));
+    }
+}
+
+/// 构造单据 CSV 导出的同源相对地址；仅接受安全字符的筛选值，
+/// 浏览器以当前会话 Cookie 直接下载。
+pub fn stock_bills_export_url(filters: &[(&str, String)]) -> String {
+    let safe = |value: &str| {
+        !value.is_empty()
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+    };
+    let mut query: Vec<String> = Vec::new();
+    for (key, value) in filters {
+        if safe(value) {
+            query.push(format!("{key}={value}"));
+        }
+    }
+    if query.is_empty() {
+        format!("{API_BASE}/api/stock-bills/export")
+    } else {
+        format!("{API_BASE}/api/stock-bills/export?{}", query.join("&"))
     }
 }
 

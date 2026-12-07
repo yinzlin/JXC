@@ -14,6 +14,7 @@ pub enum Page {
     PurchaseOrders,
     SalesOrders,
     Inventory,
+    StockBills,
     Opening,
     Foundation,
     FoodExtension,
@@ -40,7 +41,9 @@ pub fn App() -> Element {
             }
             // 再获取系统时区设置
             if let Ok(settings) = api.settings().await {
-                if let Some(tz_setting) = settings.iter().find(|s| s.setting_key == "system.timezone") {
+                if let Some(tz_setting) =
+                    settings.iter().find(|s| s.setting_key == "system.timezone")
+                {
                     if let Some(tz_str) = tz_setting.value.as_str() {
                         let offset = match tz_str {
                             "Asia/Shanghai" | "UTC+8" | "Asia/Chongqing" => 8,

@@ -70,7 +70,7 @@ pub struct CreateSkuRequest {
     pub barcode: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SkuDto {
     pub id: Uuid,
     pub goods_id: Uuid,

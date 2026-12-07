@@ -17,6 +17,7 @@ use crate::{
     opening_ui::OpeningPage,
     orders::OrdersPage,
     price_strategy_ui::PriceStrategyPage,
+    stock_bills_ui::StockBillsPage,
 };
 
 #[component]
@@ -419,6 +420,7 @@ pub fn AppShell(
                         Page::PurchaseOrders => rsx! { OrdersPage { key: "{page:?}", kind: OrderKind::Purchase, user: user.clone(), on_notice } },
                         Page::SalesOrders => rsx! { OrdersPage { key: "{page:?}", kind: OrderKind::Sales, user: user.clone(), on_notice } },
                         Page::Inventory => rsx! { InventoryPage { user: user.clone(), on_notice } },
+                        Page::StockBills => rsx! { StockBillsPage { key: "{page:?}", user: user.clone(), on_notice } },
                         Page::Opening => rsx! { OpeningPage { user: user.clone(), on_notice } },
                         Page::Foundation => rsx! { FoundationPage {
                             user: user.clone(),
@@ -937,17 +939,27 @@ fn navigation_groups(user: &CurrentUser) -> Vec<NavGroup> {
             }],
         });
     }
-    if user.can_manage_inventory() {
-        groups.push(NavGroup {
-            id: "inventory",
-            label: "库存管理",
-            icon: "≋",
-            items: vec![NavItem {
+    if user.can_manage_inventory() || user.can_manage_purchase() || user.can_manage_sales() {
+        let mut items = Vec::new();
+        if user.can_manage_inventory() {
+            items.push(NavItem {
                 group_id: "inventory",
                 page: Page::Inventory,
                 label: "库存查询",
                 icon: "▦",
-            }],
+            });
+        }
+        items.push(NavItem {
+            group_id: "inventory",
+            page: Page::StockBills,
+            label: "库存单据",
+            icon: "▧",
+        });
+        groups.push(NavGroup {
+            id: "inventory",
+            label: "库存管理",
+            icon: "≋",
+            items,
         });
     }
     groups.push(NavGroup {
@@ -1054,7 +1066,7 @@ mod tests {
             .into_iter()
             .map(|group| group.id)
             .collect();
-        assert_eq!(sales, vec!["master-data", "sales", "system"]);
+        assert_eq!(sales, vec!["master-data", "sales", "inventory", "system"]);
 
         let warehouse: Vec<_> = navigation_groups(&user("warehouse"))
             .into_iter()
@@ -1104,6 +1116,7 @@ mod tests {
                 Page::Products,
                 Page::Warehouses,
                 Page::Partners,
+                Page::PriceStrategies,
                 Page::Opening,
             ]
         );
