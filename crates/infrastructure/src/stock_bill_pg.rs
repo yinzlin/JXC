@@ -78,6 +78,7 @@ struct LockedStockRow {
     avg_cost: Decimal,
     total_amount: Decimal,
     version: i32,
+    expire_date: Option<NaiveDate>,
 }
 
 #[derive(Debug, FromRow)]
@@ -589,18 +590,10 @@ impl StockBillRepository for PgStockBillRepository {
         if bill.bill_type != StockBillType::Transfer || bill.transit_warehouse_id.is_none() {
             return Err(AppError::validation("只有在途调拨单可以确认到货"));
         }
-        if !matches!(
-            bill.status,
-            StockBillStatus::Approved | StockBillStatus::Executing
-        ) {
-            return Err(AppError::from(DomainError::InvalidState {
-                actual: bill.status.as_str().into(),
-                expected: "approved 或 executing".into(),
-            }));
-        }
         let existing: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM stock_bill_executions \
-             WHERE tenant_id=$1 AND bill_id=$2 AND idempotency_key=$3",
+             WHERE tenant_id=$1 AND bill_id=$2 \
+               AND idempotency_key IN ($3, $3 || ':shortage')",
         )
         .bind(tenant_id.as_uuid())
         .bind(command.bill_id.as_uuid())
@@ -612,6 +605,15 @@ impl StockBillRepository for PgStockBillRepository {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(bill);
         }
+        if !matches!(
+            bill.status,
+            StockBillStatus::Approved | StockBillStatus::Executing
+        ) {
+            return Err(AppError::from(DomainError::InvalidState {
+                actual: bill.status.as_str().into(),
+                expected: "approved 或 executing".into(),
+            }));
+        }
         let transit = bill
             .transit_warehouse_id
             .ok_or_else(|| AppError::validation("在途调拨缺少在途仓"))?;
@@ -621,42 +623,60 @@ impl StockBillRepository for PgStockBillRepository {
         let bill_id = bill.id;
         let occurred_at = Utc::now();
 
-        let mut requested: HashMap<StockBillDetailId, Qty4> = HashMap::new();
+        let mut in_transit_by_line = HashMap::new();
+        let mut shipped_any = false;
         for line in &bill.details {
             let shipped = stage_qty(&mut tx, tenant_id, line.id, "ship").await?;
+            if shipped.raw() > 0 {
+                shipped_any = true;
+            }
             let received = stage_qty(&mut tx, tenant_id, line.id, "receive").await?;
             let shorted = stage_qty(&mut tx, tenant_id, line.id, "shortage").await?;
             let in_transit = shipped
                 .checked_sub(received)
                 .and_then(|value| value.checked_sub(shorted))
                 .map_err(AppError::from)?;
-            requested.insert(line.id, in_transit);
+            in_transit_by_line.insert(line.id, in_transit);
         }
-        if !command.lines.is_empty() {
-            requested = command
-                .lines
+        if !shipped_any {
+            return Err(AppError::conflict(
+                "调拨单尚未发货，不能确认到货或核销在途差异",
+            ));
+        }
+        let requested: HashMap<StockBillDetailId, Qty4> = if command.lines.is_empty() {
+            in_transit_by_line
                 .iter()
-                .map(|line| (line.detail_id, line.quantity))
-                .collect();
+                .map(|(id, qty)| (*id, if command.shortage { Qty4::ZERO } else { *qty }))
+                .collect()
+        } else {
+            let mut scoped = HashMap::new();
+            for line in &command.lines {
+                let Some(&in_transit) = in_transit_by_line.get(&line.detail_id) else {
+                    return Err(AppError::validation("到货明细不属于当前单据"));
+                };
+                if scoped.insert(line.detail_id, line.quantity).is_some() {
+                    return Err(AppError::validation("同一到货明细不能重复出现"));
+                }
+                if line.quantity.raw() < 0 || line.quantity > in_transit {
+                    return Err(AppError::validation(format!(
+                        "到货数量超过在途数量 {in_transit}"
+                    )));
+                }
+            }
+            scoped
+        };
+        if !in_transit_by_line.values().any(|qty| qty.raw() > 0) {
+            return Err(AppError::validation("没有待确认的在途数量"));
+        }
+        if !command.shortage && !requested.values().any(|qty| qty.raw() > 0) {
+            return Err(AppError::validation("到货数量必须大于 0"));
         }
 
         for line in &mut bill.details {
             let Some(&want) = requested.get(&line.id) else {
                 continue;
             };
-            let shipped = stage_qty(&mut tx, tenant_id, line.id, "ship").await?;
-            let received = stage_qty(&mut tx, tenant_id, line.id, "receive").await?;
-            let shorted = stage_qty(&mut tx, tenant_id, line.id, "shortage").await?;
-            let in_transit = shipped
-                .checked_sub(received)
-                .and_then(|value| value.checked_sub(shorted))
-                .map_err(AppError::from)?;
-            if want.raw() < 0 || want > in_transit {
-                return Err(AppError::validation(format!(
-                    "单据行 {} 的到货数量超过在途数量 {in_transit}",
-                    line.line_no
-                )));
-            }
+            let in_transit = in_transit_by_line[&line.id];
             if want.raw() > 0 {
                 let out_entry = special_entry(
                     tenant_id,
@@ -1576,6 +1596,30 @@ async fn post_bill_entry(
         )));
     }
 
+    // Keep the bill-specific PG posting path aligned with the shared ledger:
+    // an open count freezes its snapshot row for all other source bills.
+    let frozen: Option<Uuid> = sqlx::query_scalar(
+        "SELECT b.id FROM stock_bills b \
+         JOIN stock_bill_details d ON d.tenant_id=b.tenant_id AND d.bill_id=b.id \
+         WHERE b.tenant_id=$1 AND b.bill_type='check' \
+           AND b.status IN ('submitted','approved','executing') \
+           AND b.warehouse_id=$2 AND d.sku_id=$3 AND d.batch_no=$4 \
+           AND ($5 IS NULL OR b.id<>$5) LIMIT 1",
+    )
+    .bind(entry.tenant_id.as_uuid())
+    .bind(entry.warehouse_id.as_uuid())
+    .bind(entry.sku_id.as_uuid())
+    .bind(&entry.batch_no)
+    .bind(entry.bill_id.map(|id| id.as_uuid()))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    if frozen.is_some() {
+        return Err(AppError::conflict(
+            "该库存行被未完结的盘点单冻结，请先完成或作废盘点",
+        ));
+    }
+
     sqlx::query(
         "INSERT INTO stocks \
          (id,tenant_id,warehouse_id,sku_id,batch_no,expire_date,qty,reserved_qty, \
@@ -1610,6 +1654,21 @@ async fn post_bill_entry(
             MovingAverageCosting::receive(balance, entry.quantity, entry.unit_cost)
         }
         LedgerDirection::Out => {
+            if !entry.expired_release
+                && stock
+                    .expire_date
+                    .is_some_and(|date| date < entry.occurred_at.date_naive())
+            {
+                return Err(AppError::validation(format!(
+                    "批次 {} 已于 {} 过期，需授权放行后才能出库",
+                    if entry.batch_no.is_empty() {
+                        "无批次".to_string()
+                    } else {
+                        entry.batch_no.clone()
+                    },
+                    stock.expire_date.expect("checked above")
+                )));
+            }
             let available = stock
                 .quantity
                 .checked_sub(stock.reserved)
@@ -1723,11 +1782,12 @@ struct LockedStock {
     avg_cost: Price6,
     total_amount: Money4,
     version: i32,
+    expire_date: Option<NaiveDate>,
 }
 
 async fn lock_stock(tx: &mut PgConnection, entry: &LedgerEntry) -> Result<LockedStock, InfraError> {
     let row = sqlx::query_as::<_, LockedStockRow>(
-        "SELECT id,qty,reserved_qty,avg_cost,total_amount,version FROM stocks \
+        "SELECT id,qty,reserved_qty,avg_cost,total_amount,version,expire_date FROM stocks \
          WHERE tenant_id=$1 AND warehouse_id=$2 AND sku_id=$3 AND batch_no=$4 FOR UPDATE",
     )
     .bind(entry.tenant_id.as_uuid())
@@ -1744,6 +1804,7 @@ async fn lock_stock(tx: &mut PgConnection, entry: &LedgerEntry) -> Result<Locked
         avg_cost: Price6::from_decimal(row.avg_cost)?,
         total_amount: Money4::from_decimal(row.total_amount)?,
         version: row.version,
+        expire_date: row.expire_date,
     })
 }
 

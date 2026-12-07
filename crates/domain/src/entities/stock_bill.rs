@@ -490,4 +490,38 @@ mod tests {
         line.record_execution(Qty4::from_raw(40_000)).unwrap();
         assert_eq!(line.remaining_quantity().unwrap(), Qty4::ZERO);
     }
+
+    #[test]
+    fn transit_warehouse_must_differ_from_source_and_target() {
+        let tenant = TenantId::new();
+        let source = WarehouseId::new();
+        let target = WarehouseId::new();
+        let transit = WarehouseId::new();
+        let detail = StockBillDetail::new(
+            tenant,
+            StockBillId::new(),
+            1,
+            SkuId::new(),
+            None,
+            Qty4::from_raw(1),
+            None,
+        )
+        .unwrap();
+        let mut bill = StockBill::new(
+            tenant,
+            StockBillType::Transfer,
+            "SB-TRANSIT-DOMAIN",
+            Some(source),
+            Some(target),
+            vec![detail],
+        )
+        .unwrap();
+        bill.validate_transit().unwrap();
+        bill.transit_warehouse_id = Some(transit);
+        bill.validate_transit().unwrap();
+        bill.transit_warehouse_id = Some(source);
+        assert!(bill.validate_transit().is_err());
+        bill.transit_warehouse_id = Some(target);
+        assert!(bill.validate_transit().is_err());
+    }
 }

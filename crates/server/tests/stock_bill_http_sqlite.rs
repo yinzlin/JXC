@@ -839,6 +839,42 @@ fn transfer_count_and_damage_use_directional_ledger() {
     );
     assert_eq!(damage.status(), StatusCode::BAD_REQUEST);
 
+    let missing_owner: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "damage-missing-owner-create",
+        json!({
+            "bill_type": "damage",
+            "warehouse_id": source,
+            "reason": "破损但未指定责任人",
+            "lines": [{ "sku_id": sku, "quantity": "1", "direction": "out" }]
+        }),
+    );
+    let missing_owner_submit = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", missing_owner.id),
+        "damage-missing-owner-submit",
+        json!({}),
+    );
+    assert_eq!(missing_owner_submit.status(), StatusCode::BAD_REQUEST);
+
+    let same_transit = server.write_response(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "transfer-same-transit-create",
+        json!({
+            "bill_type": "transfer",
+            "warehouse_id": source,
+            "target_warehouse_id": target,
+            "transit_warehouse_id": source,
+            "lines": [{ "sku_id": sku, "quantity": "1" }]
+        }),
+    );
+    assert_eq!(same_transit.status(), StatusCode::BAD_REQUEST);
+
     let damage: StockBillDto = server.write(
         &admin,
         Method::POST,
@@ -1302,6 +1338,17 @@ fn in_transit_transfer_supports_partial_receipt_and_shortage_writeoff() {
     );
     assert_eq!(transfer.transit_warehouse_id, Some(transit));
     approve(&server, &admin, &transfer, "transit-transfer");
+
+    // No shipment exists yet, so an empty arrival must not close the bill.
+    let early_arrival = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/receive-transit", transfer.id),
+        "transit-receive-before-ship",
+        json!({ "lines": [], "shortage": false }),
+    );
+    assert_eq!(early_arrival.status(), StatusCode::CONFLICT);
+
     let shipped = execute_lines(
         &server,
         &admin,
@@ -1311,6 +1358,55 @@ fn in_transit_transfer_supports_partial_receipt_and_shortage_writeoff() {
     );
     assert_eq!(shipped.status, "executing", "发货后仍需到货确认");
     assert_eq!(shipped.details[0].executed_quantity, "6.0000");
+
+    let over_receipt = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/receive-transit", transfer.id),
+        "transit-receive-over",
+        json!({
+            "lines": [{ "detail_id": transfer.details[0].id, "quantity": "7" }],
+            "shortage": false
+        }),
+    );
+    assert_eq!(over_receipt.status(), StatusCode::BAD_REQUEST);
+    let foreign_detail = Uuid::now_v7();
+    let wrong_detail = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/receive-transit", transfer.id),
+        "transit-receive-foreign-detail",
+        json!({
+            "lines": [{ "detail_id": foreign_detail, "quantity": "1" }],
+            "shortage": false
+        }),
+    );
+    assert_eq!(wrong_detail.status(), StatusCode::BAD_REQUEST);
+    let zero_arrival = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/receive-transit", transfer.id),
+        "transit-receive-zero",
+        json!({
+            "lines": [{ "detail_id": transfer.details[0].id, "quantity": "0" }],
+            "shortage": false
+        }),
+    );
+    assert_eq!(zero_arrival.status(), StatusCode::BAD_REQUEST);
+    let duplicate_arrival = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/receive-transit", transfer.id),
+        "transit-receive-duplicate-lines",
+        json!({
+            "lines": [
+                { "detail_id": transfer.details[0].id, "quantity": "1" },
+                { "detail_id": transfer.details[0].id, "quantity": "1" }
+            ],
+            "shortage": false
+        }),
+    );
+    assert_eq!(duplicate_arrival.status(), StatusCode::BAD_REQUEST);
 
     let balances = |warehouse: Uuid| -> Vec<jxc_contracts::StockBalanceV2Dto> {
         let rows: Vec<jxc_contracts::StockBalanceV2Dto> =
@@ -1348,6 +1444,17 @@ fn in_transit_transfer_supports_partial_receipt_and_shortage_writeoff() {
 
     let closed = receive("transit-receive-2", "1", true);
     assert_eq!(closed.status, "closed", "剩余 1 件作为在途损耗核销");
+    let final_replay = receive("transit-receive-2", "1", true);
+    assert_eq!(final_replay.version, closed.version);
+    assert_eq!(final_replay.status, "closed");
+    let new_key_after_close = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/receive-transit", transfer.id),
+        "transit-receive-after-close-new-key",
+        json!({ "lines": [], "shortage": false }),
+    );
+    assert_eq!(new_key_after_close.status(), StatusCode::CONFLICT);
     assert_eq!(balances(transit)[0].quantity, "0.0000");
     assert_eq!(balances(target)[0].quantity, "5.0000");
     assert_eq!(balances(target)[0].total_amount, "12.5000");
@@ -1369,7 +1476,9 @@ fn expired_batch_requires_audited_release_and_open_count_freezes_stock() {
     let warehouse = create_warehouse(&server, &admin, "EXP-FREEZE");
     let (_, sku) = create_sku(&server, &admin);
 
-    // Enter a past expiry date on the receipt to exercise blocking and release.
+    // Record a future expiry on the receipt, then age the stock row directly
+    // to simulate time passing without weakening the "no past-dated inbound"
+    // invariant shared by SQLite and PostgreSQL.
     let receipt: StockBillDto = server.write(
         &admin,
         Method::POST,
@@ -1380,14 +1489,14 @@ fn expired_batch_requires_audited_release_and_open_count_freezes_stock() {
             "warehouse_id": warehouse,
             "lines": [{
                 "sku_id": sku, "batch_no": "OLD-BATCH",
-                "expire_date": "2020-01-01",
+                "expire_date": "2099-01-01",
                 "quantity": "5", "unit_price": "2"
             }]
         }),
     );
     assert_eq!(
         receipt.details[0].expire_date.map(|date| date.to_string()),
-        Some("2020-01-01".to_string())
+        Some("2099-01-01".to_string())
     );
     approve_and_execute(&server, &admin, &receipt, None, "expiry-receipt");
 
@@ -1397,8 +1506,15 @@ fn expired_batch_requires_audited_release_and_open_count_freezes_stock() {
             server.process.database.to_str().unwrap(),
         ))
         .unwrap();
-    // The expiry date entered on the receipt flows through to the stock row,
-    // so no direct time arrangement is needed for this scenario.
+    runtime.block_on(async {
+        sqlx::query("UPDATE stocks SET expire_date='2020-01-01' WHERE tenant_id=?1 AND sku_id=?2")
+            .bind(tenant_id.to_string())
+            .bind(sku.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+    });
+    // The stock row now represents a batch that has aged past its expiry.
     let expiring: Vec<jxc_contracts::ExpiringStockV2Dto> =
         decode(server.get_response(&admin, "/api/v2/stocks/expiring?days=30"));
     assert_eq!(expiring.len(), 1);
@@ -1768,4 +1884,394 @@ fn in_transit_ship_needs_only_source_and_transit_write() {
     assert_eq!(quantity(source), "4.0000");
     assert_eq!(quantity(transit), "6.0000");
     assert_eq!(quantity(target), "0.0000");
+}
+
+#[test]
+fn transit_can_write_off_an_entire_unreceived_shipment() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let source = create_warehouse(&server, &admin, "LOSS-SRC");
+    let transit = create_warehouse(&server, &admin, "LOSS-WAY");
+    let target = create_warehouse(&server, &admin, "LOSS-DST");
+    let (_, sku) = create_sku(&server, &admin);
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "loss-receipt-create",
+        stock_bill_body(source, sku, "3"),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "loss-receipt");
+
+    let transfer: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "loss-transfer-create",
+        json!({
+            "bill_type": "transfer",
+            "warehouse_id": source,
+            "target_warehouse_id": target,
+            "transit_warehouse_id": transit,
+            "lines": [{ "sku_id": sku, "quantity": "3", "unit_price": "2.5" }]
+        }),
+    );
+    approve(&server, &admin, &transfer, "loss-transfer");
+    execute_lines(
+        &server,
+        &admin,
+        &transfer,
+        "loss-ship",
+        json!([{ "detail_id": transfer.details[0].id, "quantity": "3" }]),
+    );
+    let closed = server.write::<StockBillDto>(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/receive-transit", transfer.id),
+        "loss-writeoff-all",
+        json!({ "lines": [], "shortage": true }),
+    );
+    assert_eq!(closed.status, "closed");
+
+    let rows: Vec<jxc_contracts::StockBalanceV2Dto> =
+        decode(server.get_response(&admin, &format!("/api/v2/stocks?sku_id={sku}")));
+    let quantity = |warehouse: Uuid| -> String {
+        rows.iter()
+            .find(|row| row.warehouse_id == warehouse)
+            .map(|row| row.quantity.clone())
+            .unwrap_or_else(|| "0.0000".into())
+    };
+    assert_eq!(quantity(source), "0.0000");
+    assert_eq!(quantity(transit), "0.0000");
+    assert_eq!(quantity(target), "0.0000");
+    let flows: Vec<jxc_contracts::StockFlowV2Dto> =
+        decode(server.get_response(&admin, &format!("/api/v2/stock-flows?sku_id={sku}")));
+    let shortage = flows
+        .iter()
+        .find(|flow| flow.movement_type == "transfer_shortage")
+        .expect("整单未到也必须留下在途损耗流水");
+    assert_eq!(shortage.quantity, "3.0000");
+    assert_eq!(shortage.quantity_after, "0.0000");
+}
+
+#[test]
+fn count_freeze_is_batch_specific_and_void_releases_it() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "FREEZE-BATCH");
+    let (_, sku) = create_sku(&server, &admin);
+
+    for (key, batch, quantity) in [("A", "FREEZE-A", "4"), ("B", "FREEZE-B", "3")] {
+        let receipt: StockBillDto = server.write(
+            &admin,
+            Method::POST,
+            "/api/stock-bills",
+            &format!("freeze-batch-receipt-{key}-create"),
+            json!({
+                "bill_type": "purchase_in",
+                "warehouse_id": warehouse,
+                "lines": [{ "sku_id": sku, "batch_no": batch, "quantity": quantity, "unit_price": "1" }]
+            }),
+        );
+        approve_and_execute(
+            &server,
+            &admin,
+            &receipt,
+            None,
+            &format!("freeze-batch-receipt-{key}"),
+        );
+    }
+
+    let count: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "freeze-batch-count-create",
+        json!({
+            "bill_type": "check",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "FREEZE-A", "quantity": "0" }]
+        }),
+    );
+    server.write::<StockBillDto>(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", count.id),
+        "freeze-batch-count-submit",
+        json!({}),
+    );
+
+    let sale_body = |batch: &str, key: &str| {
+        let sale: StockBillDto = server.write(
+            &admin,
+            Method::POST,
+            "/api/stock-bills",
+            &format!("freeze-batch-sale-{key}-create"),
+            json!({
+                "bill_type": "sale_out",
+                "warehouse_id": warehouse,
+                "lines": [{ "sku_id": sku, "batch_no": batch, "quantity": "1", "unit_price": "2" }]
+            }),
+        );
+        approve(&server, &admin, &sale, &format!("freeze-batch-sale-{key}"));
+        server.write_response(
+            &admin,
+            Method::POST,
+            &format!("/api/stock-bills/{}/execute", sale.id),
+            &format!("freeze-batch-sale-{key}-execute"),
+            json!({ "lines": [{ "detail_id": sale.details[0].id, "quantity": "1" }] }),
+        )
+    };
+    assert_eq!(sale_body("FREEZE-A", "a").status(), StatusCode::CONFLICT);
+    let other_batch = sale_body("FREEZE-B", "b");
+    assert!(other_batch.status().is_success(), "其他批次不应被冻结");
+
+    // Voiding the open count removes the freeze even before it is executed.
+    let voided: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/void", count.id),
+        "freeze-batch-count-void",
+        json!({}),
+    );
+    assert_eq!(voided.status, "void");
+    let retry: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "freeze-batch-sale-a-retry-create",
+        json!({
+            "bill_type": "sale_out",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "FREEZE-A", "quantity": "1", "unit_price": "2" }]
+        }),
+    );
+    approve(&server, &admin, &retry, "freeze-batch-sale-a-retry");
+    let executed = execute_lines(
+        &server,
+        &admin,
+        &retry,
+        "freeze-batch-sale-a-retry-execute",
+        json!([{ "detail_id": retry.details[0].id, "quantity": "1" }]),
+    );
+    assert_eq!(executed.status, "closed");
+}
+
+#[test]
+fn concurrent_receipts_cannot_over_receive_the_same_transit_balance() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let source = create_warehouse(&server, &admin, "RACE-SRC");
+    let transit = create_warehouse(&server, &admin, "RACE-WAY");
+    let target = create_warehouse(&server, &admin, "RACE-DST");
+    let (_, sku) = create_sku(&server, &admin);
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "race-receipt-create",
+        stock_bill_body(source, sku, "5"),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "race-receipt");
+    let transfer: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "race-transfer-create",
+        json!({
+            "bill_type": "transfer",
+            "warehouse_id": source,
+            "target_warehouse_id": target,
+            "transit_warehouse_id": transit,
+            "lines": [{ "sku_id": sku, "quantity": "5" }]
+        }),
+    );
+    approve(&server, &admin, &transfer, "race-transfer");
+    execute_lines(
+        &server,
+        &admin,
+        &transfer,
+        "race-ship",
+        json!([{ "detail_id": transfer.details[0].id, "quantity": "5" }]),
+    );
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for key in ["race-receive-a", "race-receive-b"] {
+        let client = admin.clone();
+        let base = server.base.clone();
+        let barrier = Arc::clone(&barrier);
+        let bill_id = transfer.id;
+        let detail_id = transfer.details[0].id;
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            client
+                .post(format!("{base}/api/stock-bills/{bill_id}/receive-transit"))
+                .header("Idempotency-Key", key)
+                .json(&json!({
+                    "lines": [{ "detail_id": detail_id, "quantity": "5" }],
+                    "shortage": false
+                }))
+                .send()
+                .unwrap()
+                .status()
+        }));
+    }
+    let statuses: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    let successes = statuses.iter().filter(|status| status.is_success()).count();
+    assert_eq!(successes, 1, "两个到货请求只能有一个成功: {statuses:?}");
+
+    let rows: Vec<jxc_contracts::StockBalanceV2Dto> =
+        decode(server.get_response(&admin, &format!("/api/v2/stocks?sku_id={sku}")));
+    let quantity = |warehouse: Uuid| -> String {
+        rows.iter()
+            .find(|row| row.warehouse_id == warehouse)
+            .map(|row| row.quantity.clone())
+            .unwrap_or_else(|| "0.0000".into())
+    };
+    assert_eq!(quantity(transit), "0.0000");
+    assert_eq!(quantity(target), "5.0000");
+}
+
+#[test]
+fn expiry_query_covers_today_and_keeps_unexpired_and_zero_stock_out() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "EXPIRY-QUERY");
+    let (_, sku) = create_sku(&server, &admin);
+    let today = chrono::Utc::now().date_naive();
+    for (key, batch, date, quantity) in [
+        ("TODAY", "EXP-TODAY", today, "2"),
+        (
+            "LATER",
+            "EXP-LATER",
+            today + chrono::Duration::days(60),
+            "3",
+        ),
+        ("ZERO", "EXP-ZERO", today + chrono::Duration::days(10), "1"),
+        (
+            "NOBATCH-EXPIRY",
+            "",
+            today + chrono::Duration::days(10),
+            "4",
+        ),
+    ] {
+        let receipt: StockBillDto = server.write(
+            &admin,
+            Method::POST,
+            "/api/stock-bills",
+            &format!("expiry-query-{key}-create"),
+            json!({
+                "bill_type": "purchase_in",
+                "warehouse_id": warehouse,
+                "lines": [{
+                    "sku_id": sku, "batch_no": batch, "expire_date": date,
+                    "quantity": quantity, "unit_price": "1"
+                }]
+            }),
+        );
+        approve_and_execute(
+            &server,
+            &admin,
+            &receipt,
+            None,
+            &format!("expiry-query-{key}"),
+        );
+    }
+
+    // Simulate aging for the two batches used by expiry/zero-stock assertions.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let pool = sqlx::SqlitePool::connect(server.process.database.to_str().unwrap())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE stocks SET expire_date='2020-01-01' \
+             WHERE sku_id=?1 AND batch_no IN ('EXP-ZERO','')",
+        )
+        .bind(sku.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    });
+
+    // Consume the ZERO batch completely; zero-qty rows must not be listed.
+    let issue: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "expiry-query-zero-issue-create",
+        json!({
+            "bill_type": "damage",
+            "warehouse_id": warehouse,
+            "reason": "过期销毁",
+            "responsible_employee_id": employee_id(&server, &admin),
+            "lines": [{ "sku_id": sku, "batch_no": "EXP-ZERO", "quantity": "1", "direction": "out" }]
+        }),
+    );
+    approve(&server, &admin, &issue, "expiry-query-zero-issue");
+    let destroyed: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", issue.id),
+        "expiry-query-zero-issue-execute",
+        json!({
+            "lines": [{ "detail_id": issue.details[0].id, "quantity": "1" }],
+            "release_expired": true,
+            "release_reason": "过期销毁审批"
+        }),
+    );
+    assert_eq!(destroyed.status, "closed");
+
+    // Expiry applies even when batch_no is empty.
+    let no_batch_sale: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "expiry-query-no-batch-sale-create",
+        json!({
+            "bill_type": "sale_out",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "", "quantity": "1", "unit_price": "2" }]
+        }),
+    );
+    approve(
+        &server,
+        &admin,
+        &no_batch_sale,
+        "expiry-query-no-batch-sale",
+    );
+    let blocked = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", no_batch_sale.id),
+        "expiry-query-no-batch-blocked",
+        json!({ "lines": [{ "detail_id": no_batch_sale.details[0].id, "quantity": "1" }] }),
+    );
+    assert_eq!(blocked.status(), StatusCode::BAD_REQUEST);
+
+    let rows: Vec<jxc_contracts::ExpiringStockV2Dto> =
+        decode(server.get_response(&admin, "/api/v2/stocks/expiring?days=30&limit=200"));
+    assert_eq!(rows.len(), 2, "仅今天到期和无批次过期的正库存应入选");
+    let today_row = rows.iter().find(|row| row.batch_no == "EXP-TODAY").unwrap();
+    assert_eq!(today_row.days_remaining, 0);
+    let no_batch = rows.iter().find(|row| row.batch_no.is_empty()).unwrap();
+    let aged_date = chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+    assert_eq!(no_batch.expire_date, aged_date);
+    assert_eq!(no_batch.days_remaining, (aged_date - today).num_days());
+    assert!(rows.iter().all(|row| row.batch_no != "EXP-LATER"));
+    assert!(rows.iter().all(|row| row.batch_no != "EXP-ZERO"));
+
+    // days is clamped to at least one; the same rows remain visible.
+    let clamped: Vec<jxc_contracts::ExpiringStockV2Dto> =
+        decode(server.get_response(&admin, "/api/v2/stocks/expiring?days=0&limit=200"));
+    assert_eq!(clamped.len(), 2);
 }

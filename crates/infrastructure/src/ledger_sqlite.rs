@@ -39,6 +39,9 @@ pub(crate) async fn post_in_transaction(
     tx: &mut sqlx::SqliteConnection,
     entry: &LedgerEntry,
 ) -> Result<LedgerResult, AppError> {
+    // Bill execution calls this function directly, so validation must live
+    // inside the transactional path rather than only in StockLedger::post.
+    validate_entry(entry)?;
     if let Some(existing) = sqlx::query(
         "SELECT id FROM stock_flows WHERE tenant_id=?1 AND reference_type=?2 \
              AND reference_id=?3 AND source_line_key=?4 AND direction=?5",

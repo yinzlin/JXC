@@ -351,8 +351,11 @@ impl StockBillService {
         }
         if !matches!(
             bill.status,
-            StockBillStatus::Approved | StockBillStatus::Executing
+            StockBillStatus::Approved | StockBillStatus::Executing | StockBillStatus::Closed
         ) {
+            // Closed is allowed through to the repository so an idempotent
+            // replay of the final receipt key can return its original result;
+            // the repository rejects every other new key on a closed bill.
             return Err(AppError::from(DomainError::InvalidState {
                 actual: bill.status.as_str().into(),
                 expected: "approved 或 executing".into(),

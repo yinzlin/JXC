@@ -428,6 +428,20 @@ async fn pg_in_transit_transfer_ships_receives_and_writes_off_shortage() {
         .unwrap();
     transfer.version = saved.version;
 
+    let early = repository
+        .receive_transit(
+            tenant,
+            ReceiveTransitBill {
+                bill_id: transfer.id,
+                lines: vec![],
+                shortage: false,
+                idempotency_key: "pg-transit-before-ship".into(),
+                release_expired: false,
+            },
+        )
+        .await;
+    assert!(early.is_err(), "未发货不能确认到货或空单关闭");
+
     let shipped = repository
         .execute(
             tenant,
@@ -463,6 +477,38 @@ async fn pg_in_transit_transfer_ships_receives_and_writes_off_shortage() {
         .unwrap();
     assert_eq!(received.status, StockBillStatus::Closed);
 
+    let replay = repository
+        .receive_transit(
+            tenant,
+            ReceiveTransitBill {
+                bill_id: transfer.id,
+                lines: vec![ExecuteStockBillLine {
+                    detail_id,
+                    quantity: Qty4::from_raw(50_000),
+                }],
+                shortage: true,
+                idempotency_key: "pg-transit-receive".into(),
+                release_expired: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.version, received.version, "关闭后仍可重放最终到货键");
+
+    let new_key = repository
+        .receive_transit(
+            tenant,
+            ReceiveTransitBill {
+                bill_id: transfer.id,
+                lines: vec![],
+                shortage: true,
+                idempotency_key: "pg-transit-after-close-new-key".into(),
+                release_expired: false,
+            },
+        )
+        .await;
+    assert!(new_key.is_err(), "关闭后新键不得继续核销");
+
     let qty = |warehouse: WarehouseId| {
         let pool = pool.clone();
         async move {
@@ -488,4 +534,177 @@ async fn pg_in_transit_transfer_ships_receives_and_writes_off_shortage() {
     .await
     .unwrap();
     assert_eq!(shortage_count, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn pg_count_freeze_void_and_expired_release_follow_the_same_boundaries() {
+    let (pool, tenant, warehouse, sku) = fixture().await;
+    let repository = PgStockBillRepository::new(pool.clone());
+    let batch = "PG-FROZEN-EXP";
+
+    let mut incoming = bill(tenant, warehouse, sku, "PI-PG-FREEZE-FUND");
+    incoming.details[0].quantity = Qty4::from_raw(50_000);
+    incoming.details[0].batch_no = batch.into();
+    incoming.details[0].expire_date =
+        Some(chrono::Utc::now().date_naive() + chrono::Duration::days(30));
+    repository
+        .create(&incoming, "pg-freeze-fund-create")
+        .await
+        .unwrap();
+    incoming.transition(StockBillStatus::Submitted).unwrap();
+    let saved = repository
+        .save_status(&incoming, "pg-freeze-fund-submit")
+        .await
+        .unwrap();
+    incoming.version = saved.version;
+    incoming.transition(StockBillStatus::Approved).unwrap();
+    let saved = repository
+        .save_status(&incoming, "pg-freeze-fund-approve")
+        .await
+        .unwrap();
+    incoming.version = saved.version;
+    repository
+        .execute(
+            tenant,
+            ExecuteStockBill {
+                bill_id: incoming.id,
+                lines: vec![],
+                idempotency_key: "pg-freeze-fund-execute".into(),
+                release_expired: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut sale = bill_of_type(
+        tenant,
+        warehouse,
+        sku,
+        "SO-PG-FROZEN",
+        StockBillType::SaleOut,
+        None,
+    );
+    sale.details[0].quantity = Qty4::from_raw(10_000);
+    sale.details[0].batch_no = batch.into();
+    let sale_detail = sale.details[0].id;
+    repository
+        .create(&sale, "pg-freeze-sale-create")
+        .await
+        .unwrap();
+    sale.transition(StockBillStatus::Submitted).unwrap();
+    let saved = repository
+        .save_status(&sale, "pg-freeze-sale-submit")
+        .await
+        .unwrap();
+    sale.version = saved.version;
+    sale.transition(StockBillStatus::Approved).unwrap();
+    let saved = repository
+        .save_status(&sale, "pg-freeze-sale-approve")
+        .await
+        .unwrap();
+    sale.version = saved.version;
+
+    let mut count = bill_of_type(
+        tenant,
+        warehouse,
+        sku,
+        "CK-PG-FROZEN",
+        StockBillType::Check,
+        None,
+    );
+    count.details[0].batch_no = batch.into();
+    repository
+        .create(&count, "pg-freeze-count-create")
+        .await
+        .unwrap();
+    count.transition(StockBillStatus::Submitted).unwrap();
+    let saved = repository
+        .save_status(&count, "pg-freeze-count-submit")
+        .await
+        .unwrap();
+    count.version = saved.version;
+
+    let blocked = repository
+        .execute(
+            tenant,
+            ExecuteStockBill {
+                bill_id: sale.id,
+                lines: vec![ExecuteStockBillLine {
+                    detail_id: sale_detail,
+                    quantity: Qty4::from_raw(10_000),
+                }],
+                idempotency_key: "pg-freeze-sale-blocked".into(),
+                release_expired: true,
+            },
+        )
+        .await;
+    assert!(blocked.is_err(), "提交后的盘点应冻结同仓库/SKU/批次");
+
+    count.transition(StockBillStatus::Void).unwrap();
+    let saved = repository
+        .save_status(&count, "pg-freeze-count-void")
+        .await
+        .unwrap();
+    assert_eq!(saved.status, StockBillStatus::Void);
+
+    // Age the stock row directly to simulate time passing; inbound validation
+    // intentionally rejects already-past expiry dates on both engines.
+    sqlx::query("UPDATE stocks SET expire_date='2020-01-01' WHERE tenant_id=$1 AND sku_id=$2")
+        .bind(tenant.as_uuid())
+        .bind(sku.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let expired = repository
+        .execute(
+            tenant,
+            ExecuteStockBill {
+                bill_id: sale.id,
+                lines: vec![ExecuteStockBillLine {
+                    detail_id: sale_detail,
+                    quantity: Qty4::from_raw(10_000),
+                }],
+                idempotency_key: "pg-freeze-sale-expired".into(),
+                release_expired: false,
+            },
+        )
+        .await;
+    assert!(expired.is_err(), "作废解冻后仍须拦截过期批次");
+
+    let released = repository
+        .execute(
+            tenant,
+            ExecuteStockBill {
+                bill_id: sale.id,
+                lines: vec![ExecuteStockBillLine {
+                    detail_id: sale_detail,
+                    quantity: Qty4::from_raw(10_000),
+                }],
+                idempotency_key: "pg-freeze-sale-released".into(),
+                release_expired: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(released.status, StockBillStatus::Closed);
+
+    use jxc_application::StockLedgerQueryRepository;
+    use jxc_infrastructure::PgStockQueryRepository;
+    let query = PgStockQueryRepository::new(pool);
+    let readable = std::collections::BTreeSet::from([warehouse]);
+    let expiring = query
+        .list_expiring(tenant, Some(&readable), 30, 100, 0)
+        .await
+        .unwrap();
+    assert_eq!(expiring.len(), 1);
+    assert_eq!(expiring[0].batch_no, batch);
+    assert_eq!(expiring[0].quantity, "4.0000");
+    let no_access = std::collections::BTreeSet::from([WarehouseId::new()]);
+    let hidden = query
+        .list_expiring(tenant, Some(&no_access), 30, 100, 0)
+        .await
+        .unwrap();
+    assert!(hidden.is_empty(), "临期查询必须在 SQL 层应用仓库集合");
 }
