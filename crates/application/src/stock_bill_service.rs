@@ -2,20 +2,21 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use jxc_contracts::{
-    CreateStockBillRequest, ExecuteStockBillRequest, Page, StockBillDetailDto, StockBillDto,
-    StockBillListItemDto, StockBillListQuery,
+    CreateStockBillRequest, ExecuteStockBillRequest, Page, ReceiveTransitRequest,
+    StockBillDetailDto, StockBillDto, StockBillListItemDto, StockBillListQuery,
 };
 use jxc_domain::*;
 
 use crate::{
     ActorContext, AppError, DocumentNumberGenerator, ExecuteStockBill, ExecuteStockBillLine,
-    StockBillFilter, StockBillRepository, pagination,
+    ReceiveTransitBill, StockBillFilter, StockBillRepository, pagination,
 };
 
 pub struct StockBillService {
     repository: Arc<dyn StockBillRepository>,
     warehouses: Arc<dyn WarehouseScopeRepository>,
     numbers: Arc<dyn DocumentNumberGenerator>,
+    audit: Arc<dyn AuditLogRepository>,
 }
 
 impl StockBillService {
@@ -23,11 +24,13 @@ impl StockBillService {
         repository: Arc<dyn StockBillRepository>,
         warehouses: Arc<dyn WarehouseScopeRepository>,
         numbers: Arc<dyn DocumentNumberGenerator>,
+        audit: Arc<dyn AuditLogRepository>,
     ) -> Self {
         Self {
             repository,
             warehouses,
             numbers,
+            audit,
         }
     }
 
@@ -84,6 +87,23 @@ impl StockBillService {
                 .target_warehouse_id
                 .ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
             self.require_warehouse_write(&actor, target.into()).await?;
+        }
+        // In-transit transfers are opt-in per bill; the system setting only
+        // supplies a default when the request omits its own transit warehouse.
+        let transit_warehouse_id = if bill_type == StockBillType::Transfer {
+            match request.transit_warehouse_id {
+                Some(transit) => Some(WarehouseId::from(transit)),
+                None => {
+                    self.repository
+                        .default_transit_warehouse(actor.tenant_id)
+                        .await?
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(transit) = transit_warehouse_id {
+            self.require_warehouse_write(&actor, transit).await?;
         }
         if matches!(bill_type, StockBillType::Check) {
             let access = self
@@ -157,11 +177,13 @@ impl StockBillService {
             details,
         )?;
         bill.partner_id = request.partner_id.map(Into::into);
+        bill.transit_warehouse_id = transit_warehouse_id;
         bill.source_bill_id = request.source_bill_id.map(Into::into);
         bill.source_doc_no = request.source_doc_no;
         bill.reason = request.reason;
         bill.responsible_employee_id = request.responsible_employee_id.map(Into::into);
         bill.remark = request.remark;
+        bill.validate_transit()?;
         if let Some(source_bill_id) = bill.source_bill_id {
             let source = self.load(actor.tenant_id, source_bill_id).await?;
             let expected_source = match bill_type {
@@ -244,7 +266,24 @@ impl StockBillService {
                 .target_warehouse_id
                 .ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
             self.require_warehouse_write(&actor, target).await?;
+            if let Some(transit) = bill.transit_warehouse_id {
+                self.require_warehouse_write(&actor, transit).await?;
+            }
         }
+        let expected_version = bill.version;
+        let release_reason = if request.release_expired {
+            Some(
+                request
+                    .release_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| AppError::validation("过期批次放行必须填写原因"))?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         let command = ExecuteStockBill {
             bill_id: id,
             lines: request
@@ -258,8 +297,115 @@ impl StockBillService {
                 })
                 .collect::<Result<Vec<_>, AppError>>()?,
             idempotency_key: idempotency_key.into(),
+            release_expired: request.release_expired,
         };
         let bill = self.repository.execute(actor.tenant_id, command).await?;
+        if let Some(reason) = release_reason.filter(|_| bill.version > expected_version) {
+            // Audit only a successful posting; failed executions roll back
+            // and must not claim that an expired batch was released.
+            self.audit
+                .append(
+                    AuditLogId::new(),
+                    Some(actor.tenant_id),
+                    Some(actor.user_id),
+                    "stock.expired_release",
+                    "stock_bill",
+                    Some(&id.to_string()),
+                    serde_json::json!({
+                        "bill_no": bill.bill_no,
+                        "bill_type": bill.bill_type.as_str(),
+                        "reason": reason,
+                    }),
+                )
+                .await
+                .map_err(AppError::from)?;
+        }
+        Ok(stock_bill_dto(&bill))
+    }
+
+    /// Second stage of an in-transit transfer: confirm arrival at the target
+    /// warehouse and optionally write off the transit shortage.
+    pub async fn receive(
+        &self,
+        actor: ActorContext,
+        id: StockBillId,
+        request: ReceiveTransitRequest,
+        idempotency_key: &str,
+    ) -> Result<StockBillDto, AppError> {
+        let bill = self.load(actor.tenant_id, id).await?;
+        Self::require_bill_role(&actor, bill.bill_type)?;
+        if !bill.is_in_transit() {
+            return Err(AppError::validation("只有在途调拨单可以确认到货"));
+        }
+        if !matches!(
+            bill.status,
+            StockBillStatus::Approved | StockBillStatus::Executing
+        ) {
+            return Err(AppError::from(DomainError::InvalidState {
+                actual: bill.status.as_str().into(),
+                expected: "approved 或 executing".into(),
+            }));
+        }
+        let transit = bill
+            .transit_warehouse_id
+            .ok_or_else(|| AppError::validation("在途调拨缺少在途仓"))?;
+        let target = bill
+            .target_warehouse_id
+            .ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
+        self.require_warehouse_write(&actor, transit).await?;
+        self.require_warehouse_write(&actor, target).await?;
+        let expected_version = bill.version;
+        let release_reason = if request.release_expired {
+            Some(
+                request
+                    .release_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| AppError::validation("过期批次放行必须填写原因"))?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let command = ReceiveTransitBill {
+            bill_id: id,
+            lines: request
+                .lines
+                .into_iter()
+                .map(|line| {
+                    Ok(ExecuteStockBillLine {
+                        detail_id: line.detail_id.into(),
+                        quantity: line.quantity.parse::<Qty4>()?,
+                    })
+                })
+                .collect::<Result<Vec<_>, AppError>>()?,
+            shortage: request.shortage,
+            idempotency_key: idempotency_key.into(),
+            release_expired: request.release_expired,
+        };
+        let bill = self
+            .repository
+            .receive_transit(actor.tenant_id, command)
+            .await?;
+        if let Some(reason) = release_reason.filter(|_| bill.version > expected_version) {
+            self.audit
+                .append(
+                    AuditLogId::new(),
+                    Some(actor.tenant_id),
+                    Some(actor.user_id),
+                    "stock.expired_release",
+                    "stock_bill",
+                    Some(&id.to_string()),
+                    serde_json::json!({
+                        "bill_no": bill.bill_no,
+                        "stage": "receive_transit",
+                        "reason": reason,
+                    }),
+                )
+                .await
+                .map_err(AppError::from)?;
+        }
         Ok(stock_bill_dto(&bill))
     }
 
@@ -280,7 +426,8 @@ impl StockBillService {
         };
         let source_allowed = bill.warehouse_id.is_none_or(readable);
         let target_allowed = bill.target_warehouse_id.is_none_or(readable);
-        if !source_allowed || !target_allowed {
+        let transit_allowed = bill.transit_warehouse_id.is_none_or(readable);
+        if !source_allowed || !target_allowed || !transit_allowed {
             return Err(AppError::Forbidden);
         }
         Ok(stock_bill_dto(&bill))
@@ -425,6 +572,7 @@ fn stock_bill_list_item_dto(item: &crate::StockBillListItem) -> StockBillListIte
         bill_date: bill.bill_date,
         warehouse_id: bill.warehouse_id.map(|id| id.as_uuid()),
         target_warehouse_id: bill.target_warehouse_id.map(|id| id.as_uuid()),
+        transit_warehouse_id: bill.transit_warehouse_id.map(|id| id.as_uuid()),
         source_bill_id: bill.source_bill_id.map(|id| id.as_uuid()),
         legacy_order_id: bill.legacy_order_id,
         source_doc_no: bill.source_doc_no.clone(),
@@ -447,6 +595,7 @@ pub fn stock_bill_dto(bill: &StockBill) -> StockBillDto {
         status: bill.status.as_str().into(),
         warehouse_id: bill.warehouse_id.map(|id| id.as_uuid()),
         target_warehouse_id: bill.target_warehouse_id.map(|id| id.as_uuid()),
+        transit_warehouse_id: bill.transit_warehouse_id.map(|id| id.as_uuid()),
         source_bill_id: bill.source_bill_id.map(|id| id.as_uuid()),
         legacy_order_id: bill.legacy_order_id,
         source_doc_no: bill.source_doc_no.clone(),

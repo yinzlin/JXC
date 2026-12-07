@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, sync::Arc};
 
-use jxc_contracts::{StockBalanceV2Dto, StockFlowV2Dto};
+use jxc_contracts::{ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto};
 use jxc_domain::*;
 
 use crate::{ActorContext, AppError};
@@ -24,6 +24,17 @@ pub trait StockLedgerQueryRepository: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StockFlowV2Dto>, AppError>;
+
+    /// Batches expiring within `days` (including already-expired ones),
+    /// restricted to the readable warehouse set at SQL level.
+    async fn list_expiring(
+        &self,
+        tenant_id: TenantId,
+        warehouse_ids: Option<&BTreeSet<WarehouseId>>,
+        days: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ExpiringStockV2Dto>, AppError>;
 }
 
 pub struct StockQueryService {
@@ -91,6 +102,28 @@ impl StockQueryService {
                 actor.tenant_id,
                 scope.as_ref(),
                 sku_id,
+                limit.clamp(1, 200),
+                offset.max(0),
+            )
+            .await
+    }
+
+    pub async fn expiring(
+        &self,
+        actor: ActorContext,
+        days: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ExpiringStockV2Dto>, AppError> {
+        let scope = self.scope(&actor).await?;
+        if scope.as_ref().is_some_and(|ids| ids.is_empty()) {
+            return Ok(Vec::new());
+        }
+        self.repository
+            .list_expiring(
+                actor.tenant_id,
+                scope.as_ref(),
+                days.clamp(1, 3650),
                 limit.clamp(1, 200),
                 offset.max(0),
             )

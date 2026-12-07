@@ -282,9 +282,9 @@ impl RepositoryHandles {
             stock_query: Arc::new(jxc_infrastructure::PgStockQueryRepository::new(
                 repositories.pool.clone(),
             )),
-            stock_reservations: Arc::new(
-                jxc_infrastructure::PgStockReservationRepository::new(repositories.pool.clone()),
-            ),
+            stock_reservations: Arc::new(jxc_infrastructure::PgStockReservationRepository::new(
+                repositories.pool.clone(),
+            )),
         }
     }
 }
@@ -362,6 +362,7 @@ async fn assemble_state(
         repositories.stock_bill_repository,
         repositories.warehouse_scopes.clone(),
         numbers.clone(),
+        repositories.audit_logs.clone(),
     ));
     let goods = Arc::new(GoodsService::new(repositories.goods, repositories.units));
     let stock_query = Arc::new(StockQueryService::new(

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
 use jxc_application::{AppError, StockLedgerQueryRepository};
-use jxc_contracts::{StockBalanceV2Dto, StockFlowV2Dto};
+use jxc_contracts::{ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto};
 use jxc_domain::*;
 
 use crate::error::InfraError;
@@ -83,6 +83,55 @@ impl StockLedgerQueryRepository for PgStockQueryRepository {
             .map_err(InfraError::from)?;
         rows.iter()
             .map(map_flow)
+            .map(|result| result.map_err(AppError::from))
+            .collect()
+    }
+
+    async fn list_expiring(
+        &self,
+        tenant_id: TenantId,
+        warehouse_ids: Option<&BTreeSet<WarehouseId>>,
+        days: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<ExpiringStockV2Dto>, AppError> {
+        let today = chrono::Utc::now().date_naive();
+        let cutoff = today + chrono::Duration::days(days);
+        let mut query = QueryBuilder::<Postgres>::new(
+            "SELECT id,warehouse_id,sku_id,batch_no,expire_date,qty,reserved_qty FROM stocks \
+             WHERE tenant_id=",
+        );
+        query.push_bind(tenant_id.as_uuid());
+        query
+            .push(" AND expire_date IS NOT NULL AND qty>0 AND expire_date<=")
+            .push_bind(cutoff);
+        push_scope(&mut query, warehouse_ids);
+        query
+            .push(" ORDER BY expire_date,id LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(InfraError::from)?;
+        rows.iter()
+            .map(|row| -> Result<ExpiringStockV2Dto, InfraError> {
+                let quantity = qty(row, "qty")?;
+                let reserved = qty(row, "reserved_qty")?;
+                let expire_date: chrono::NaiveDate = row.try_get("expire_date")?;
+                Ok(ExpiringStockV2Dto {
+                    stock_id: row.try_get::<uuid::Uuid, _>("id")?,
+                    warehouse_id: row.try_get::<uuid::Uuid, _>("warehouse_id")?,
+                    sku_id: row.try_get::<uuid::Uuid, _>("sku_id")?,
+                    batch_no: row.try_get("batch_no")?,
+                    days_remaining: (expire_date - today).num_days(),
+                    expire_date,
+                    quantity: quantity.to_string(),
+                    available_quantity: quantity.checked_sub(reserved)?.to_string(),
+                })
+            })
             .map(|result| result.map_err(AppError::from))
             .collect()
     }

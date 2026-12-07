@@ -1326,6 +1326,7 @@ async fn post_legacy_order_line(
         unit_cost: unit_price,
         cost_override: None,
         allow_negative_stock: false,
+        expired_release: false,
         released_reserved_quantity: Qty4::ZERO,
         reference_type: match context.kind {
             LegacyOrderKind::Purchase => "legacy_purchase_order".into(),

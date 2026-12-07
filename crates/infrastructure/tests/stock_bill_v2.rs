@@ -141,6 +141,7 @@ async fn purchase_bill_executes_partially_then_closes_with_cost_snapshot() {
                     bill_id: bill.id,
                     lines: vec![],
                     idempotency_key: "execute-draft".into(),
+                    release_expired: false,
                 },
             )
             .await
@@ -174,6 +175,7 @@ async fn purchase_bill_executes_partially_then_closes_with_cost_snapshot() {
                     quantity: Qty4::from_raw(40_000),
                 }],
                 idempotency_key: "execute-1".into(),
+                release_expired: false,
             },
         )
         .await
@@ -192,6 +194,7 @@ async fn purchase_bill_executes_partially_then_closes_with_cost_snapshot() {
                     quantity: Qty4::from_raw(60_000),
                 }],
                 idempotency_key: "execute-2".into(),
+                release_expired: false,
             },
         )
         .await
@@ -222,6 +225,7 @@ async fn purchase_bill_executes_partially_then_closes_with_cost_snapshot() {
                     quantity: Qty4::from_raw(60_000),
                 }],
                 idempotency_key: "execute-2".into(),
+                release_expired: false,
             },
         )
         .await
@@ -244,6 +248,7 @@ async fn purchase_bill_executes_partially_then_closes_with_cost_snapshot() {
                     quantity: Qty4::from_raw(1),
                 }],
                 idempotency_key: "execute-over".into(),
+                release_expired: false,
             },
         )
         .await;
@@ -329,6 +334,7 @@ async fn status_idempotency_is_bill_scoped_and_returns_persisted_version() {
                     bill_id: second.id,
                     lines: vec![],
                     idempotency_key: "execute-void".into(),
+                    release_expired: false,
                 },
             )
             .await
@@ -407,6 +413,7 @@ async fn sqlite_concurrent_create_status_and_execute_are_idempotent() {
             quantity: Qty4::from_raw(40_000),
         }],
         idempotency_key: "concurrent-execute-0001".into(),
+        release_expired: false,
     };
     let execution_results = futures_util::future::join_all((0..6).map(|_| {
         let repository = SqliteStockBillRepository::new(pool.clone());
@@ -454,6 +461,7 @@ async fn sqlite_concurrent_create_status_and_execute_are_idempotent() {
                 quantity: remaining,
             }],
             idempotency_key: format!("concurrent-compete-000{index}"),
+            release_expired: false,
         };
         async move { repository.execute(tenant, command).await }
     }))

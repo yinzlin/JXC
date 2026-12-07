@@ -194,7 +194,12 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/stock-bills/{id}/approve", post(approve_stock_bill))
         .route("/stock-bills/{id}/void", post(void_stock_bill))
         .route("/stock-bills/{id}/execute", post(execute_stock_bill))
+        .route(
+            "/stock-bills/{id}/receive-transit",
+            post(receive_transit_stock_bill),
+        )
         .route("/v2/stocks", get(list_stock_balances_v2))
+        .route("/v2/stocks/expiring", get(list_expiring_stocks_v2))
         .route("/v2/stock-flows", get(list_stock_flows_v2))
         .route(
             "/v2/stock-reservations",

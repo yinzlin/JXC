@@ -5,6 +5,9 @@ pub struct CreateStockBillRequest {
     pub bill_type: String,
     pub warehouse_id: Option<Uuid>,
     pub target_warehouse_id: Option<Uuid>,
+    /// Set for an in-transit transfer; stock ships to this virtual warehouse
+    /// first and moves to the target only on receipt.
+    pub transit_warehouse_id: Option<Uuid>,
     pub partner_id: Option<Uuid>,
     pub source_bill_id: Option<Uuid>,
     pub source_doc_no: Option<String>,
@@ -33,6 +36,24 @@ pub struct CreateStockBillLineRequest {
 pub struct ExecuteStockBillRequest {
     #[serde(default)]
     pub lines: Vec<ExecuteStockBillLineRequest>,
+    /// Issue expired batches with an explicit authorization reason.
+    #[serde(default)]
+    pub release_expired: bool,
+    pub release_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReceiveTransitRequest {
+    /// Empty receives the full remaining in-transit quantity.
+    #[serde(default)]
+    pub lines: Vec<ExecuteStockBillLineRequest>,
+    /// Write off the unreceived difference as a transit shortage.
+    #[serde(default)]
+    pub shortage: bool,
+    /// Authorized release for an expired batch leaving the transit warehouse.
+    #[serde(default)]
+    pub release_expired: bool,
+    pub release_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +70,7 @@ pub struct StockBillDto {
     pub status: String,
     pub warehouse_id: Option<Uuid>,
     pub target_warehouse_id: Option<Uuid>,
+    pub transit_warehouse_id: Option<Uuid>,
     pub source_bill_id: Option<Uuid>,
     pub legacy_order_id: Option<Uuid>,
     pub source_doc_no: Option<String>,
@@ -85,6 +107,7 @@ pub struct StockBillListItemDto {
     pub bill_date: chrono::DateTime<chrono::Utc>,
     pub warehouse_id: Option<Uuid>,
     pub target_warehouse_id: Option<Uuid>,
+    pub transit_warehouse_id: Option<Uuid>,
     pub source_bill_id: Option<Uuid>,
     pub legacy_order_id: Option<Uuid>,
     pub source_doc_no: Option<String>,

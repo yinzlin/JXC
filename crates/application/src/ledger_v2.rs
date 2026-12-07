@@ -38,6 +38,9 @@ pub struct LedgerEntry {
     /// reversals. `None` means normal moving-average issue valuation.
     pub cost_override: Option<Price6>,
     pub allow_negative_stock: bool,
+    /// Authorized override letting an issue move an expired batch. The bill
+    /// execution path must record a reason and an audit entry when set.
+    pub expired_release: bool,
     /// For reservation consumption: release this much of `reserved_qty` in the
     /// same transaction before checking available quantity and posting issue.
     pub released_reserved_quantity: Qty4,

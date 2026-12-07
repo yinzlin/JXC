@@ -189,7 +189,7 @@
   - `rule` TR-8.3: 期初重复提交被拒绝，数量 × 成本与总金额误差符合尾差规则，期初后只能通过调整单修正。
 
 ## Task 9: 完成调拨、盘点、报损报溢与效期作业
-- **Status**: `pending`
+- **Status**: `in_progress`
 - **Priority**: `medium`
 - **Depends On**: Task 8
 - **Description**:
@@ -200,7 +200,14 @@
 - **Acceptance Criteria Addressed**: AC-6, AC-9, AC-16
 - **Current Evidence**:
   - 已完成 Task 9 的第一个垂直切片：即时调拨同事务双仓过账与成本随货迁移；盘点创建快照、实盘差异和过期快照冲突检查；报损/报溢方向、原因与责任人校验；基础 HTTP 场景通过。
-  - 尚未实现：在途调拨、分批到货与在途差异、盘点范围冻结/重算策略、盘盈成本策略配置、效期预警/过期拦截/授权放行及 Web 作业页面。TR-9.1/9.2/9.3/9.4 均不能据此标记通过，Task 9 保持 pending。
+  - 在途调拨：0031 双端迁移为执行记录增加 `stage`（execute/ship/receive/shortage）。设置 `transit_warehouse_id` 或系统设置 `transfer.transit_warehouse_id` 提供默认在途仓后，调拨先执行“源仓出 + 在途仓入”，再通过 `POST /api/stock-bills/{id}/receive-transit` 分批确认“在途仓出 + 目标仓入”；到货数量不得超过在途余额，支持同请求 `shortage=true` 将未到差额从在途仓记为 `transfer_shortage` 损耗并关闭单据。收货键与损耗执行键分离，重放不重复记账；列表/详情/导出同时校验在途仓读权限。
+  - 效期管理：出库记账器双端检查批次 `expire_date`，过期默认拒绝；执行/到货请求可显式传 `release_expired=true` 与非空 `release_reason`，成功记账后写入 `stock.expired_release` 审计（失败请求不写放行审计）。新增 `GET /api/v2/stocks/expiring?days=N`，返回临期/已过期批次、可用量和剩余天数，并在 SQL 层按可读仓库集合过滤。
+  - 盘点冻结：盘点单进入 submitted/approved/executing 后，其快照仓库 + SKU + 批次对其他单据的出入库记账返回 409；仅冻结盘点单自身的差异过账可豁免，关闭或作废后解除。原有快照后库存变化冲突检查继续保留。
+  - Web：库存单据详情展示在途仓，支持到货确认、到货并核销差额；执行区可选择过期授权放行并填写审计原因。
+  - 验证：`stock_bill_http_sqlite` 7 passed，其中新增在途调拨（默认在途仓、4+1 分批到货、差额核销、重放、目标仓 5 件/12.5000 成本连续）与效期/冻结（过期拦截、缺原因 400、冻结 409、关闭盘点后放行成功、审计恰 1 条且重放不重复、无仓权用户临期列表为空）场景；SQLite 基础设施全套通过；PG `stock_bill_pg_v2` 3 ignored 测试通过，新增在途调拨 PG 场景验证源仓 40.0000、在途 0、目标 50.0000 与 `transfer_shortage` 流水；`ledger_pg_v2` 通过；`cargo check --workspace` 通过。
+  - 部署冒烟：`dx build --platform web --release --package jxc-web` 成功，`sqlite,embedded-web` 服务可在独立新库启动；登录、`/api/stock-bills`、`/api/v2/stocks/expiring` 均返回正常，index/JS/WASM 资源 200。原 `.dev-data/jxc-dev.db` 为旧结构，启动保护拒绝且未修改；冒烟使用独立 `jxc-task9-smoke.db`。浏览器自动化运行环境未就绪，TR-9.4 仍未完成真实浏览器评分。
+  - 顺带修复 PG 单据创建 INSERT 列/占位符数量不一致及 `legacy_order_id` 漏绑问题。
+  - 尚未实现：分批到货的采购订单级差异处理（当前为调拨在途差异）、盘点范围冻结策略配置与重算服务、盘盈成本策略配置、效期预警主动通知/放行查询页及移动端专项 E2E。TR-9.4 仍需浏览器走查评分，Task 9 保持 in_progress，不能整体标记 completed。
 - **Test Requirements**:
   - `rule` TR-9.1: 即时调拨同事务完成，在途调拨的源仓/在途仓/目标仓数量与成本连续，任何失败均无单边成功。
   - `rule` TR-9.2: 盘点快照与差异可追溯，未审核不修改库存；报损缺少原因/责任人时不能审核。

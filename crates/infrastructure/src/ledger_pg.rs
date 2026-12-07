@@ -66,6 +66,30 @@ pub(crate) async fn post_in_transaction(
         )));
     }
 
+    // Freeze strategy: an open count bill locks its snapshot rows; only the
+    // freezing bill itself may post until it closes or voids.
+    let frozen: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM stock_bills b \
+         JOIN stock_bill_details d ON d.tenant_id=b.tenant_id AND d.bill_id=b.id \
+         WHERE b.tenant_id=$1 AND b.bill_type='check' \
+           AND b.status IN ('submitted','approved','executing') \
+           AND b.warehouse_id=$2 AND d.sku_id=$3 AND d.batch_no=$4 \
+           AND ($5 IS NULL OR b.id<>$5) LIMIT 1",
+    )
+    .bind(entry.tenant_id.as_uuid())
+    .bind(entry.warehouse_id.as_uuid())
+    .bind(entry.sku_id.as_uuid())
+    .bind(&entry.batch_no)
+    .bind(entry.bill_id.map(|id| id.as_uuid()))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    if frozen.is_some() {
+        return Err(AppError::conflict(
+            "该库存行被未完结的盘点单冻结，请先完成或作废盘点",
+        ));
+    }
+
     sqlx::query(
         "INSERT INTO stocks \
              (id,tenant_id,warehouse_id,sku_id,batch_no,expire_date,qty,reserved_qty, \
@@ -105,6 +129,20 @@ pub(crate) async fn post_in_transaction(
             MovingAverageCosting::receive(balance, entry.quantity, entry.unit_cost)
         }
         LedgerDirection::Out => {
+            // Expiry gate: expired batches are blocked unless explicitly
+            // released through an audited bill execution.
+            if !entry.expired_release
+                && !entry.batch_no.is_empty()
+                && stock
+                    .expire_date
+                    .is_some_and(|date| date < entry.occurred_at.date_naive())
+            {
+                return Err(AppError::validation(format!(
+                    "批次 {} 已于 {} 过期，需授权放行后才能出库",
+                    entry.batch_no,
+                    stock.expire_date.expect("checked above")
+                )));
+            }
             let released = entry.released_reserved_quantity;
             if released.raw() < 0 || released > stock.reserved {
                 return Err(AppError::conflict("待释放的预占数量超过库存预占汇总"));
@@ -224,6 +262,7 @@ struct LockedStock {
     avg_cost: Price6,
     total_amount: Money4,
     version: i32,
+    expire_date: Option<chrono::NaiveDate>,
 }
 
 async fn find_replay(
@@ -263,7 +302,7 @@ async fn find_replay(
 
 async fn lock_stock(tx: &mut PgConnection, entry: &LedgerEntry) -> Result<LockedStock, InfraError> {
     let row = sqlx::query(
-        "SELECT id,qty,reserved_qty,avg_cost,total_amount,version FROM stocks \
+        "SELECT id,qty,reserved_qty,avg_cost,total_amount,version,expire_date FROM stocks \
          WHERE tenant_id=$1 AND warehouse_id=$2 AND sku_id=$3 AND batch_no=$4 \
          FOR UPDATE",
     )
@@ -281,6 +320,7 @@ async fn lock_stock(tx: &mut PgConnection, entry: &LedgerEntry) -> Result<Locked
         avg_cost: read_price(&row, "avg_cost")?,
         total_amount: read_money(&row, "total_amount")?,
         version: row.try_get("version")?,
+        expire_date: row.try_get("expire_date")?,
     })
 }
 

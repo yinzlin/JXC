@@ -100,6 +100,32 @@ pub(crate) async fn post_in_transaction(
         )));
     }
 
+    // Freeze strategy: an open count bill (submitted/approved/executing)
+    // locks its snapshot rows. Only the freezing bill itself may post
+    // against them; every other movement fails with a conflict so the
+    // book quantity cannot drift between snapshot and difference posting.
+    let frozen: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM stock_bills b \
+             JOIN stock_bill_details d ON d.tenant_id=b.tenant_id AND d.bill_id=b.id \
+             WHERE b.tenant_id=?1 AND b.bill_type='check' \
+               AND b.status IN ('submitted','approved','executing') \
+               AND b.warehouse_id=?2 AND d.sku_id=?3 AND d.batch_no=?4 \
+               AND (?5 IS NULL OR b.id<>?5) LIMIT 1",
+    )
+    .bind(entry.tenant_id.to_string())
+    .bind(entry.warehouse_id.to_string())
+    .bind(entry.sku_id.to_string())
+    .bind(&entry.batch_no)
+    .bind(entry.bill_id.map(|id| id.to_string()))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    if frozen.is_some() {
+        return Err(AppError::conflict(
+            "该库存行被未完结的盘点单冻结，请先完成或作废盘点",
+        ));
+    }
+
     sqlx::query(
         "INSERT INTO stocks \
              (id,tenant_id,warehouse_id,sku_id,batch_no,expire_date,qty,reserved_qty, \
@@ -119,7 +145,7 @@ pub(crate) async fn post_in_transaction(
     .map_err(InfraError::from)?;
 
     let row = sqlx::query(
-        "SELECT id,qty,reserved_qty,avg_cost,total_amount,version FROM stocks \
+        "SELECT id,qty,reserved_qty,avg_cost,total_amount,version,expire_date FROM stocks \
              WHERE tenant_id=?1 AND warehouse_id=?2 AND sku_id=?3 AND batch_no=?4",
     )
     .bind(entry.tenant_id.to_string())
@@ -146,6 +172,20 @@ pub(crate) async fn post_in_transaction(
             MovingAverageCosting::receive(balance, entry.quantity, entry.unit_cost)
         }
         LedgerDirection::Out => {
+            // Expiry gate: expired batches are blocked by default; only an
+            // authorized release (audited at the service layer) may issue.
+            let expire_date: Option<chrono::NaiveDate> =
+                row.try_get("expire_date").map_err(InfraError::from)?;
+            if !entry.expired_release
+                && !entry.batch_no.is_empty()
+                && expire_date.is_some_and(|date| date < entry.occurred_at.date_naive())
+            {
+                return Err(AppError::validation(format!(
+                    "批次 {} 已于 {} 过期，需授权放行后才能出库",
+                    entry.batch_no,
+                    expire_date.expect("checked above")
+                )));
+            }
             let released = entry.released_reserved_quantity;
             if released.raw() < 0 || released > reserved {
                 return Err(AppError::conflict("待释放的预占数量超过库存预占汇总"));

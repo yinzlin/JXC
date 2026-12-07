@@ -442,6 +442,7 @@ fn StockBillForm(
                     bill_type: kind.clone(),
                     warehouse_id: Some(warehouse),
                     target_warehouse_id: target,
+                    transit_warehouse_id: None,
                     partner_id: partner_id().parse::<Uuid>().ok(),
                     source_bill_id: source,
                     source_doc_no: source_bill().map(|bill| bill.bill_no),
@@ -717,6 +718,58 @@ fn StockBillDetail(
             bill_action(id, action, body, busy, revision, on_notice);
         }
     };
+    let mut release_reason = use_signal(String::new);
+    let mut release_expired = use_signal(|| false);
+    let run_receive = move |shortage: bool| {
+        if busy() {
+            return;
+        }
+        let reason = release_reason().trim().to_string();
+        if release_expired() && reason.is_empty() {
+            on_notice.call("过期批次放行必须填写原因".into());
+            return;
+        }
+        let lines: Vec<ExecuteStockBillLineRequest> = quantities()
+            .iter()
+            .filter_map(|(detail_id, quantity)| {
+                let quantity = quantity.trim();
+                if quantity.is_empty() || quantity.parse::<Decimal>().is_err() {
+                    return None;
+                }
+                Some(ExecuteStockBillLineRequest {
+                    detail_id: *detail_id,
+                    quantity: quantity.to_string(),
+                })
+            })
+            .collect();
+        if lines.is_empty() {
+            on_notice.call("请输入本次到货数量".into());
+            return;
+        }
+        let request = ReceiveTransitRequest {
+            lines,
+            shortage,
+            release_expired: release_expired(),
+            release_reason: (!reason.is_empty()).then_some(reason),
+        };
+        let mut busy = busy;
+        let mut revision = revision;
+        busy.set(true);
+        spawn(async move {
+            match ApiClient::new().receive_transit(id, request).await {
+                Ok(_) => {
+                    revision.set(revision() + 1);
+                    on_notice.call(if shortage {
+                        "到货已确认，差额已作为在途损耗核销".into()
+                    } else {
+                        "到货已确认".into()
+                    });
+                }
+                Err(message) => on_notice.call(message),
+            }
+            busy.set(false);
+        });
+    };
 
     rsx! {
         button { class: "ghost", onclick: move |_| on_back.call(()), "← 返回列表" }
@@ -819,6 +872,29 @@ fn StockBillDetail(
                         }
                     }
                 }
+                if matches!(value.status.as_str(), "approved" | "executing")
+                    && can_operate(&user, &value.bill_type)
+                {
+                    div { class: "form-grid",
+                        label { "过期批次放行"
+                            select {
+                                value: "{release_expired()}",
+                                onchange: move |event| release_expired.set(event.value() == "true"),
+                                option { value: "false", "禁止出库（默认）" }
+                                option { value: "true", "授权放行" }
+                            }
+                        }
+                        if release_expired() {
+                            label { "放行原因（写入审计）"
+                                input {
+                                    value: "{release_reason}",
+                                    placeholder: "必填，例如：临期促销已获负责人批准",
+                                    oninput: move |event| release_reason.set(event.value()),
+                                }
+                            }
+                        }
+                    }
+                }
                 div { class: "actions",
                     if value.status == "draft" && can_operate(&user, &value.bill_type) {
                         button { class: "primary", disabled: busy(), onclick: move |_| run_action("submit", None), "提交" }
@@ -849,16 +925,46 @@ fn StockBillDetail(
                                     on_notice.call("请输入执行数量".into());
                                     return;
                                 }
-                                run_action("execute", Some(serde_json::json!({ "lines": lines })));
+                                let reason = release_reason().trim().to_string();
+                                if release_expired() && reason.is_empty() {
+                                    on_notice.call("过期批次放行必须填写原因".into());
+                                    return;
+                                }
+                                run_action("execute", Some(serde_json::json!({
+                                    "lines": lines,
+                                    "release_expired": release_expired(),
+                                    "release_reason": (!reason.is_empty()).then_some(reason),
+                                })));
                             },
                             if value.bill_type == "check" { "提交盘点" } else { "执行记账" }
                         }
+                    if value.is_in_transit() && matches!(value.status.as_str(), "approved" | "executing")
+                        && can_operate(&user, &value.bill_type)
+                    {
+                        button {
+                            class: "primary",
+                            disabled: busy(),
+                            onclick: move |_| run_receive(false),
+                            "确认到货"
+                        }
+                        button {
+                            class: "danger",
+                            disabled: busy(),
+                            onclick: move |_| run_receive(true),
+                            "到货并核销差额"
+                        }
+                    }
+                    if matches!(value.status.as_str(), "approved" | "executing")
+                        && can_operate(&user, &value.bill_type)
+                        && !value.is_in_transit()
+                    {
                         button {
                             class: "ghost",
                             disabled: busy(),
                             onclick: move |_| run_action("execute", Some(serde_json::json!({ "lines": [] }))),
                             "全部剩余执行"
                         }
+                    }
                     }
                 }
             }
@@ -888,6 +994,16 @@ fn sku_label(skus: &[SkuDto], id: Uuid) -> String {
         .find(|item| item.id == id)
         .map(|item| format!("{}（{}）", item.sku_code, item.unit_name))
         .unwrap_or_else(|| short_id(id))
+}
+
+trait StockBillTransitView {
+    fn is_in_transit(&self) -> bool;
+}
+
+impl StockBillTransitView for StockBillDto {
+    fn is_in_transit(&self) -> bool {
+        self.bill_type == "transfer" && self.transit_warehouse_id.is_some()
+    }
 }
 
 fn remaining_label(line: &StockBillDetailDto) -> String {

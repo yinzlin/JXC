@@ -30,3 +30,17 @@ pub struct StockFlowV2Dto {
     pub reference_id: String,
     pub occurred_at: chrono::DateTime<chrono::Utc>,
 }
+
+/// Batch stock approaching or already past its expiry date, filtered by the
+/// caller's readable warehouses. `days_remaining` is negative when expired.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpiringStockV2Dto {
+    pub stock_id: Uuid,
+    pub warehouse_id: Uuid,
+    pub sku_id: Uuid,
+    pub batch_no: String,
+    pub expire_date: chrono::NaiveDate,
+    pub quantity: String,
+    pub available_quantity: String,
+    pub days_remaining: i64,
+}

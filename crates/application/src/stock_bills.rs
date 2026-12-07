@@ -34,6 +34,20 @@ pub trait StockBillRepository: Send + Sync {
         filter: StockBillFilter,
         pagination: jxc_domain::Pagination,
     ) -> Result<Page<StockBillListItem>, AppError>;
+    /// Second stage of an in-transit transfer: move stock from the transit
+    /// warehouse to the target warehouse and optionally write off the
+    /// unreceived difference as a transit shortage.
+    async fn receive_transit(
+        &self,
+        tenant_id: TenantId,
+        command: ReceiveTransitBill,
+    ) -> Result<StockBill, AppError>;
+    /// Default transit warehouse from the `transfer.transit_warehouse_id`
+    /// system setting, used when a transfer bill omits its own transit.
+    async fn default_transit_warehouse(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Option<WarehouseId>, AppError>;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,6 +76,20 @@ pub struct ExecuteStockBill {
     /// Empty means execute the remaining quantity of every detail.
     pub lines: Vec<ExecuteStockBillLine>,
     pub idempotency_key: String,
+    /// Authorized override for issuing an expired batch; the service records
+    /// the reason in the audit trail before calling the repository.
+    pub release_expired: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiveTransitBill {
+    pub bill_id: StockBillId,
+    /// Empty means receive the full remaining in-transit quantity.
+    pub lines: Vec<ExecuteStockBillLine>,
+    /// Write off whatever stays in transit after this receipt as shortage.
+    pub shortage: bool,
+    pub idempotency_key: String,
+    pub release_expired: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

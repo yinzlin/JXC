@@ -856,6 +856,19 @@ impl ApiClient {
         .await
     }
 
+    pub async fn receive_transit(
+        &self,
+        id: Uuid,
+        request: ReceiveTransitRequest,
+    ) -> Result<StockBillDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/stock-bills/{id}/receive-transit"),
+            request,
+        )
+        .await
+    }
+
     pub async fn skus(&self) -> Result<Vec<SkuDto>, String> {
         self.send(Method::GET, "/api/v2/skus", None, true).await
     }

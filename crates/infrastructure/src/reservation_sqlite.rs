@@ -359,6 +359,7 @@ async fn consume(
         unit_cost: Price6::ZERO,
         cost_override: None,
         allow_negative_stock: false,
+        expired_release: false,
         released_reserved_quantity: quantity,
         reference_type: "stock_reservation".into(),
         reference_id: reservation.id.to_string(),

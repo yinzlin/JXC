@@ -368,7 +368,21 @@ impl StockBill {
         })
     }
 
+    /// In-transit transfers must keep the transit warehouse distinct from
+    /// both physical endpoints; checked at creation and before posting.
+    pub fn validate_transit(&self) -> Result<(), DomainError> {
+        if self.is_in_transit()
+            && self.transit_warehouse_id.is_some_and(|transit| {
+                Some(transit) == self.warehouse_id || Some(transit) == self.target_warehouse_id
+            })
+        {
+            return Err(DomainError::validation("在途仓不能与源仓库或目标仓库相同"));
+        }
+        Ok(())
+    }
+
     pub fn validate_operation_requirements(&self) -> Result<(), DomainError> {
+        self.validate_transit()?;
         if self.bill_type == StockBillType::Damage
             && (self.reason.as_deref().unwrap_or("").trim().is_empty()
                 || self.responsible_employee_id.is_none())
@@ -406,6 +420,12 @@ impl StockBill {
         self.details
             .iter()
             .all(|line| line.executed_quantity == line.quantity)
+    }
+
+    /// True when the transfer routes stock through a dedicated transit
+    /// warehouse; such bills execute in two ledger stages (ship/receive).
+    pub fn is_in_transit(&self) -> bool {
+        self.bill_type == StockBillType::Transfer && self.transit_warehouse_id.is_some()
     }
 }
 

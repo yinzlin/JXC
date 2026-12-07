@@ -9,8 +9,8 @@ use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 use jxc_application::{
-    AppError, ExecuteStockBill, LedgerDirection, LedgerEntry, LedgerResult, StockBillFilter,
-    StockBillListItem, StockBillRepository, validate_entry,
+    AppError, ExecuteStockBill, LedgerDirection, LedgerEntry, LedgerResult, ReceiveTransitBill,
+    StockBillFilter, StockBillListItem, StockBillRepository, validate_entry,
 };
 use jxc_domain::*;
 
@@ -130,9 +130,9 @@ impl StockBillRepository for PgStockBillRepository {
         sqlx::query(
             "INSERT INTO stock_bills \
              (id,tenant_id,bill_type,bill_no,bill_date,partner_id,warehouse_id, \
-              target_warehouse_id,transit_warehouse_id,status,source_bill_id,source_doc_no, \
-              remark,reason,responsible_employee_id,version,created_at,updated_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)",
+              target_warehouse_id,transit_warehouse_id,status,source_bill_id,legacy_order_id, \
+              source_doc_no,remark,reason,responsible_employee_id,version,created_at,updated_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
         )
         .bind(bill.id.as_uuid())
         .bind(bill.tenant_id.as_uuid())
@@ -145,6 +145,7 @@ impl StockBillRepository for PgStockBillRepository {
         .bind(bill.transit_warehouse_id.map(|id| id.as_uuid()))
         .bind(bill.status.as_str())
         .bind(bill.source_bill_id.map(|id| id.as_uuid()))
+        .bind(bill.legacy_order_id)
         .bind(&bill.source_doc_no)
         .bind(&bill.remark)
         .bind(&bill.reason)
@@ -399,6 +400,7 @@ impl StockBillRepository for PgStockBillRepository {
                 unit_cost: line.unit_price.unwrap_or(Price6::ZERO),
                 cost_override: None,
                 allow_negative_stock: false,
+                expired_release: command.release_expired,
                 released_reserved_quantity: Qty4::ZERO,
                 reference_type: "stock_bill".into(),
                 reference_id: bill.id.to_string(),
@@ -558,6 +560,269 @@ impl StockBillRepository for PgStockBillRepository {
         }
         Ok(Page { items, total })
     }
+
+    async fn receive_transit(
+        &self,
+        tenant_id: TenantId,
+        command: ReceiveTransitBill,
+    ) -> Result<StockBill, AppError> {
+        let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
+        let row = sqlx::query_as::<_, BillRow>(
+            "SELECT * FROM stock_bills WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(command.bill_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(InfraError::from)?
+        .ok_or_else(|| AppError::from(DomainError::not_found("库存单据不存在")))?;
+        let mut bill = map_bill(
+            row,
+            load_details(&mut *tx, tenant_id, command.bill_id, true).await?,
+        )?;
+        let expected_version = bill_version(bill.version)?;
+        if bill.bill_type != StockBillType::Transfer || bill.transit_warehouse_id.is_none() {
+            return Err(AppError::validation("只有在途调拨单可以确认到货"));
+        }
+        if !matches!(
+            bill.status,
+            StockBillStatus::Approved | StockBillStatus::Executing
+        ) {
+            return Err(AppError::from(DomainError::InvalidState {
+                actual: bill.status.as_str().into(),
+                expected: "approved 或 executing".into(),
+            }));
+        }
+        let existing: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM stock_bill_executions \
+             WHERE tenant_id=$1 AND bill_id=$2 AND idempotency_key=$3",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(command.bill_id.as_uuid())
+        .bind(&command.idempotency_key)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+        if existing > 0 {
+            tx.commit().await.map_err(InfraError::from)?;
+            return Ok(bill);
+        }
+        let transit = bill
+            .transit_warehouse_id
+            .ok_or_else(|| AppError::validation("在途调拨缺少在途仓"))?;
+        let target = bill
+            .target_warehouse_id
+            .ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
+        let bill_id = bill.id;
+        let occurred_at = Utc::now();
+
+        let mut requested: HashMap<StockBillDetailId, Qty4> = HashMap::new();
+        for line in &bill.details {
+            let shipped = stage_qty(&mut tx, tenant_id, line.id, "ship").await?;
+            let received = stage_qty(&mut tx, tenant_id, line.id, "receive").await?;
+            let shorted = stage_qty(&mut tx, tenant_id, line.id, "shortage").await?;
+            let in_transit = shipped
+                .checked_sub(received)
+                .and_then(|value| value.checked_sub(shorted))
+                .map_err(AppError::from)?;
+            requested.insert(line.id, in_transit);
+        }
+        if !command.lines.is_empty() {
+            requested = command
+                .lines
+                .iter()
+                .map(|line| (line.detail_id, line.quantity))
+                .collect();
+        }
+
+        for line in &mut bill.details {
+            let Some(&want) = requested.get(&line.id) else {
+                continue;
+            };
+            let shipped = stage_qty(&mut tx, tenant_id, line.id, "ship").await?;
+            let received = stage_qty(&mut tx, tenant_id, line.id, "receive").await?;
+            let shorted = stage_qty(&mut tx, tenant_id, line.id, "shortage").await?;
+            let in_transit = shipped
+                .checked_sub(received)
+                .and_then(|value| value.checked_sub(shorted))
+                .map_err(AppError::from)?;
+            if want.raw() < 0 || want > in_transit {
+                return Err(AppError::validation(format!(
+                    "单据行 {} 的到货数量超过在途数量 {in_transit}",
+                    line.line_no
+                )));
+            }
+            if want.raw() > 0 {
+                let out_entry = special_entry(
+                    tenant_id,
+                    bill_id,
+                    StockBillType::Transfer,
+                    occurred_at,
+                    line,
+                    &command.idempotency_key,
+                    transit,
+                    LedgerDirection::Out,
+                    want,
+                    Price6::ZERO,
+                    "receive",
+                    command.release_expired,
+                );
+                let posted = post_bill_entry(&mut *tx, &out_entry, bill_id, line.id).await?;
+                let in_entry = special_entry(
+                    tenant_id,
+                    bill_id,
+                    StockBillType::Transfer,
+                    occurred_at,
+                    line,
+                    &command.idempotency_key,
+                    target,
+                    LedgerDirection::In,
+                    want,
+                    posted.cost_unit_price,
+                    "receive",
+                    false,
+                );
+                post_bill_entry(&mut *tx, &in_entry, bill_id, line.id).await?;
+                sqlx::query(
+                    "INSERT INTO stock_bill_executions \
+                     (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
+                      idempotency_key,executed_at,stage) \
+                     VALUES ($1,$2,$3,$4,'in',$5,$6,$7,$8,'receive')",
+                )
+                .bind(StockFlowId::new().as_uuid())
+                .bind(tenant_id.as_uuid())
+                .bind(bill_id.as_uuid())
+                .bind(line.id.as_uuid())
+                .bind(want.to_decimal())
+                .bind(posted.cost_amount.to_decimal())
+                .bind(&command.idempotency_key)
+                .bind(occurred_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(InfraError::from)?;
+            }
+            if command.shortage {
+                let left = in_transit.checked_sub(want).map_err(AppError::from)?;
+                if left.raw() > 0 {
+                    let loss_entry = special_entry(
+                        tenant_id,
+                        bill_id,
+                        StockBillType::Transfer,
+                        occurred_at,
+                        line,
+                        &command.idempotency_key,
+                        transit,
+                        LedgerDirection::Out,
+                        left,
+                        Price6::ZERO,
+                        "shortage",
+                        command.release_expired,
+                    );
+                    let posted = post_bill_entry(&mut *tx, &loss_entry, bill_id, line.id).await?;
+                    sqlx::query(
+                        "INSERT INTO stock_bill_executions \
+                         (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
+                          idempotency_key,executed_at,stage) \
+                         VALUES ($1,$2,$3,$4,'out',$5,$6,$7,$8,'shortage')",
+                    )
+                    .bind(StockFlowId::new().as_uuid())
+                    .bind(tenant_id.as_uuid())
+                    .bind(bill_id.as_uuid())
+                    .bind(line.id.as_uuid())
+                    .bind(left.to_decimal())
+                    .bind(posted.cost_amount.to_decimal())
+                    .bind(format!("{}:shortage", command.idempotency_key))
+                    .bind(occurred_at)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(InfraError::from)?;
+                }
+            }
+        }
+
+        let mut settled = true;
+        for line in &bill.details {
+            let shipped = stage_qty(&mut tx, tenant_id, line.id, "ship").await?;
+            let received = stage_qty(&mut tx, tenant_id, line.id, "receive").await?;
+            let shorted = stage_qty(&mut tx, tenant_id, line.id, "shortage").await?;
+            if shipped != received.checked_add(shorted).map_err(AppError::from)? {
+                settled = false;
+                break;
+            }
+        }
+        bill.status = if settled {
+            StockBillStatus::Closed
+        } else {
+            StockBillStatus::Executing
+        };
+        bill.version += 1;
+        bill.updated_at = occurred_at;
+        let updated = sqlx::query(
+            "UPDATE stock_bills SET status=$3,version=version+1,updated_at=$4 \
+             WHERE tenant_id=$1 AND id=$2 AND version=$5",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(bill_id.as_uuid())
+        .bind(bill.status.as_str())
+        .bind(bill.updated_at)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+        if updated.rows_affected() != 1 {
+            return Err(AppError::conflict("单据已被其他操作修改，请重新加载"));
+        }
+        tx.commit().await.map_err(InfraError::from)?;
+        Ok(bill)
+    }
+
+    async fn default_transit_warehouse(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Option<WarehouseId>, AppError> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT value_json::text FROM system_settings \
+             WHERE tenant_id=$1 AND setting_key='transfer.transit_warehouse_id'",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(InfraError::from)?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|error| AppError::infrastructure(format!("在途仓配置无效: {error}")))?;
+        let Some(text) = parsed.as_str() else {
+            return Ok(None);
+        };
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let id: Uuid = text
+            .parse()
+            .map_err(|_| AppError::infrastructure("在途仓配置不是有效 UUID"))?;
+        Ok(Some(WarehouseId::from_uuid(id)))
+    }
+}
+
+async fn stage_qty(
+    tx: &mut PgConnection,
+    tenant_id: TenantId,
+    detail_id: StockBillDetailId,
+    stage: &str,
+) -> Result<Qty4, AppError> {
+    let raw: Decimal = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(qty),0) FROM stock_bill_executions \
+         WHERE tenant_id=$1 AND bill_detail_id=$2 AND stage=$3",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(detail_id.as_uuid())
+    .bind(stage)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    Qty4::from_decimal(raw).map_err(AppError::from)
 }
 
 #[derive(Debug, FromRow)]
@@ -583,6 +848,12 @@ fn push_filters(
     }
     separated.push_unseparated("))");
     query.push(" AND (b.target_warehouse_id IS NULL OR b.target_warehouse_id IN (");
+    let mut separated = query.separated(", ");
+    for id in readable_warehouse_ids {
+        separated.push_bind(id.as_uuid());
+    }
+    separated.push_unseparated("))");
+    query.push(" AND (b.transit_warehouse_id IS NULL OR b.transit_warehouse_id IN (");
     let mut separated = query.separated(", ");
     for id in readable_warehouse_ids {
         separated.push_bind(id.as_uuid());
@@ -670,11 +941,14 @@ async fn execute_special(
         .warehouse_id
         .ok_or_else(|| AppError::validation("单据缺少源仓库"))?;
     let target_warehouse = bill.target_warehouse_id;
+    let transit_warehouse = bill.transit_warehouse_id;
     let bill_type = bill.bill_type;
     let bill_id = bill.id;
     let tenant_id = bill.tenant_id;
     let source_bill_id = bill.source_bill_id;
     let occurred_at = bill.updated_at;
+    let in_transit = bill_type == StockBillType::Transfer && transit_warehouse.is_some();
+    let ship_stage = if in_transit { "ship" } else { "execute" };
     let mut executed_any = false;
 
     for line in &mut bill.details {
@@ -766,11 +1040,13 @@ async fn execute_special(
                 bill_type,
                 occurred_at,
                 line,
-                command,
+                &command.idempotency_key,
                 source_warehouse,
                 direction,
                 qty,
                 unit_cost,
+                ship_stage,
+                command.release_expired,
             );
             let posted = post_bill_entry(&mut *tx, &out_entry, bill_id, line.id).await?;
             line.cost_amount = Some(
@@ -780,19 +1056,26 @@ async fn execute_special(
             );
 
             if bill_type == StockBillType::Transfer {
+                let destination = if in_transit {
+                    transit_warehouse
+                } else {
+                    target_warehouse
+                };
                 let target =
-                    target_warehouse.ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
+                    destination.ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
                 let in_entry = special_entry(
                     tenant_id,
                     bill_id,
                     bill_type,
                     occurred_at,
                     line,
-                    command,
+                    &command.idempotency_key,
                     target,
                     LedgerDirection::In,
                     qty,
                     posted.cost_unit_price,
+                    ship_stage,
+                    command.release_expired,
                 );
                 let _received = post_bill_entry(&mut *tx, &in_entry, bill_id, line.id).await?;
                 // Source transfer cost is recorded once on the bill detail;
@@ -835,8 +1118,8 @@ async fn execute_special(
         };
         sqlx::query(
             "INSERT INTO stock_bill_executions \
-             (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount,idempotency_key,executed_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+             (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount,idempotency_key,executed_at,stage) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
         )
         .bind(StockFlowId::new().as_uuid())
         .bind(tenant_id.as_uuid())
@@ -847,6 +1130,7 @@ async fn execute_special(
         .bind(line.cost_amount.unwrap_or(Money4::ZERO).to_decimal())
         .bind(&command.idempotency_key)
         .bind(occurred_at)
+        .bind(ship_stage)
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
@@ -856,7 +1140,9 @@ async fn execute_special(
         return Ok(bill.clone());
     }
 
-    bill.status = if bill.all_lines_executed() {
+    bill.status = if in_transit {
+        StockBillStatus::Executing
+    } else if bill.all_lines_executed() {
         StockBillStatus::Closed
     } else {
         StockBillStatus::Executing
@@ -888,11 +1174,13 @@ fn special_entry(
     bill_type: StockBillType,
     occurred_at: DateTime<Utc>,
     line: &StockBillDetail,
-    command: &ExecuteStockBill,
+    command_key: &str,
     warehouse_id: WarehouseId,
     direction: LedgerDirection,
     quantity: Qty4,
     unit_cost: Price6,
+    stage: &str,
+    release_expired: bool,
 ) -> LedgerEntry {
     LedgerEntry {
         tenant_id,
@@ -901,25 +1189,36 @@ fn special_entry(
         batch_no: line.batch_no.clone(),
         expire_date: line.expire_date,
         direction,
-        movement_type: bill_type.as_str().into(),
+        movement_type: stage_movement(stage, bill_type),
         quantity,
         unit_cost,
         cost_override: (bill_type == StockBillType::ReturnOut && direction == LedgerDirection::Out)
             .then_some(unit_cost),
         allow_negative_stock: false,
+        expired_release: release_expired,
         released_reserved_quantity: Qty4::ZERO,
         reference_type: "stock_bill".into(),
         reference_id: bill_id.to_string(),
         bill_id: Some(bill_id),
         bill_detail_id: Some(line.id),
         source_line_key: format!(
-            "{}:{}:{}",
+            "{}:{}:{}:{}",
             line.id,
-            command.idempotency_key,
+            command_key,
+            stage,
             direction.as_str()
         ),
-        request_key: command.idempotency_key.clone(),
+        request_key: command_key.into(),
         occurred_at,
+    }
+}
+
+/// Movement type recorded for each execution stage. In-transit ship/receive
+/// keep the bill type; the write-off of an unreceived difference is explicit.
+fn stage_movement(stage: &str, bill_type: StockBillType) -> String {
+    match stage {
+        "shortage" => "transfer_shortage".into(),
+        _ => bill_type.as_str().into(),
     }
 }
 
