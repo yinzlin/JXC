@@ -11,8 +11,8 @@ use jxc_application::{
 use jxc_contracts::*;
 use jxc_domain::*;
 use jxc_infrastructure::{
-    SqliteCatalogWriter, SqliteInventoryWriter, SqliteMasterDataWriter, SqliteMigrator,
-    SqlitePurchaseOrderWriter, SqliteRepositories, SqliteSalesOrderWriter,
+    SqliteCatalogWriter, SqliteGoodsRepository, SqliteInventoryWriter, SqliteMasterDataWriter,
+    SqliteMigrator, SqlitePurchaseOrderWriter, SqliteRepositories, SqliteSalesOrderWriter,
 };
 use rust_decimal::Decimal;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -1345,6 +1345,44 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
             .is_err()
     );
 
+    // Legacy orders now post through the v2 batch ledger, which requires an
+    // explicit product→SKU binding created on the v2 goods/sku tables.
+    let goods_repo = SqliteGoodsRepository::new(pool.clone());
+    let goods = Goods::new(
+        tenant_id,
+        "G-COLA",
+        "可乐",
+        None,
+        "瓶",
+        None,
+        GoodsFlags {
+            track_inventory: true,
+            ..GoodsFlags::default()
+        },
+    )
+    .unwrap();
+    goods_repo.create_goods(&goods).await.unwrap();
+    let bound_sku = Sku::new(
+        tenant_id,
+        goods.id,
+        "SKU-COLA-BASE",
+        "瓶",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    goods_repo.create_sku(&bound_sku).await.unwrap();
+    goods_repo
+        .bind_product_sku(
+            tenant_id,
+            ProductId::from_uuid(product.id),
+            bound_sku.id,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+
     let purchase_request = CreatePurchaseOrderRequest {
         supplier_id: partner.id,
         warehouse_id: warehouse.id,
@@ -1546,23 +1584,7 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
         )
         .await
         .unwrap();
-    assert_eq!(movements.total, 4);
-    let receipt = movements
-        .items
-        .iter()
-        .find(|movement| movement.movement_type == "purchase_receipt")
-        .unwrap();
-    assert_eq!(receipt.quantity, Decimal::from(12));
-    assert_eq!(receipt.input_quantity, Decimal::from(1));
-    assert_eq!(receipt.unit_factor, Decimal::from(12));
-    let shipment = movements
-        .items
-        .iter()
-        .find(|movement| movement.movement_type == "sales_shipment")
-        .unwrap();
-    assert_eq!(shipment.quantity, Decimal::from(12));
-    assert_eq!(shipment.input_quantity, Decimal::new(5, 1));
-    assert_eq!(shipment.unit_factor, Decimal::from(24));
+    assert_eq!(movements.total, 2, "收货/发货不再写旧 stock_movements");
     let legacy_adjustment = movements
         .items
         .iter()
@@ -1570,6 +1592,38 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
         .unwrap();
     assert_eq!(legacy_adjustment.quantity, Decimal::from(1));
     assert_eq!(legacy_adjustment.unit_factor, Decimal::ONE);
+
+    // The v2 batch ledger now carries the legacy receipt and shipment,
+    // each linked back to its unified bill.
+    let flow_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_flows \
+         WHERE tenant_id=?1 AND sku_id=?2 AND bill_id IS NOT NULL",
+    )
+    .bind(tenant_id.to_string())
+    .bind(bound_sku.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(flow_count, 2);
+    let stock_qty: i64 =
+        sqlx::query_scalar("SELECT qty FROM stocks WHERE tenant_id=?1 AND sku_id=?2")
+            .bind(tenant_id.to_string())
+            .bind(bound_sku.id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stock_qty, 0, "入库 12 基准单位后出库 12 基准单位");
+    let bill_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_bills \
+         WHERE tenant_id=?1 AND legacy_order_id IN (?2,?3)",
+    )
+    .bind(tenant_id.to_string())
+    .bind(purchase_order.id.to_string())
+    .bind(sales_order.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bill_count, 2);
 
     let legacy_order = purchase
         .create(

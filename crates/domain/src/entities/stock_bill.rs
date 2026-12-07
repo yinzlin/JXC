@@ -301,6 +301,9 @@ pub struct StockBill {
     pub transit_warehouse_id: Option<WarehouseId>,
     pub status: StockBillStatus,
     pub source_bill_id: Option<StockBillId>,
+    /// Legacy purchase/sales order UUID retained during the compatibility
+    /// switch; distinct from `source_bill_id`, which references a v2 bill.
+    pub legacy_order_id: Option<uuid::Uuid>,
     pub source_doc_no: Option<String>,
     pub remark: Option<String>,
     pub reason: Option<String>,
@@ -353,6 +356,7 @@ impl StockBill {
             transit_warehouse_id: None,
             status: StockBillStatus::Draft,
             source_bill_id: None,
+            legacy_order_id: None,
             source_doc_no: None,
             remark: None,
             reason: None,

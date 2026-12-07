@@ -1051,3 +1051,208 @@ fn returns_require_source_and_respect_returnable_quantity() {
         Some("2.5000")
     );
 }
+
+#[test]
+fn legacy_orders_post_through_v2_ledger_and_trace_unified_bills() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "LEG-A");
+    let (_, sku) = create_sku(&server, &admin);
+
+    let product: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "legacy-product-create",
+        json!({ "sku": "LEG-P1", "name": "旧流程商品", "unit": "个" }),
+    );
+    server.write::<jxc_contracts::ProductSkuBindingDto>(
+        &admin,
+        Method::POST,
+        "/api/v2/product-sku-bindings",
+        "legacy-bind-1",
+        json!({ "product_id": product.id, "sku_id": sku }),
+    );
+    let supplier: jxc_contracts::PartnerDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/partners",
+        "legacy-supplier",
+        json!({
+            "kind": "supplier", "code": "LEG-SUP", "name": "旧流程供应商",
+            "contact_name": null, "phone": null
+        }),
+    );
+    let order: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/purchase-orders",
+        "legacy-po-create",
+        json!({
+            "supplier_id": supplier.id,
+            "warehouse_id": warehouse,
+            "lines": [{ "product_id": product.id, "quantity": "10", "unit_price": "2.5" }]
+        }),
+    );
+    let order: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/submit", order.id),
+        "legacy-po-submit",
+        json!({}),
+    );
+    assert_eq!(order.status, "submitted");
+
+    let receive_body = json!({ "lines": [{ "line_id": order.lines[0].id, "quantity": "4" }] });
+    let received: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/receive", order.id),
+        "legacy-recv-1",
+        receive_body.clone(),
+    );
+    assert_eq!(received.status, "partially_received");
+    let received: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/receive", order.id),
+        "legacy-recv-2",
+        json!({ "lines": [{ "line_id": order.lines[0].id, "quantity": "6" }] }),
+    );
+    assert_eq!(received.status, "completed");
+
+    // The v2 batch ledger now owns the legacy receipt quantities and costs.
+    let balances: Vec<jxc_contracts::StockBalanceV2Dto> =
+        decode(server.get_response(&admin, &format!("/api/v2/stocks?sku_id={sku}")));
+    assert_eq!(balances.len(), 1);
+    assert_eq!(balances[0].quantity, "10.0000");
+    assert_eq!(balances[0].total_amount, "25.0000");
+
+    // One unified bill per legacy order, accumulating both receipts.
+    let page: jxc_contracts::Page<jxc_contracts::StockBillListItemDto> =
+        decode(server.get_response(
+            &admin,
+            &format!("/api/stock-bills?legacy_order_id={}", order.id),
+        ));
+    assert_eq!(page.total, 1);
+    let item = &page.items[0];
+    assert_eq!(item.bill_type, "purchase_in");
+    assert_eq!(item.status, "closed");
+    assert_eq!(item.detail_count, 1);
+    assert_eq!(item.total_cost_amount, "25.0000");
+    assert_eq!(item.source_doc_no.as_deref(), Some(order.order_no.as_str()));
+    let bill: StockBillDto =
+        decode(server.get_response(&admin, &format!("/api/stock-bills/{}", item.id)));
+    assert_eq!(bill.legacy_order_id, Some(order.id));
+    assert_eq!(bill.details[0].executed_quantity, "10.0000");
+
+    // Replaying the first receipt must not add flows or change the bill.
+    let replay: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/receive", order.id),
+        "legacy-recv-1",
+        receive_body,
+    );
+    assert_eq!(replay.id, order.id);
+    let flows: Vec<jxc_contracts::StockFlowV2Dto> =
+        decode(server.get_response(&admin, &format!("/api/v2/stock-flows?sku_id={sku}")));
+    assert_eq!(flows.len(), 2, "重放收货不得新增库存流水");
+
+    // A legacy product without a SKU binding fails safely with 400.
+    let unbound: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "legacy-product-unbound",
+        json!({ "sku": "LEG-P2", "name": "未绑定商品", "unit": "个" }),
+    );
+    let unbound_order: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/purchase-orders",
+        "legacy-po-unbound-create",
+        json!({
+            "supplier_id": supplier.id,
+            "warehouse_id": warehouse,
+            "lines": [{ "product_id": unbound.id, "quantity": "1", "unit_price": "1" }]
+        }),
+    );
+    server.write::<jxc_contracts::PurchaseOrderDto>(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/submit", unbound_order.id),
+        "legacy-po-unbound-submit",
+        json!({}),
+    );
+    let unbound_receive = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/receive", unbound_order.id),
+        "legacy-po-unbound-receive",
+        json!({ "lines": [{ "line_id": unbound_order.lines[0].id, "quantity": "1" }] }),
+    );
+    assert_eq!(unbound_receive.status(), StatusCode::BAD_REQUEST);
+
+    // Legacy sales shipment also routes through the v2 ledger.
+    let customer: jxc_contracts::PartnerDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/partners",
+        "legacy-customer",
+        json!({
+            "kind": "customer", "code": "LEG-CUS", "name": "旧流程客户",
+            "contact_name": null, "phone": null
+        }),
+    );
+    let sales: jxc_contracts::SalesOrderDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/sales-orders",
+        "legacy-so-create",
+        json!({
+            "customer_id": customer.id,
+            "warehouse_id": warehouse,
+            "lines": [{ "product_id": product.id, "quantity": "10", "unit_price": "4" }]
+        }),
+    );
+    let sales: jxc_contracts::SalesOrderDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/sales-orders/{}/submit", sales.id),
+        "legacy-so-submit",
+        json!({}),
+    );
+    let shipped: jxc_contracts::SalesOrderDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/sales-orders/{}/ship", sales.id),
+        "legacy-so-ship-1",
+        json!({ "lines": [{ "line_id": sales.lines[0].id, "quantity": "3" }] }),
+    );
+    assert_eq!(shipped.status, "partially_shipped");
+    let balances: Vec<jxc_contracts::StockBalanceV2Dto> =
+        decode(server.get_response(&admin, &format!("/api/v2/stocks?sku_id={sku}")));
+    assert_eq!(balances[0].quantity, "7.0000");
+    let page: jxc_contracts::Page<jxc_contracts::StockBillListItemDto> =
+        decode(server.get_response(
+            &admin,
+            &format!("/api/stock-bills?legacy_order_id={}", sales.id),
+        ));
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].bill_type, "sale_out");
+    assert_eq!(page.items[0].status, "executing");
+    let sale_bill: StockBillDto =
+        decode(server.get_response(&admin, &format!("/api/stock-bills/{}", page.items[0].id)));
+    assert_eq!(sale_bill.details[0].executed_quantity, "3.0000");
+
+    // CSV export reuses the same permission-filtered list.
+    let export = server.get_response(&admin, "/api/stock-bills/export");
+    assert!(export.status().is_success());
+    let csv = export.text().unwrap();
+    assert!(csv.contains("purchase_in"));
+    assert!(csv.contains("sale_out"));
+    assert!(csv.contains(&order.order_no));
+    assert!(csv.contains(&sales.order_no));
+}

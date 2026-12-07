@@ -1,12 +1,13 @@
 #![cfg(feature = "sqlite")]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
-use sqlx::{Row, SqlitePool};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 
 use jxc_application::{
-    AppError, ExecuteStockBill, LedgerDirection, LedgerEntry, StockBillRepository,
+    AppError, ExecuteStockBill, LedgerDirection, LedgerEntry, StockBillFilter, StockBillListItem,
+    StockBillRepository,
 };
 use jxc_domain::*;
 
@@ -382,6 +383,145 @@ impl StockBillRepository for SqliteStockBillRepository {
         }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(bill)
+    }
+
+    async fn list(
+        &self,
+        tenant_id: TenantId,
+        readable_warehouse_ids: &BTreeSet<WarehouseId>,
+        filter: StockBillFilter,
+        pagination: Pagination,
+    ) -> Result<Page<StockBillListItem>, AppError> {
+        if readable_warehouse_ids.is_empty() {
+            return Ok(Page {
+                items: Vec::new(),
+                total: 0,
+            });
+        }
+        let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM stock_bills b WHERE ");
+        push_filters(&mut count, tenant_id, readable_warehouse_ids, &filter);
+        let total: i64 = count
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(InfraError::from)?;
+
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "SELECT b.*, \
+               (SELECT COUNT(*) FROM stock_bill_details d \
+                WHERE d.tenant_id=b.tenant_id AND d.bill_id=b.id) AS detail_count, \
+               COALESCE((SELECT SUM(d.amount) FROM stock_bill_details d \
+                WHERE d.tenant_id=b.tenant_id AND d.bill_id=b.id),0) AS total_amount, \
+               COALESCE((SELECT SUM(d.cost_amount) FROM stock_bill_details d \
+                WHERE d.tenant_id=b.tenant_id AND d.bill_id=b.id),0) AS total_cost_amount \
+             FROM stock_bills b WHERE ",
+        );
+        push_filters(&mut query, tenant_id, readable_warehouse_ids, &filter);
+        query
+            .push(" ORDER BY b.bill_date DESC,b.id DESC LIMIT ")
+            .push_bind(pagination.limit)
+            .push(" OFFSET ")
+            .push_bind(pagination.offset);
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(InfraError::from)?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let id: String = row.try_get("id").map_err(InfraError::from)?;
+            let id = StockBillId::from_uuid(
+                id.parse()
+                    .map_err(|_| AppError::infrastructure("单据 ID 无效"))?,
+            );
+            let details = sqlx::query(
+                "SELECT * FROM stock_bill_details WHERE tenant_id=?1 AND bill_id=?2 ORDER BY line_no",
+            )
+            .bind(tenant_id.to_string())
+            .bind(id.to_string())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(InfraError::from)?;
+            let details = details
+                .iter()
+                .map(map_detail)
+                .collect::<Result<Vec<_>, _>>()?;
+            let bill = map_bill(row, details)?;
+            items.push(StockBillListItem {
+                bill,
+                detail_count: row.try_get("detail_count").map_err(InfraError::from)?,
+                total_amount: Money4::from_raw(
+                    row.try_get("total_amount").map_err(InfraError::from)?,
+                ),
+                total_cost_amount: Money4::from_raw(
+                    row.try_get("total_cost_amount").map_err(InfraError::from)?,
+                ),
+            });
+        }
+        Ok(Page { items, total })
+    }
+}
+
+fn push_filters(
+    query: &mut QueryBuilder<Sqlite>,
+    tenant_id: TenantId,
+    readable_warehouse_ids: &BTreeSet<WarehouseId>,
+    filter: &StockBillFilter,
+) {
+    query.push("b.tenant_id=").push_bind(tenant_id.to_string());
+    query.push(" AND (b.warehouse_id IS NULL OR b.warehouse_id IN (");
+    let mut separated = query.separated(", ");
+    for id in readable_warehouse_ids {
+        separated.push_bind(id.to_string());
+    }
+    separated.push_unseparated("))");
+    query.push(" AND (b.target_warehouse_id IS NULL OR b.target_warehouse_id IN (");
+    let mut separated = query.separated(", ");
+    for id in readable_warehouse_ids {
+        separated.push_bind(id.to_string());
+    }
+    separated.push_unseparated("))");
+    if let Some(bill_type) = filter.bill_type {
+        query
+            .push(" AND b.bill_type=")
+            .push_bind(bill_type.as_str());
+    }
+    if let Some(status) = filter.status {
+        query.push(" AND b.status=").push_bind(status.as_str());
+    }
+    if let Some(warehouse_id) = filter.warehouse_id {
+        query
+            .push(" AND (b.warehouse_id=")
+            .push_bind(warehouse_id.to_string())
+            .push(" OR b.target_warehouse_id=")
+            .push_bind(warehouse_id.to_string())
+            .push(")");
+    }
+    if let Some(sku_id) = filter.sku_id {
+        query
+            .push(" AND EXISTS (SELECT 1 FROM stock_bill_details fd WHERE fd.tenant_id=b.tenant_id AND fd.bill_id=b.id AND fd.sku_id=")
+            .push_bind(sku_id.to_string())
+            .push(")");
+    }
+    if let Some(order_id) = filter.legacy_order_id {
+        query
+            .push(" AND b.legacy_order_id=")
+            .push_bind(order_id.to_string());
+    }
+    if let Some(source_doc_no) = &filter.source_doc_no {
+        query
+            .push(" AND b.source_doc_no=")
+            .push_bind(source_doc_no.clone());
+    }
+    if let Some(from) = filter.date_from {
+        query
+            .push(" AND b.bill_date>=")
+            .push_bind(support::timestamp(from));
+    }
+    if let Some(to) = filter.date_to {
+        query
+            .push(" AND b.bill_date<")
+            .push_bind(support::timestamp(to));
     }
 }
 
@@ -957,6 +1097,7 @@ fn map_bill(
         transit_warehouse_id: opt_uuid(row, "transit_warehouse_id")?.map(Into::into),
         status,
         source_bill_id: opt_uuid(row, "source_bill_id")?.map(Into::into),
+        legacy_order_id: opt_uuid(row, "legacy_order_id")?,
         source_doc_no: support::optional_text(row, "source_doc_no")?,
         remark: support::optional_text(row, "remark")?,
         reason: support::optional_text(row, "reason")?,

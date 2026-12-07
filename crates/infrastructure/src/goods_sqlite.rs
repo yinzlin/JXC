@@ -313,6 +313,81 @@ impl GoodsRepository for SqliteGoodsRepository {
             })
             .collect()
     }
+
+    async fn bind_product_sku(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        sku_id: SkuId,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ProductSkuBinding, DomainError> {
+        let product_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM products WHERE tenant_id=?1 AND id=?2)",
+        )
+        .bind(tenant_id.to_string())
+        .bind(product_id.to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|error| DomainError::from(InfraError::from(error)))?;
+        if !product_exists {
+            return Err(DomainError::not_found("旧商品不存在"));
+        }
+        let sku_goods: Option<String> =
+            sqlx::query_scalar("SELECT goods_id FROM skus WHERE tenant_id=?1 AND id=?2")
+                .bind(tenant_id.to_string())
+                .bind(sku_id.to_string())
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|error| DomainError::from(InfraError::from(error)))?;
+        let Some(_) = sku_goods else {
+            return Err(DomainError::not_found("SKU 不存在"));
+        };
+        // The legacy product and v2 goods are separate identities. Explicit
+        // existence checks above preserve that bridge without inferring equality.
+        sqlx::query(
+            "INSERT INTO product_sku_bindings (tenant_id,product_id,sku_id,created_at) \
+             VALUES (?1,?2,?3,?4) \
+             ON CONFLICT(tenant_id,product_id) DO UPDATE SET \
+               sku_id=excluded.sku_id,created_at=excluded.created_at",
+        )
+        .bind(tenant_id.to_string())
+        .bind(product_id.to_string())
+        .bind(sku_id.to_string())
+        .bind(support::timestamp(created_at))
+        .execute(&self.pool)
+        .await
+        .map_err(map_write_error)?;
+        Ok(ProductSkuBinding {
+            tenant_id,
+            product_id,
+            sku_id,
+            created_at,
+        })
+    }
+
+    async fn list_product_sku_bindings(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<ProductSkuBinding>, DomainError> {
+        let rows = sqlx::query(
+            "SELECT product_id,sku_id,created_at FROM product_sku_bindings \
+             WHERE tenant_id=?1 ORDER BY product_id",
+        )
+        .bind(tenant_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| DomainError::from(InfraError::from(error)))?;
+        rows.iter()
+            .map(|row| {
+                Ok(ProductSkuBinding {
+                    tenant_id,
+                    product_id: parse_id(&support::text(row, "product_id")?)?,
+                    sku_id: parse_id(&support::text(row, "sku_id")?)?,
+                    created_at: support::datetime(row, "created_at")?,
+                })
+            })
+            .collect()
+    }
 }
 
 fn map_goods(row: &sqlx::sqlite::SqliteRow) -> Result<Goods, DomainError> {

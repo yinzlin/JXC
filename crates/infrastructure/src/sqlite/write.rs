@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use rust_decimal::Decimal;
-use sqlx::{AssertSqlSafe, SqliteConnection, SqlitePool};
+use rust_decimal::{Decimal, prelude::RoundingStrategy};
+use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use jxc_application::{
@@ -680,16 +680,30 @@ impl PurchaseOrderWritePort for SqlitePurchaseOrderWriter {
                     .ok_or_else(|| AppError::from(DomainError::not_found("采购单明细不存在")))?;
                 let stock_quantity =
                     StockQuantity::new(parse_decimal(&line.quantity)?, order_line.unit_snapshot())?;
-                apply_stock_delta(
+                let line_amount = order_line
+                    .unit_price
+                    .checked_mul(stock_quantity.input_quantity)
+                    .ok_or_else(|| AppError::validation("收货金额超出范围"))?;
+                let base_unit_price = line_amount
+                    .checked_div(stock_quantity.base_quantity)
+                    .ok_or_else(|| AppError::validation("基本单位价格超出范围"))?
+                    .round_dp_with_strategy(6, RoundingStrategy::MidpointAwayFromZero);
+                post_legacy_order_line(
                     &mut tx,
                     tenant_id,
                     *warehouse_id,
                     line.product_id,
-                    stock_quantity,
-                    MovementType::PurchaseReceipt,
-                    "purchase_order",
-                    &order_id.to_string(),
-                    None,
+                    base_unit_price,
+                    stock_quantity.base_quantity,
+                    LegacyOrderPosting {
+                        kind: LegacyOrderKind::Purchase,
+                        order_id: order_id.as_uuid(),
+                        order_no: &order.order_no,
+                        order_line_id: &order_line.id.to_string(),
+                        request_key: idempotency_key,
+                        line_id: line.line_id.as_deref(),
+                        planned_base_quantity: order_line.base_quantity,
+                    },
                 )
                 .await?;
             }
@@ -935,16 +949,30 @@ impl SalesOrderWritePort for SqliteSalesOrderWriter {
                     .ok_or_else(|| AppError::from(DomainError::not_found("销售单明细不存在")))?;
                 let stock_quantity =
                     StockQuantity::new(parse_decimal(&line.quantity)?, order_line.unit_snapshot())?;
-                apply_stock_delta(
+                let line_amount = order_line
+                    .unit_price
+                    .checked_mul(stock_quantity.input_quantity)
+                    .ok_or_else(|| AppError::validation("发货金额超出范围"))?;
+                let base_unit_price = line_amount
+                    .checked_div(stock_quantity.base_quantity)
+                    .ok_or_else(|| AppError::validation("基本单位价格超出范围"))?
+                    .round_dp_with_strategy(6, RoundingStrategy::MidpointAwayFromZero);
+                post_legacy_order_line(
                     &mut tx,
                     tenant_id,
                     *warehouse_id,
                     line.product_id,
-                    stock_quantity,
-                    MovementType::SalesShipment,
-                    "sales_order",
-                    &order_id.to_string(),
-                    None,
+                    base_unit_price,
+                    stock_quantity.base_quantity,
+                    LegacyOrderPosting {
+                        kind: LegacyOrderKind::Sales,
+                        order_id: order_id.as_uuid(),
+                        order_no: &order.order_no,
+                        order_line_id: &order_line.id.to_string(),
+                        request_key: idempotency_key,
+                        line_id: line.line_id.as_deref(),
+                        planned_base_quantity: order_line.base_quantity,
+                    },
                 )
                 .await?;
             }
@@ -1082,6 +1110,230 @@ pub(crate) async fn begin_immediate(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+enum LegacyOrderKind {
+    Purchase,
+    Sales,
+}
+
+struct LegacyOrderPosting<'a> {
+    kind: LegacyOrderKind,
+    order_id: uuid::Uuid,
+    order_no: &'a str,
+    order_line_id: &'a str,
+    request_key: &'a str,
+    line_id: Option<&'a str>,
+    /// Planned base quantity of the legacy order line; the unified detail
+    /// keeps this as its bill quantity so partial receipts accumulate.
+    planned_base_quantity: Decimal,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn post_legacy_order_line(
+    tx: &mut SqliteConnection,
+    tenant_id: TenantId,
+    warehouse_id: WarehouseId,
+    product_id: ProductId,
+    transaction_price: Decimal,
+    base_quantity: Decimal,
+    context: LegacyOrderPosting<'_>,
+) -> Result<(), AppError> {
+    use jxc_application::{LedgerDirection, LedgerEntry};
+    use jxc_domain::{Price6, Qty4};
+
+    let sku_id: Option<String> = sqlx::query_scalar(
+        "SELECT sku_id FROM product_sku_bindings WHERE tenant_id=?1 AND product_id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(product_id.to_string())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    let sku_id = sku_id.ok_or_else(|| {
+        AppError::validation(format!(
+            "旧商品 {product_id} 尚未绑定默认 SKU，不能切换到新库存账本"
+        ))
+    })?;
+    let sku_uuid = Uuid::parse_str(&sku_id)
+        .map_err(|_| AppError::infrastructure("product_sku_bindings 中存在无效 SKU ID"))?;
+    let quantity = Qty4::from_decimal(base_quantity)?;
+    let unit_price = Price6::from_decimal(transaction_price)?;
+    let now = Utc::now();
+    let direction = match context.kind {
+        LegacyOrderKind::Purchase => LedgerDirection::In,
+        LegacyOrderKind::Sales => LedgerDirection::Out,
+    };
+    let operation = match context.kind {
+        LegacyOrderKind::Purchase => "purchase_receipt",
+        LegacyOrderKind::Sales => "sales_shipment",
+    };
+    // Deterministic identities: one unified bill per legacy order and one
+    // stable detail per legacy order line, so repeated receipts of the same
+    // order accumulate executed quantity and cost on the same rows.
+    let bill_id = Uuid::new_v5(&context.order_id, b"legacy-bill");
+    let detail_id = Uuid::new_v5(
+        &context.order_id,
+        format!("legacy-detail:{}", context.order_line_id).as_bytes(),
+    );
+    let source_line_key = format!(
+        "{}:{}:{}",
+        context.order_line_id,
+        context.request_key,
+        context.line_id.unwrap_or("")
+    );
+    let entry = LedgerEntry {
+        tenant_id,
+        warehouse_id,
+        sku_id: SkuId::from_uuid(sku_uuid),
+        batch_no: String::new(),
+        expire_date: None,
+        direction,
+        movement_type: operation.into(),
+        quantity,
+        unit_cost: unit_price,
+        cost_override: None,
+        allow_negative_stock: false,
+        released_reserved_quantity: Qty4::ZERO,
+        reference_type: match context.kind {
+            LegacyOrderKind::Purchase => "legacy_purchase_order".into(),
+            LegacyOrderKind::Sales => "legacy_sales_order".into(),
+        },
+        reference_id: context.order_id.to_string(),
+        bill_id: Some(StockBillId::from_uuid(bill_id)),
+        bill_detail_id: Some(StockBillDetailId::from_uuid(detail_id)),
+        source_line_key,
+        request_key: context.request_key.into(),
+        occurred_at: now,
+    };
+    let posted = super::super::ledger_sqlite::post_in_transaction(tx, &entry).await?;
+    if posted.replayed {
+        return Ok(());
+    }
+
+    let (bill_type, direction_text) = match context.kind {
+        LegacyOrderKind::Purchase => ("purchase_in", "in"),
+        LegacyOrderKind::Sales => ("sale_out", "out"),
+    };
+    sqlx::query(
+        "INSERT INTO stock_bills \
+         (id,tenant_id,bill_type,bill_no,bill_date,warehouse_id,status,source_doc_no, \
+          legacy_order_id,version,created_at,updated_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,'executing',?7,?8,0,?9,?9) \
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(bill_id.to_string())
+    .bind(tenant_id.to_string())
+    .bind(bill_type)
+    .bind(format!("LEG-{}", context.order_no))
+    .bind(timestamp(now))
+    .bind(warehouse_id.to_string())
+    .bind(context.order_no)
+    .bind(context.order_id.to_string())
+    .bind(timestamp(now))
+    .execute(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    let planned = Qty4::from_decimal(context.planned_base_quantity)?;
+    let planned_amount = Money4::from_qty_and_price(planned, unit_price)?;
+    let line_no: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(line_no),0)+1 FROM stock_bill_details \
+         WHERE tenant_id=?1 AND bill_id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(bill_id.to_string())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    sqlx::query(
+        "INSERT INTO stock_bill_details \
+         (id,tenant_id,bill_id,line_no,sku_id,batch_no,qty,executed_qty,unit_price,amount, \
+          cost_price,cost_amount,source_detail_id) \
+         VALUES (?1,?2,?3,?4,?5,'',?6,0,?7,?8,NULL,NULL,NULL) \
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(detail_id.to_string())
+    .bind(tenant_id.to_string())
+    .bind(bill_id.to_string())
+    .bind(line_no)
+    .bind(sku_id)
+    .bind(planned.raw())
+    .bind(unit_price.raw())
+    .bind(planned_amount.raw())
+    .execute(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    let current = sqlx::query(
+        "SELECT executed_qty,COALESCE(cost_amount,0) AS cost_amount \
+         FROM stock_bill_details WHERE tenant_id=?1 AND id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(detail_id.to_string())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    let executed = current
+        .try_get::<i64, _>("executed_qty")
+        .map_err(InfraError::from)?;
+    let cost_total = current
+        .try_get::<i64, _>("cost_amount")
+        .map_err(InfraError::from)?;
+    let new_executed = executed
+        .checked_add(quantity.raw())
+        .ok_or_else(|| AppError::validation("累计执行数量超出定点数范围"))?;
+    let new_cost = cost_total
+        .checked_add(posted.cost_amount.raw())
+        .ok_or_else(|| AppError::validation("累计成本金额超出定点数范围"))?;
+    let cost_price =
+        Price6::from_amount_and_qty(Money4::from_raw(new_cost), Qty4::from_raw(new_executed))?;
+    // Rounding of per-receipt base conversions can slightly exceed the stored
+    // planned quantity; widen qty so the executed_qty<=qty check still holds.
+    sqlx::query(
+        "UPDATE stock_bill_details SET executed_qty=?3,cost_amount=?4,cost_price=?5, \
+           qty=CASE WHEN ?3>qty THEN ?3 ELSE qty END \
+         WHERE tenant_id=?1 AND id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(detail_id.to_string())
+    .bind(new_executed)
+    .bind(new_cost)
+    .bind(cost_price.raw())
+    .execute(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    sqlx::query(
+        "INSERT INTO stock_bill_executions \
+         (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount,idempotency_key,executed_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) \
+         ON CONFLICT(tenant_id,idempotency_key,bill_detail_id) DO NOTHING",
+    )
+    .bind(StockFlowId::new().to_string())
+    .bind(tenant_id.to_string())
+    .bind(bill_id.to_string())
+    .bind(detail_id.to_string())
+    .bind(direction_text)
+    .bind(quantity.raw())
+    .bind(posted.cost_amount.raw())
+    .bind(format!("legacy:{}:{}", context.request_key, context.order_line_id))
+    .bind(timestamp(now))
+    .execute(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    sqlx::query(
+        "UPDATE stock_bills SET version=version+1,updated_at=?3,status= \
+           CASE WHEN NOT EXISTS (SELECT 1 FROM stock_bill_details \
+             WHERE tenant_id=?1 AND bill_id=?2 AND executed_qty<qty) \
+           THEN 'closed' ELSE 'executing' END \
+         WHERE tenant_id=?1 AND id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(bill_id.to_string())
+    .bind(timestamp(now))
+    .execute(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    Ok(())
+}
+
 async fn apply_stock_delta(
     tx: &mut SqliteConnection,
     tenant_id: TenantId,

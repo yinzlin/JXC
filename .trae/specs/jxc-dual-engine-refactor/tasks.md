@@ -127,7 +127,7 @@
   - `StockReservationService` + SQLite/PG 仓储 + `/api/v2/stock-reservations` 列表/详情/事件/创建/释放/消耗接口完成；创建与变更均校验仓库写权限，列表和详情按可读仓库集合过滤。
   - 消耗与库存出库、移动平均成本、预占扣减在同一事务提交；释放只增加可用量，不产生数量流水。共享记账入口新增 `released_reserved_quantity`，并校验其不超过本次出库量。
   - `reservation_v2` 与 `reservation_pg_v2` 均验证：10 件入库、6 件预占、释放 2 件、分两次消耗 4 件后数量 6、预占 0、金额 15.0000、成本出库 10.0000，重放不重复生成流水，事件表禁止 UPDATE/DELETE。
-  - 尚未完成：采购/销售旧流程切换、库存重算服务、预占与来源订单/发货单的自动绑定、部分暂估拆分；因此 Task 6/8 均未整体完成。
+  - 尚未完成：库存重算服务、预占与来源订单/发货单的自动绑定、部分暂估拆分（采购/销售旧流程切换已随 Task 7 完成）；因此 Task 6/8 均未整体完成。
 
 ## Task 7: 统一库存单据模型、状态机与采购销售闭环
 - **Status**: `in_progress`
@@ -165,7 +165,13 @@
   - 新增 HTTP 场景通过：10 件库存调拨 4 件后源/目标各 6/4，盘点实盘 5 产生 1 件盘亏，报损 1 后源仓余 4；缺少原因在提交时返回 400。销售出库 6 后可退 6，退 2 成本 5.0000，再退 5（超过剩余 4）执行返回 400；采购退 1 按原成本 2.5000；缺少来源在提交时返回 400。
   - 计价扩展：`LedgerEntry.cost_override` 与 `MovingAverageCosting::issue_at_source_cost` 支持指定来源成本，避免采购退货被当前移动均价替代；新增领域测试验证非末笔来源成本出库。
   - 验证：`cargo test -p jxc-domain --lib` 33 passed；`stock_bill_http_sqlite` 4 passed（销售、采购、调拨/盘点/报损、退货）；SQLite ledger/reservation/stock_bill/schema 测试通过；PG 0029 迁移及 ledger/stock_bill ignored 测试通过；`cargo check --workspace` 通过。
-  - 尚未完成：采购/销售旧流程迁移、来源订单与统一单据的自动关联、单据列表/导出及 Web 页面；TR-7.4 未评分。在途调拨、部分到货/在途差异、盘点冻结策略、效期拦截与放行属于 Task 9，仍未完成。因此 Task 7 仍不能整体标记 completed。
+  - 旧流程切换：SQLite 与 PG 的旧采购收货/销售发货已改为只写新批次库存台账（stocks/stock_flows/stock_cost_flows），不再调用旧 `apply_stock_delta` 写 `stock_balances`/`stock_movements`；手工库存调整仍走旧路径。旧订单行价格按 `金额/基准数量` 折算基本单位成本（6 位定点，半值远离零舍入），禁止 f64。
+  - 来源订单自动关联：0030 双端迁移新增 `stock_bills.legacy_order_id`（含索引）与 `product_sku_bindings(tenant_id,product_id,sku_id)`（PK 租户+商品、SKU 租户内唯一、双外键）。旧订单经显式商品→SKU 绑定过账；用 UUIDv5 确定性映射"一张旧订单=一张统一单据（LEG-订单号）、一条订单行=一条固定单据明细"，分批收货/发货在同一明细累计 executed_qty/cost_amount/cost_price，全部收清自动 closed；库存/成本流水回填 bill_id/bill_detail_id。
+  - 绑定 API：`POST/GET /api/v2/product-sku-bindings`（SQLite/PG 双端仓储实现，要求主数据写权限，重复绑定覆盖并保留 SKU 唯一约束）。
+  - 单据列表与导出：`GET /api/stock-bills` 支持类型/状态/仓库/SKU/legacy_order_id/来源单号/日期范围过滤与分页；`GET /api/stock-bills/export` 输出 UTF-8 BOM CSV，复用同一 SQL 层可读仓库过滤（源仓与目标仓均须在授权集合内），无分页参数、无授权返回空；CSV 单元格做引号转义与公式前缀防护。
+  - 验证：新增 HTTP 场景 `legacy_orders_post_through_v2_ledger_and_trace_unified_bills` 通过——10 件分 4+6 收货后新账本数量 10.0000/金额 25.0000，统一单据 closed 且 legacy_order_id/source_doc_no 可追溯，重放首键不新增流水（flows=2）；未绑定 SKU 的旧商品收货返回 400；销售发货 3 后余 7.0000，生成 sale_out 单据 executing；CSV 导出包含两类单据行。`catalog`/`postgres` 基础设施测试改为断言旧 movements 仅剩手工调整并核对新台账流水与单据数。
+  - 验证命令：`cargo test -p jxc-domain --lib` 33 passed；`cargo test -p jxc-infrastructure --no-default-features --features sqlite` 全绿；`stock_bill_http_sqlite` 5 passed；PG `postgres`/`ledger_pg_v2`/`stock_bill_pg_v2`/`reservation_pg_v2` ignored 测试在 `jxc_v2_infra_test` 全部通过；`cargo check --workspace` 通过。
+  - 尚未完成：Web 页面（单据列表/详情/录入，TR-7.4 未评分）；在途调拨、部分到货/在途差异、盘点冻结策略、效期拦截与放行属于 Task 9，仍未完成。因此 Task 7 仍不能整体标记 completed。
 
 ## Task 8: 实现按仓移动加权平均与期初建账
 - **Status**: `pending`

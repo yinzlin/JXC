@@ -10,10 +10,13 @@ use jxc_application::{
     SalesService,
 };
 use jxc_contracts::*;
-use jxc_domain::{Page, Pagination, PartnerKind, Product, ProductId, Role, TenantId};
+use jxc_domain::{
+    Goods, GoodsFlags, GoodsRepository, Page, Pagination, PartnerKind, Product, ProductId, Rate6,
+    Role, Sku, TenantId,
+};
 use jxc_infrastructure::{
-    PgCatalogWriter, PgInventoryWriter, PgMasterDataWriter, PgPurchaseOrderWriter, PgRepositories,
-    PgSalesOrderWriter,
+    PgCatalogWriter, PgGoodsRepository, PgInventoryWriter, PgMasterDataWriter,
+    PgPurchaseOrderWriter, PgRepositories, PgSalesOrderWriter,
 };
 use rust_decimal::Decimal;
 use sqlx::PgPool;
@@ -510,6 +513,44 @@ async fn postgres_idempotency_replay_matrix_preserves_entities_and_side_effects(
         .await
         .unwrap();
 
+    // Legacy orders post through the v2 batch ledger; bind the product to a
+    // v2 SKU first, mirroring the SQLite catalog acceptance.
+    let goods_repo = PgGoodsRepository::new(pool.clone());
+    let goods = Goods::new(
+        tenant_id,
+        "G-REPLAY",
+        "幂等商品",
+        None,
+        "件",
+        None,
+        GoodsFlags {
+            track_inventory: true,
+            ..GoodsFlags::default()
+        },
+    )
+    .unwrap();
+    goods_repo.create_goods(&goods).await.unwrap();
+    let bound_sku = Sku::new(
+        tenant_id,
+        goods.id,
+        "SKU-REPLAY-BASE",
+        "件",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    goods_repo.create_sku(&bound_sku).await.unwrap();
+    goods_repo
+        .bind_product_sku(
+            tenant_id,
+            ProductId::from_uuid(product.id),
+            bound_sku.id,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+
     let purchase_request = CreatePurchaseOrderRequest {
         supplier_id: partner.id,
         warehouse_id: warehouse.id,
@@ -620,6 +661,29 @@ async fn postgres_idempotency_replay_matrix_preserves_entities_and_side_effects(
     assert_eq!(shipped.lines[0].shipped_quantity, Decimal::from(1));
     assert_eq!(shipped_replay.lines[0].shipped_quantity, Decimal::from(1));
 
+    // The v2 ledger carries the legacy receipt/shipment with bill traceability.
+    let flow_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_flows \
+         WHERE tenant_id=$1 AND sku_id=$2 AND bill_id IS NOT NULL",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(bound_sku.id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(flow_count, 2);
+    let bill_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_bills \
+         WHERE tenant_id=$1 AND legacy_order_id IN ($2,$3)",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(purchase_order.id)
+    .bind(sales_order.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bill_count, 2);
+
     let adjustment_request = AdjustStockRequest {
         warehouse_id: warehouse.id,
         product_id: product.id,
@@ -697,7 +761,9 @@ async fn postgres_idempotency_replay_matrix_preserves_entities_and_side_effects(
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(movement_count, 3);
+    // Only the manual adjustment still writes the legacy stock_movements;
+    // the receipt/shipment live in the v2 ledger asserted above.
+    assert_eq!(movement_count, 1);
     let purchase_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM purchase_orders WHERE tenant_id=$1")
             .bind(tenant_id.as_uuid())

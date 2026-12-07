@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use jxc_contracts::{
-    CreateGoodsRequest, CreateSkuRequest, CreateUnitRequest, GoodsDto, GoodsFlagsDto, SkuDto,
-    UnitDto,
+    BindProductSkuRequest, CreateGoodsRequest, CreateSkuRequest, CreateUnitRequest, GoodsDto,
+    GoodsFlagsDto, ProductSkuBindingDto, SkuDto, UnitDto,
 };
 use jxc_domain::{GoodsRepository, UnitRepository, *};
 
@@ -125,6 +125,37 @@ impl GoodsService {
             .map(|unit| unit_dto(&unit))
             .collect())
     }
+
+    pub async fn bind_product_sku(
+        &self,
+        actor: ActorContext,
+        request: BindProductSkuRequest,
+    ) -> Result<ProductSkuBindingDto, AppError> {
+        require_master_data_write(actor.role)?;
+        let binding = self
+            .goods
+            .bind_product_sku(
+                actor.tenant_id,
+                request.product_id.into(),
+                request.sku_id.into(),
+                chrono::Utc::now(),
+            )
+            .await?;
+        Ok(binding_dto(binding))
+    }
+
+    pub async fn list_product_sku_bindings(
+        &self,
+        actor: ActorContext,
+    ) -> Result<Vec<ProductSkuBindingDto>, AppError> {
+        Ok(self
+            .goods
+            .list_product_sku_bindings(actor.tenant_id)
+            .await?
+            .into_iter()
+            .map(binding_dto)
+            .collect())
+    }
 }
 
 fn require_master_data_write(role: Role) -> Result<(), AppError> {
@@ -181,5 +212,13 @@ fn unit_dto(unit: &Unit) -> UnitDto {
         code: unit.code.clone(),
         name: unit.name.clone(),
         active: unit.active,
+    }
+}
+
+fn binding_dto(binding: ProductSkuBinding) -> ProductSkuBindingDto {
+    ProductSkuBindingDto {
+        product_id: binding.product_id.as_uuid(),
+        sku_id: binding.sku_id.as_uuid(),
+        created_at: binding.created_at,
     }
 }

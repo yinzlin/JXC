@@ -51,10 +51,50 @@ pub struct StockBillDto {
     pub warehouse_id: Option<Uuid>,
     pub target_warehouse_id: Option<Uuid>,
     pub source_bill_id: Option<Uuid>,
+    pub legacy_order_id: Option<Uuid>,
+    pub source_doc_no: Option<String>,
     pub reason: Option<String>,
     pub responsible_employee_id: Option<Uuid>,
     pub version: i64,
     pub details: Vec<StockBillDetailDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StockBillListQuery {
+    pub bill_type: Option<String>,
+    pub status: Option<String>,
+    pub warehouse_id: Option<String>,
+    pub sku_id: Option<String>,
+    pub legacy_order_id: Option<String>,
+    pub source_doc_no: Option<String>,
+    /// Inclusive calendar date in UTC, formatted as YYYY-MM-DD.
+    pub date_from: Option<String>,
+    /// Inclusive calendar date in UTC, formatted as YYYY-MM-DD.
+    pub date_to: Option<String>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StockBillListItemDto {
+    pub id: Uuid,
+    pub bill_type: String,
+    pub bill_no: String,
+    pub status: String,
+    pub bill_date: chrono::DateTime<chrono::Utc>,
+    pub warehouse_id: Option<Uuid>,
+    pub target_warehouse_id: Option<Uuid>,
+    pub source_bill_id: Option<Uuid>,
+    pub legacy_order_id: Option<Uuid>,
+    pub source_doc_no: Option<String>,
+    pub reason: Option<String>,
+    pub responsible_employee_id: Option<Uuid>,
+    pub version: i64,
+    pub detail_count: i64,
+    pub total_amount: String,
+    pub total_cost_amount: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -46,6 +46,10 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/v2/goods/{id}", get(get_goods))
         .route("/v2/skus", get(list_skus).post(create_sku))
         .route("/v2/units", get(list_units).post(create_unit))
+        .route(
+            "/v2/product-sku-bindings",
+            get(list_product_sku_bindings).post(bind_product_sku),
+        )
         .route("/products", get(list_products).post(create_product))
         .route(
             "/products/{id}",
@@ -180,7 +184,11 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/inventory/balances", get(list_stock_balances))
         .route("/inventory/movements", get(list_stock_movements))
         .route("/inventory/adjustments", post(adjust_stock))
-        .route("/stock-bills", post(create_stock_bill))
+        .route(
+            "/stock-bills",
+            get(list_stock_bills).post(create_stock_bill),
+        )
+        .route("/stock-bills/export", get(export_stock_bills))
         .route("/stock-bills/{id}", get(get_stock_bill))
         .route("/stock-bills/{id}/submit", post(submit_stock_bill))
         .route("/stock-bills/{id}/approve", post(approve_stock_bill))

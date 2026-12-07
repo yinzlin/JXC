@@ -1,13 +1,15 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
+use chrono::{NaiveDate, TimeZone, Utc};
 use jxc_contracts::{
-    CreateStockBillRequest, ExecuteStockBillRequest, StockBillDetailDto, StockBillDto,
+    CreateStockBillRequest, ExecuteStockBillRequest, Page, StockBillDetailDto, StockBillDto,
+    StockBillListItemDto, StockBillListQuery,
 };
 use jxc_domain::*;
 
 use crate::{
     ActorContext, AppError, DocumentNumberGenerator, ExecuteStockBill, ExecuteStockBillLine,
-    StockBillRepository,
+    StockBillFilter, StockBillRepository, pagination,
 };
 
 pub struct StockBillService {
@@ -284,11 +286,156 @@ impl StockBillService {
         Ok(stock_bill_dto(&bill))
     }
 
+    pub async fn list(
+        &self,
+        actor: ActorContext,
+        query: StockBillListQuery,
+        page: bool,
+    ) -> Result<Page<StockBillListItemDto>, AppError> {
+        let pagination = if page {
+            pagination(query.limit, query.offset)?
+        } else {
+            if query.limit.is_some() || query.offset.is_some() {
+                return Err(AppError::validation("导出不接受分页参数"));
+            }
+            Pagination {
+                limit: i64::MAX,
+                offset: 0,
+            }
+        };
+        let filter = self.list_filter(query)?;
+        let access = self
+            .warehouses
+            .effective_access(actor.tenant_id, actor.user_id, actor.role)
+            .await?;
+        let readable: BTreeSet<_> = access
+            .into_iter()
+            .filter(|item| item.effective_read())
+            .map(|item| item.warehouse_id)
+            .collect();
+        if let Some(warehouse_id) = filter.warehouse_id
+            && !readable.contains(&warehouse_id)
+        {
+            return Err(AppError::Forbidden);
+        }
+        if readable.is_empty() {
+            return Ok(Page::new(
+                Vec::new(),
+                0,
+                pagination.limit,
+                pagination.offset,
+            ));
+        }
+        let result = self
+            .repository
+            .list(actor.tenant_id, &readable, filter, pagination)
+            .await?;
+        let items = result
+            .items
+            .iter()
+            .map(|item| stock_bill_list_item_dto(item))
+            .collect();
+        Ok(Page::new(
+            items,
+            result.total,
+            pagination.limit,
+            pagination.offset,
+        ))
+    }
+
+    fn list_filter(&self, query: StockBillListQuery) -> Result<StockBillFilter, AppError> {
+        let bill_type = query
+            .bill_type
+            .as_deref()
+            .map(StockBillType::parse)
+            .transpose()?;
+        let status = query
+            .status
+            .as_deref()
+            .map(|value| {
+                StockBillStatus::parse(value)
+                    .ok_or_else(|| AppError::validation(format!("未知库存单据状态: {value}")))
+            })
+            .transpose()?;
+        let parse_id = |value: Option<String>, label: &str| {
+            value
+                .map(|value| {
+                    value
+                        .parse::<uuid::Uuid>()
+                        .map_err(|_| AppError::validation(format!("{label} ID 格式无效")))
+                })
+                .transpose()
+        };
+        let date_from = query
+            .date_from
+            .as_deref()
+            .map(parse_date_start)
+            .transpose()?;
+        let date_to = query.date_to.as_deref().map(parse_date_end).transpose()?;
+        if let (Some(from), Some(to)) = (date_from, date_to)
+            && from > to
+        {
+            return Err(AppError::validation("开始日期不能晚于结束日期"));
+        }
+        Ok(StockBillFilter {
+            bill_type,
+            status,
+            warehouse_id: parse_id(query.warehouse_id, "仓库")?.map(Into::into),
+            sku_id: parse_id(query.sku_id, "SKU")?.map(Into::into),
+            legacy_order_id: parse_id(query.legacy_order_id, "来源订单")?,
+            source_doc_no: query
+                .source_doc_no
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            date_from,
+            date_to,
+        })
+    }
+
     async fn load(&self, tenant_id: TenantId, id: StockBillId) -> Result<StockBill, AppError> {
         self.repository
             .find(tenant_id, id)
             .await?
             .ok_or_else(|| AppError::from(DomainError::not_found("库存单据不存在")))
+    }
+}
+
+fn parse_date_start(value: &str) -> Result<chrono::DateTime<Utc>, AppError> {
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| AppError::validation("date_from 必须为 YYYY-MM-DD"))?;
+    Ok(Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).expect("valid midnight")))
+}
+
+fn parse_date_end(value: &str) -> Result<chrono::DateTime<Utc>, AppError> {
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .map_err(|_| AppError::validation("date_to 必须为 YYYY-MM-DD"))?;
+    let next = date
+        .succ_opt()
+        .ok_or_else(|| AppError::validation("date_to 超出支持范围"))?;
+    Ok(Utc.from_utc_datetime(&next.and_hms_opt(0, 0, 0).expect("valid midnight")))
+}
+
+fn stock_bill_list_item_dto(item: &crate::StockBillListItem) -> StockBillListItemDto {
+    let bill = &item.bill;
+    StockBillListItemDto {
+        id: bill.id.as_uuid(),
+        bill_type: bill.bill_type.as_str().into(),
+        bill_no: bill.bill_no.clone(),
+        status: bill.status.as_str().into(),
+        bill_date: bill.bill_date,
+        warehouse_id: bill.warehouse_id.map(|id| id.as_uuid()),
+        target_warehouse_id: bill.target_warehouse_id.map(|id| id.as_uuid()),
+        source_bill_id: bill.source_bill_id.map(|id| id.as_uuid()),
+        legacy_order_id: bill.legacy_order_id,
+        source_doc_no: bill.source_doc_no.clone(),
+        reason: bill.reason.clone(),
+        responsible_employee_id: bill.responsible_employee_id.map(|id| id.as_uuid()),
+        version: bill.version,
+        detail_count: item.detail_count,
+        total_amount: item.total_amount.to_string(),
+        total_cost_amount: item.total_cost_amount.to_string(),
+        created_at: bill.created_at,
+        updated_at: bill.updated_at,
     }
 }
 
@@ -301,6 +448,8 @@ pub fn stock_bill_dto(bill: &StockBill) -> StockBillDto {
         warehouse_id: bill.warehouse_id.map(|id| id.as_uuid()),
         target_warehouse_id: bill.target_warehouse_id.map(|id| id.as_uuid()),
         source_bill_id: bill.source_bill_id.map(|id| id.as_uuid()),
+        legacy_order_id: bill.legacy_order_id,
+        source_doc_no: bill.source_doc_no.clone(),
         reason: bill.reason.clone(),
         responsible_employee_id: bill.responsible_employee_id.map(|id| id.as_uuid()),
         version: bill.version,

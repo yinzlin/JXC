@@ -1,6 +1,11 @@
-use async_trait::async_trait;
+use std::collections::BTreeSet;
 
-use jxc_domain::{StockBill, StockBillId, TenantId};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+
+use jxc_domain::{
+    Page, SkuId, StockBill, StockBillId, StockBillStatus, StockBillType, TenantId, WarehouseId,
+};
 
 use crate::AppError;
 
@@ -22,6 +27,33 @@ pub trait StockBillRepository: Send + Sync {
         tenant_id: TenantId,
         command: ExecuteStockBill,
     ) -> Result<StockBill, AppError>;
+    async fn list(
+        &self,
+        tenant_id: TenantId,
+        readable_warehouse_ids: &BTreeSet<WarehouseId>,
+        filter: StockBillFilter,
+        pagination: jxc_domain::Pagination,
+    ) -> Result<Page<StockBillListItem>, AppError>;
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StockBillFilter {
+    pub bill_type: Option<StockBillType>,
+    pub status: Option<StockBillStatus>,
+    pub warehouse_id: Option<WarehouseId>,
+    pub sku_id: Option<SkuId>,
+    pub legacy_order_id: Option<uuid::Uuid>,
+    pub source_doc_no: Option<String>,
+    pub date_from: Option<DateTime<Utc>>,
+    pub date_to: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StockBillListItem {
+    pub bill: StockBill,
+    pub detail_count: i64,
+    pub total_amount: jxc_domain::Money4,
+    pub total_cost_amount: jxc_domain::Money4,
 }
 
 #[derive(Debug, Clone)]

@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 
 use crate::{
-    ExternalMappingId, Goods, GoodsId, Sku, SkuId, SkuUnit, TenantId, UnitId, WarehouseId,
-    WarehouseScopeId,
+    ExternalMappingId, Goods, GoodsId, ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId,
+    WarehouseId, WarehouseScopeId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +57,26 @@ pub trait GoodsRepository: Send + Sync {
         tenant_id: TenantId,
         sku_id: SkuId,
     ) -> Result<Vec<SkuUnit>, crate::DomainError>;
+
+    async fn bind_product_sku(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        sku_id: SkuId,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ProductSkuBinding, crate::DomainError>;
+    async fn list_product_sku_bindings(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<ProductSkuBinding>, crate::DomainError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProductSkuBinding {
+    pub tenant_id: TenantId,
+    pub product_id: ProductId,
+    pub sku_id: SkuId,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[async_trait]

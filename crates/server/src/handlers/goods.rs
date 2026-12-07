@@ -74,6 +74,22 @@ pub async fn list_units(
     ok(state.goods.list_units(context.actor).await?)
 }
 
+pub async fn bind_product_sku(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    IdempotencyKey(_key): IdempotencyKey,
+    Json(request): Json<BindProductSkuRequest>,
+) -> Result<Json<ApiResponse<ProductSkuBindingDto>>, ApiErrorResponse> {
+    ok(state.goods.bind_product_sku(context.actor, request).await?)
+}
+
+pub async fn list_product_sku_bindings(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Result<Json<ApiResponse<Vec<ProductSkuBindingDto>>>, ApiErrorResponse> {
+    ok(state.goods.list_product_sku_bindings(context.actor).await?)
+}
+
 fn parse_uuid(value: &str, label: &str) -> Result<uuid::Uuid, ApiErrorResponse> {
     value.parse().map_err(|_| {
         ApiErrorResponse::from(jxc_application::AppError::validation(format!(

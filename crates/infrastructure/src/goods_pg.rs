@@ -327,6 +327,79 @@ impl GoodsRepository for PgGoodsRepository {
             })
             .collect()
     }
+
+    async fn bind_product_sku(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        sku_id: SkuId,
+        created_at: DateTime<Utc>,
+    ) -> Result<ProductSkuBinding, DomainError> {
+        let product_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM products WHERE tenant_id=$1 AND id=$2)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(product_id.as_uuid())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        if !product_exists {
+            return Err(DomainError::not_found("旧商品不存在"));
+        }
+        let sku_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM skus WHERE tenant_id=$1 AND id=$2)")
+                .bind(tenant_id.as_uuid())
+                .bind(sku_id.as_uuid())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
+        if !sku_exists {
+            return Err(DomainError::not_found("SKU 不存在"));
+        }
+        sqlx::query(
+            "INSERT INTO product_sku_bindings (tenant_id,product_id,sku_id,created_at) \
+             VALUES ($1,$2,$3,$4) \
+             ON CONFLICT(tenant_id,product_id) DO UPDATE SET \
+               sku_id=EXCLUDED.sku_id,created_at=EXCLUDED.created_at",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(product_id.as_uuid())
+        .bind(sku_id.as_uuid())
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(ProductSkuBinding {
+            tenant_id,
+            product_id,
+            sku_id,
+            created_at,
+        })
+    }
+
+    async fn list_product_sku_bindings(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<Vec<ProductSkuBinding>, DomainError> {
+        let rows = sqlx::query(
+            "SELECT product_id,sku_id,created_at FROM product_sku_bindings \
+             WHERE tenant_id=$1 ORDER BY product_id",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        rows.iter()
+            .map(|row| {
+                Ok(ProductSkuBinding {
+                    tenant_id,
+                    product_id: read_uuid(row, "product_id")?.into(),
+                    sku_id: read_uuid(row, "sku_id")?.into(),
+                    created_at: read_datetime(row, "created_at")?,
+                })
+            })
+            .collect()
+    }
 }
 
 fn map_goods(row: &PgRow) -> Result<Goods, DomainError> {
