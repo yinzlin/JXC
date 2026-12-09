@@ -16,10 +16,12 @@
 | `FRONTEND_ORIGIN` | `http://127.0.0.1:8080` | 唯一允许的 CORS Origin |
 | `COOKIE_SECURE` | false | 生产 HTTPS 必须 true |
 | `SESSION_TTL_HOURS` | 12 | Session 有效期 |
-| `BOOTSTRAP_ADMIN_PASSWORD` | `admin12345` | 仅空库初始化使用，生产必须覆盖 |
+| `BOOTSTRAP_ADMIN_PASSWORD` | 未设置时为 `admin12345` | 仅空库初始化使用；仓库开发 `.env` 另设本机开发密码，生产必须覆盖 |
 | `REDIS_URL` | 未设置 | 可选；为空使用进程内限流 |
 | `REDIS_MAX_CONNECTIONS` | 16 | Redis permit 并发上限 |
 | `RUST_LOG` | info | tracing 过滤级别 |
+
+仓库根目录 `.env` 是经确认公开的本机开发默认配置，不应包含生产密码或外部服务密钥；`.env.production` 等其他环境文件仍被忽略。生产环境应通过部署平台或系统环境变量注入敏感配置。
 
 多实例部署时，每个 API 的数据库连接池上限乘以副本数不能超过 PostgreSQL 可用连接数。
 

@@ -46,10 +46,8 @@
 ### 启动
 
 ```powershell
-Copy-Item .env.example .env
-# 修改 .env 中的 DATABASE_URL 和 BOOTSTRAP_ADMIN_PASSWORD
-$env:JXC_PROFILE='server'
-$env:DATABASE_URL='postgres://jxc:change-me@127.0.0.1:5432/jxc'
+# 仓库已附带可公开的本机开发 .env；按需修改 DATABASE_URL 和管理员初始化配置。
+# 仅在需要从模板重建时，先备份现有 .env，再执行 Copy-Item .env.example .env -Force
 $env:RUN_MIGRATIONS='true'
 cargo run -p jxc-server
 ```

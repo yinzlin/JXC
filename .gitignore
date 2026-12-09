@@ -3,7 +3,7 @@ target/
 /export/
 /wsl.localhost/
 /nohup.out
-.env
+# 根目录 .env 是经确认可公开的本机开发配置；其他环境文件仍忽略。
 .env.*
 !.env.example
 .dev-data/**/*.db
