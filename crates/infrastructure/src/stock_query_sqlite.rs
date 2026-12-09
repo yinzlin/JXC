@@ -8,6 +8,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use jxc_application::{AppError, StockLedgerQueryRepository};
 use jxc_contracts::{
     ExpiredReleaseAuditDto, ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto,
+    StockReconciliationReportDto,
 };
 use jxc_domain::*;
 
@@ -138,6 +139,23 @@ impl StockLedgerQueryRepository for SqliteStockQueryRepository {
             })
             .map(|result| result.map_err(AppError::from))
             .collect()
+    }
+
+    async fn reconcile_stocks(
+        &self,
+        tenant_id: TenantId,
+        warehouse_ids: &BTreeSet<WarehouseId>,
+        warehouse_id: Option<WarehouseId>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<StockReconciliationReportDto, AppError> {
+        crate::stock_reconciliation_sqlite::reconcile(
+            &self.pool,
+            tenant_id,
+            warehouse_ids,
+            warehouse_id,
+            now,
+        )
+        .await
     }
 
     async fn list_expired_release_audits(

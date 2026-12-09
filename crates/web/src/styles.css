@@ -501,6 +501,8 @@ td small { display: block; margin-top: 4px; color: var(--muted); }
 
 /* 系统参数：配置键中文主标签 + 英文键副标签 */
 .setting-key-sub { display: block; font-size: 11px; font-weight: 400; margin-top: 2px; }
+.recon-counts { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-bottom: 16px; }
+.recon-counts button { margin-left: auto; }
 .audit-filter { margin: 4px 0 14px; }
 .audit-filter label { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .audit-filter select { min-width: 190px; }

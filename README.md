@@ -66,7 +66,7 @@ dx serve --platform web --package jxc-web
 
 ### Windows 本机开发与发布批处理
 
-Windows 本机开发调试和正式运维优先使用 `scripts` 目录下的 `.cmd` 批处理。开发实例固定使用 3100 端口和 `E:\JXC\.dev-data\jxc-dev.db`，正式实例使用 3000 端口和 `C:\JXC\jxc.db`，两者不会互相覆盖。
+Windows 本机开发调试和正式运维优先使用 `scripts` 目录下的 `.cmd` 批处理。开发实例默认使用 3100 端口和 `E:\JXC\.dev-data\jxc-v2-dev.db`，首次启动会自动建库并执行 v2 迁移；可通过环境变量 `JXC_DEV_DB` 指向其他 v2 SQLite 库。旧版 `jxc-dev.db` 不会自动升级或修改。正式实例使用 3000 端口和 `C:\JXC\jxc.db`，两者不会互相覆盖。
 
 | 命令 | 用途 |
 | --- | --- |

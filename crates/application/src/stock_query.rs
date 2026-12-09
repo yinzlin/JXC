@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use jxc_contracts::{
     ExpiredReleaseAuditDto, ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto,
+    StockReconciliationReportDto,
 };
 use jxc_domain::*;
 
@@ -48,6 +49,15 @@ pub trait StockLedgerQueryRepository: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<Page<ExpiredReleaseAuditDto>, AppError>;
+
+    /// Read-only quantity/cost/flow reconciliation for readable warehouses.
+    async fn reconcile_stocks(
+        &self,
+        tenant_id: TenantId,
+        warehouse_ids: &BTreeSet<WarehouseId>,
+        warehouse_id: Option<WarehouseId>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<StockReconciliationReportDto, AppError>;
 }
 
 pub struct StockQueryService {
@@ -166,6 +176,38 @@ impl StockQueryService {
         }
         self.repository
             .list_expired_release_audits(actor.tenant_id, &scope, warehouse_id, limit, offset)
+            .await
+    }
+
+    pub async fn reconcile(
+        &self,
+        actor: ActorContext,
+        warehouse_id: Option<WarehouseId>,
+    ) -> Result<StockReconciliationReportDto, AppError> {
+        let scope = self.scope(&actor).await?.unwrap_or_default();
+        if let Some(warehouse_id) = warehouse_id
+            && !scope.contains(&warehouse_id)
+        {
+            return Err(AppError::Forbidden);
+        }
+        if scope.is_empty() {
+            return Ok(StockReconciliationReportDto {
+                balanced: true,
+                stocks_scanned: 0,
+                flows_scanned: 0,
+                cost_flows_scanned: 0,
+                issues_total: 0,
+                quantity_issues: 0,
+                cost_issues: 0,
+                flow_balance_issues: 0,
+                orphan_flow_issues: 0,
+                issues: Vec::new(),
+                truncated: false,
+                scanned_at: chrono::Utc::now(),
+            });
+        }
+        self.repository
+            .reconcile_stocks(actor.tenant_id, &scope, warehouse_id, chrono::Utc::now())
             .await
     }
 }

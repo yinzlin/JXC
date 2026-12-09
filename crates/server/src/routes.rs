@@ -218,6 +218,7 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/v2/expiry-alerts/{id}/read", post(mark_expiry_alert_read))
         .route("/v2/expiry-alerts/{id}/handle", post(handle_expiry_alert))
         .route("/v2/stocks", get(list_stock_balances_v2))
+        .route("/v2/stocks/reconciliation", get(reconcile_stocks_v2))
         .route("/v2/stocks/expiring", get(list_expiring_stocks_v2))
         .route(
             "/v2/stocks/expired-release-audits",

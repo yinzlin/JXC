@@ -75,6 +75,23 @@ pub async fn list_expired_release_audits(
     ))
 }
 
+pub async fn reconcile_stocks_v2(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<StockLedgerQuery>,
+) -> Result<Json<ApiResponse<StockReconciliationReportDto>>, ApiErrorResponse> {
+    let warehouse_id = query
+        .warehouse_id
+        .as_deref()
+        .map(parse_uuid)
+        .transpose()?
+        .map(jxc_domain::WarehouseId::from);
+    ok(state
+        .stock_query
+        .reconcile(context.actor, warehouse_id)
+        .await?)
+}
+
 pub async fn list_expiring_stocks_v2(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,

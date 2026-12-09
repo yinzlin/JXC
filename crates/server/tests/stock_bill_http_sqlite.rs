@@ -2341,6 +2341,64 @@ fn concurrent_receipts_cannot_over_receive_the_same_transit_balance() {
 }
 
 #[test]
+fn stock_reconciliation_is_scoped_and_read_only() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let tenant_id = login.user.tenant_id;
+    let warehouse = create_warehouse(&server, &admin, "RECON-HTTP");
+    let other = create_warehouse(&server, &admin, "RECON-OTHER");
+    let (_, sku) = create_sku(&server, &admin);
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "recon-http-receipt-create",
+        stock_bill_body(warehouse, sku, "3"),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "recon-http-receipt");
+
+    let report: jxc_contracts::StockReconciliationReportDto =
+        decode(server.get_response(&admin, "/api/v2/stocks/reconciliation"));
+    assert!(report.balanced, "{:?}", report.issues);
+    assert_eq!(report.stocks_scanned, 1);
+    assert_eq!(report.flows_scanned, 1);
+    assert_eq!(report.cost_flows_scanned, 1);
+
+    let filtered: jxc_contracts::StockReconciliationReportDto = decode(server.get_response(
+        &admin,
+        &format!("/api/v2/stocks/reconciliation?warehouse_id={other}"),
+    ));
+    assert!(filtered.balanced);
+    assert_eq!(filtered.stocks_scanned, 0);
+
+    create_scoped_user(
+        &server,
+        tenant_id,
+        "recon-no-scope",
+        "sales",
+        &[(warehouse, false, false)],
+    );
+    let viewer = server.client();
+    server.login(&viewer, "recon-no-scope");
+    let hidden: jxc_contracts::StockReconciliationReportDto =
+        decode(server.get_response(&viewer, "/api/v2/stocks/reconciliation"));
+    assert!(hidden.balanced);
+    assert_eq!(hidden.stocks_scanned, 0);
+    let forbidden = server.get_response(
+        &viewer,
+        &format!("/api/v2/stocks/reconciliation?warehouse_id={warehouse}"),
+    );
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // The report must not repair or mutate anything.
+    let again: jxc_contracts::StockReconciliationReportDto =
+        decode(server.get_response(&admin, "/api/v2/stocks/reconciliation"));
+    assert_eq!(again.stocks_scanned, report.stocks_scanned);
+    assert_eq!(again.flows_scanned, report.flows_scanned);
+}
+
+#[test]
 fn expiry_query_covers_today_and_keeps_unexpired_and_zero_stock_out() {
     let server = TestServer::start();
     let admin = server.client();

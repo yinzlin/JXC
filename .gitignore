@@ -6,6 +6,9 @@ target/
 .env
 .env.*
 !.env.example
+.dev-data/*.db
+.dev-data/*.db-shm
+.dev-data/*.db-wal
 *.log
 .DS_Store
 Thumbs.db

@@ -69,7 +69,7 @@
 | 批处理 | 参数 | 行为 |
 | --- | --- | --- |
 | `dev-build.cmd` | 无 | 停止 3100 旧服务，先 release 构建 Dioxus，再以 `sqlite,embedded-web` 构建开发后端 |
-| `dev-start.cmd` | 无 | 使用 `E:\JXC\.dev-data\jxc-dev.db` 启动 `127.0.0.1:3100`；数据库不存在时拒绝自动建库 |
+| `dev-start.cmd` | 无；可用 `JXC_DEV_DB` 覆盖数据库路径 | 默认使用 `E:\JXC\.dev-data\jxc-v2-dev.db` 启动 `127.0.0.1:3100`；不存在时自动建库并执行 v2 迁移，旧版数据库仍会被代际守卫拒绝 |
 | `dev-stop.cmd` | 无 | 只停止 3100 端口上的 `jxc-server.exe` |
 | `release-package.cmd` | `[版本号] [输出目录]` | 调用 `package-windows-single.ps1`；默认使用时间戳版本和系统 Caddy |
 | `prod-backup.cmd` | `[安装目录]` | 在线备份数据库、复制当前 exe，并生成备份 SHA-256 文本清单 |

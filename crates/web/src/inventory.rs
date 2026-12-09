@@ -10,6 +10,7 @@ enum InventoryTab {
     Balances,
     Movements,
     Expiring,
+    Reconciliation,
     ReleaseAudits,
 }
 
@@ -21,6 +22,7 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
     let mut movements = use_signal(Vec::<StockMovementDto>::new);
     let mut expiring = use_signal(Vec::<ExpiringStockV2Dto>::new);
     let mut release_audits = use_signal(Vec::<ExpiredReleaseAuditDto>::new);
+    let mut reconciliation = use_signal(|| None::<StockReconciliationReportDto>);
     let mut audit_total = use_signal(|| 0_i64);
     let mut audit_warehouse = use_signal(String::new);
     let mut skus = use_signal(Vec::<SkuDto>::new);
@@ -81,6 +83,12 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
                     skus.set(items);
                 }
             }
+            if active_tab == InventoryTab::Reconciliation {
+                match api.reconcile_stocks(None).await {
+                    Ok(report) => reconciliation.set(Some(report)),
+                    Err(message) => error.set(Some(message)),
+                }
+            }
             if active_tab == InventoryTab::ReleaseAudits {
                 match api
                     .expired_release_audits(audit_warehouse_id, 20, offset)
@@ -122,6 +130,7 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
             button { class: if tab() == InventoryTab::Balances { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::Balances); offset.set(0); }, "库存余额" }
             button { class: if tab() == InventoryTab::Movements { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::Movements); offset.set(0); }, "库存台账" }
             button { class: if tab() == InventoryTab::Expiring { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::Expiring); offset.set(0); }, "效期预警" }
+            button { class: if tab() == InventoryTab::Reconciliation { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::Reconciliation); offset.set(0); }, "库存对账" }
             button { class: if tab() == InventoryTab::ReleaseAudits { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::ReleaseAudits); offset.set(0); }, "放行审计" }
         }
         if let Some(message) = error() { div { class: "alert error", "{message}" } }
@@ -197,6 +206,16 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
                 }
                 if expiring().is_empty() { div { class: "empty", "未来 30 天内没有临期或已过期批次。" } }
             }
+        } else if tab() == InventoryTab::Reconciliation {
+            if let Some(report) = reconciliation() {
+                ReconciliationPanel {
+                    report,
+                    warehouses: warehouses(),
+                    on_refresh: move |_| revision.set(revision() + 1),
+                }
+            } else {
+                div { class: "empty", "尚未完成对账。" }
+            }
         } else {
             div { class: "toolbar audit-filter",
                 label { "仓库范围",
@@ -245,6 +264,80 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
             }
             Pagination { total: audit_total(), offset: offset(), limit: 20, on_change: move |value| offset.set(value) }
         }
+    }
+}
+
+#[component]
+fn ReconciliationPanel(
+    report: StockReconciliationReportDto,
+    warehouses: Vec<WarehouseDto>,
+    on_refresh: EventHandler<()>,
+) -> Element {
+    let headline = if report.balanced {
+        "对账通过：库存数量、金额与流水一致。".to_string()
+    } else {
+        format!(
+            "发现 {} 项差异，请按下列定位核查；系统不会自动改账。",
+            report.issues_total
+        )
+    };
+    rsx! {
+        div { class: if report.balanced { "alert success" } else { "alert error" },
+            strong { "{headline}" }
+            span { class: "muted", " 本检查只读，不修改库存、流水或成本；差异需通过审批后的调整/冲销处理。" }
+        }
+        div { class: "alert-summary-grid",
+            div { class: "summary-card", strong { "{report.stocks_scanned}" }, span { "库存行" } }
+            div { class: "summary-card", strong { "{report.flows_scanned}" }, span { "数量流水" } }
+            div { class: "summary-card", strong { "{report.cost_flows_scanned}" }, span { "未冲销成本流水" } }
+        }
+        div { class: "recon-counts",
+            span { class: "tag", "数量差异 {report.quantity_issues}" }
+            span { class: "tag amber", "金额差异 {report.cost_issues}" }
+            span { class: "tag red", "流水余额 {report.flow_balance_issues}" }
+            span { class: "tag red", "孤儿流水 {report.orphan_flow_issues}" }
+            button { class: "ghost", onclick: move |_| on_refresh.call(()), "重新对账" }
+        }
+        if report.truncated {
+            div { class: "alert error", "差异超过 200 条，当前仅显示前 200 条；请按仓库或 SKU 缩小范围后重试。" }
+        }
+        div { class: "table-wrap",
+            table {
+                thead { tr { th { "类型" } th { "商品 / 批次" } th { "仓库" } th { "期望" } th { "账面" } th { "差额（账面−期望）" } th { "来源 / 说明" } } }
+                tbody {
+                    for issue in report.issues.clone() {
+                        tr { key: "{issue.kind}-{issue.flow_id:?}-{issue.stock_id:?}",
+                            td { span { class: if issue.kind == "quantity_mismatch" { "tag amber" } else { "tag red" }, "{recon_issue_label(&issue.kind)}" } }
+                            td {
+                                strong { "{issue.sku_code}" }
+                                span { class: "muted setting-key-sub", "{issue.sku_name} · {batch_label(&issue.batch_no)}" }
+                            }
+                            td { {warehouse_name(&warehouses, issue.warehouse_id)} }
+                            td { "{issue.expected}" }
+                            td { "{issue.actual}" }
+                            td { strong { "{issue.difference}" } }
+                            td { class: "audit-reason",
+                                span { "{issue.message}" }
+                                if let (Some(kind), Some(id)) = (issue.reference_type, issue.reference_id) {
+                                    span { class: "muted setting-key-sub", "{kind} · {id}" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if report.issues.is_empty() { div { class: "empty", "未发现数量、金额或流水余额差异。" } }
+        }
+    }
+}
+
+fn recon_issue_label(kind: &str) -> &'static str {
+    match kind {
+        "quantity_mismatch" => "数量不一致",
+        "cost_mismatch" => "金额不一致",
+        "flow_balance_mismatch" => "流水余额异常",
+        "orphan_flow" => "孤儿流水",
+        _ => "未知差异",
     }
 }
 

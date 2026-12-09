@@ -14,6 +14,7 @@ mod scale;
 mod stock_bill_service;
 mod stock_bills;
 mod stock_query;
+mod stock_reconciliation;
 mod stock_reservations;
 
 pub use auth::*;
@@ -32,4 +33,5 @@ pub use scale::*;
 pub use stock_bill_service::*;
 pub use stock_bills::*;
 pub use stock_query::*;
+pub use stock_reconciliation::*;
 pub use stock_reservations::*;

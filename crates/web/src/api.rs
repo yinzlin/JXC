@@ -887,6 +887,17 @@ impl ApiClient {
         self.send(Method::GET, "/api/v2/skus", None, true).await
     }
 
+    pub async fn reconcile_stocks(
+        &self,
+        warehouse_id: Option<Uuid>,
+    ) -> Result<StockReconciliationReportDto, String> {
+        let path = match warehouse_id {
+            Some(id) => format!("/api/v2/stocks/reconciliation?warehouse_id={id}"),
+            None => "/api/v2/stocks/reconciliation".into(),
+        };
+        self.send(Method::GET, &path, None, true).await
+    }
+
     pub async fn expiring_stocks(&self, days: i64) -> Result<Vec<ExpiringStockV2Dto>, String> {
         self.send(
             Method::GET,

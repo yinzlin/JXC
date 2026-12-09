@@ -136,7 +136,7 @@ C:\JXC\backup-database.ps1 -InstallRoot C:\JXC
 .\scripts\prod-test-restore.cmd "C:\JXC\backups\manual-实际时间戳.db" "<对应sha256.txt中的值>"
 ```
 
-`prod-update.cmd` 默认使用安装目录 `C:\JXC`、局域网 IP `192.168.1.134` 和系统 Caddy，与当前机器配置一致；部署参数变化时按 `prod-update.cmd <发布包目录> [安装目录] [局域网IP] [Caddy路径]` 覆盖。更新前会自动备份数据库和当前程序，恢复演练只操作隔离副本。开发批处理固定使用 3100 端口和 `E:\JXC\.dev-data\jxc-dev.db`，不会更新 `C:\JXC` 的正式服务。
+`prod-update.cmd` 默认使用安装目录 `C:\JXC`、局域网 IP `192.168.1.134` 和系统 Caddy，与当前机器配置一致；部署参数变化时按 `prod-update.cmd <发布包目录> [安装目录] [局域网IP] [Caddy路径]` 覆盖。更新前会自动备份数据库和当前程序，恢复演练只操作隔离副本。开发批处理默认使用 3100 端口和 `E:\JXC\.dev-data\jxc-v2-dev.db`（可用 `JXC_DEV_DB` 覆盖），不会更新 `C:\JXC` 的正式服务；旧版 `jxc-dev.db` 不会被自动迁移或修改。
 
 ## 7. 巡检与故障处理
 

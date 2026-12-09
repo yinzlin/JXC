@@ -127,7 +127,9 @@
   - `StockReservationService` + SQLite/PG 仓储 + `/api/v2/stock-reservations` 列表/详情/事件/创建/释放/消耗接口完成；创建与变更均校验仓库写权限，列表和详情按可读仓库集合过滤。
   - 消耗与库存出库、移动平均成本、预占扣减在同一事务提交；释放只增加可用量，不产生数量流水。共享记账入口新增 `released_reserved_quantity`，并校验其不超过本次出库量。
   - `reservation_v2` 与 `reservation_pg_v2` 均验证：10 件入库、6 件预占、释放 2 件、分两次消耗 4 件后数量 6、预占 0、金额 15.0000、成本出库 10.0000，重放不重复生成流水，事件表禁止 UPDATE/DELETE。
-  - 尚未完成：库存重算服务、预占与来源订单/发货单的自动绑定、部分暂估拆分（采购/销售旧流程切换已随 Task 7 完成）；因此 Task 6/8 均未整体完成。
+  - 库存一致性对账（第七轮）：新增 `GET /api/v2/stocks/reconciliation?warehouse_id=` 与库存页“库存对账”标签。只读扫描可读仓库的 `stocks`、`stock_flows`、未冲销 `stock_cost_flows`，分别核对当前数量对流水净额、当前金额对成本净额、逐笔 `qty_after` 对按 `warehouse+sku+batch+occurred_at+id` 重算的累计余额，以及缺失库存批次的孤儿流水。返回扫描行数、四类问题计数、完整 `issues_total` 和最多 200 条定位明细（仓库/SKU/批次/stock_id/flow_id/来源单据/期望/账面/差额），超出标记 `truncated`。聚合在应用层以 i128 完成，不使用 f64 或 SQL `SUM`；报告不修改余额、流水或成本，也不提供绕过审批的一键改账。
+  - 对账验证：应用层 3 个固定样例覆盖正常账簿零误报、数量/金额/逐笔余额注入差异与来源定位、孤儿流水定位；SQLite 真实账簿先入库 10/出库 4 验证 clean，再仅篡改可变 `stocks.qty/total_amount`，准确报告 +1.0000/+2.0000 且流水余额问题为 0；PG ignored 场景在 disposable `jxc_v2_infra_test` 验证 NUMERIC 映射、clean 与同类差异。真实 HTTP 场景验证正常入库零差异、仓库过滤、无授权空报告、指定不可读仓 403 和重复扫描不改数据；`stock_bill_http_sqlite` 17/17、SQLite 基础设施全套通过；Web wasm 编译与既有 10 个前端测试通过。release 前端清理重建并嵌入 `sqlite,embedded-web` 服务端成功，独立临时库启动后空库对账返回 `balanced=true`、index/JS 200；本轮浏览器访客未就绪，未新增点击验收结论。
+  - 尚未完成：自动成本重算/修复服务（本轮仅只读对账，差异须后续通过审批调整或冲销处理）、预占与来源订单/发货单的自动绑定、部分暂估拆分（采购/销售旧流程切换已随 Task 7 完成）；因此 Task 6/8 均未整体完成。
 
 ## Task 7: 统一库存单据模型、状态机与采购销售闭环
 - **Status**: `in_progress`

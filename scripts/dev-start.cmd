@@ -4,17 +4,11 @@ setlocal EnableExtensions
 
 for %%I in ("%~dp0..") do set "ROOT=%%~fI"
 set "BINARY=%ROOT%\target\debug\jxc-server.exe"
-set "DEV_DB=%ROOT%\.dev-data\jxc-dev.db"
+if not defined JXC_DEV_DB set "JXC_DEV_DB=%ROOT%\.dev-data\jxc-v2-dev.db"
+set "DEV_DB=%JXC_DEV_DB%"
 
 if not exist "%BINARY%" (
     echo [错误] 未找到开发后端，请先运行 dev-build.cmd。
-    pause
-    exit /b 1
-)
-
-if not exist "%DEV_DB%" (
-    echo [错误] 未找到开发数据库：%DEV_DB%
-    echo 为避免误建空库，本脚本不会自动初始化数据库。
     pause
     exit /b 1
 )

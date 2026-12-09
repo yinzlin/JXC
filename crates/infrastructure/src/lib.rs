@@ -51,6 +51,10 @@ pub mod stock_query_pg;
 #[cfg(feature = "sqlite")]
 pub mod stock_query_sqlite;
 #[cfg(feature = "postgres")]
+pub mod stock_reconciliation_pg;
+#[cfg(feature = "sqlite")]
+pub mod stock_reconciliation_sqlite;
+#[cfg(feature = "postgres")]
 pub mod unit_pg;
 #[cfg(feature = "sqlite")]
 pub mod unit_sqlite;

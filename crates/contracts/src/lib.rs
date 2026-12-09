@@ -12,6 +12,7 @@ mod price_strategy;
 mod product_sku_bindings;
 mod stock_bills;
 mod stock_ledger;
+mod stock_reconciliation;
 mod stock_reservations;
 
 pub use auth::*;
@@ -29,6 +30,7 @@ pub use price_strategy::*;
 pub use product_sku_bindings::*;
 pub use stock_bills::*;
 pub use stock_ledger::*;
+pub use stock_reconciliation::*;
 pub use stock_reservations::*;
 
 use serde::{Deserialize, Serialize};
