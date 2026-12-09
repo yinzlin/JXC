@@ -29,6 +29,9 @@ struct PurchaseOrderRow {
     warehouse_id: Uuid,
     status: String,
     total_amount: Decimal,
+    close_reason: Option<String>,
+    closed_at: Option<DateTime<Utc>>,
+    closed_by: Option<Uuid>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -754,6 +757,81 @@ impl PurchaseOrderWritePort for PgPurchaseOrderWriter {
             &order_id.to_string(),
         )
         .await?;
+        tx.commit().await.map_err(InfraError::from)?;
+        Ok(order)
+    }
+
+    async fn close_short(
+        &self,
+        tenant_id: TenantId,
+        order_id: PurchaseOrderId,
+        operator: UserId,
+        reason: &str,
+        idempotency_key: &str,
+    ) -> Result<PurchaseOrder, AppError> {
+        let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
+        if let Some((operation, reference_type, reference)) =
+            find_idempotency_record(&mut tx, tenant_id, idempotency_key).await?
+        {
+            if reference_type != "purchase_order"
+                || reference != order_id.to_string()
+                || !operation.ends_with("_to_closed_short")
+            {
+                return Err(AppError::conflict("幂等键已被其他采购单操作使用"));
+            }
+            let order = load_purchase_order(&mut tx, tenant_id, order_id).await?;
+            tx.commit().await.map_err(InfraError::from)?;
+            return Ok(order);
+        }
+        let row = load_purchase_order_row(&mut tx, tenant_id, order_id, true)
+            .await?
+            .ok_or_else(|| AppError::from(DomainError::not_found("采购单不存在")))?;
+        let mut order = map_purchase_order(row)?;
+        order.lines = load_purchase_lines(&mut tx, tenant_id, order_id).await?;
+        let expected_status = order.status;
+        let operation =
+            transition_operation("purchase_order", expected_status.as_str(), "closed_short");
+        reserve_idempotency(
+            &mut tx,
+            tenant_id,
+            idempotency_key,
+            &operation,
+            "purchase_order",
+            &order_id.to_string(),
+        )
+        .await?;
+        let shortages = order.close_short(reason, operator)?;
+        update_purchase_order(&mut tx, &order).await?;
+        for (line_id, remaining) in shortages {
+            let line = order
+                .lines
+                .iter()
+                .find(|line| line.id == line_id)
+                .expect("shortage line belongs to order");
+            let detail = serde_json::json!({
+                "order_no": order.order_no,
+                "reason": order.close_reason,
+                "line_id": line.id.to_string(),
+                "product_id": line.product_id.to_string(),
+                "ordered_quantity": line.quantity,
+                "received_quantity": line.received_quantity,
+                "remaining_quantity": remaining,
+                "unit_name_snapshot": line.unit_name_snapshot,
+            });
+            sqlx::query(
+                r#"INSERT INTO audit_logs
+                   (id,tenant_id,user_id,action,object_type,object_id,detail)
+                   VALUES ($1,$2,$3,'purchase_order.short_close','purchase_order',$4,$5)"#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(tenant_id.as_uuid())
+            .bind(operator.as_uuid())
+            .bind(order_id.to_string())
+            .bind(detail)
+            .execute(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
+        }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(order)
     }
@@ -2667,7 +2745,9 @@ async fn update_purchase_order(
     order: &PurchaseOrder,
 ) -> Result<(), InfraError> {
     let result = sqlx::query(
-        r#"UPDATE purchase_orders SET status=$3, total_amount=$4, updated_at=$5
+        r#"UPDATE purchase_orders
+           SET status=$3, total_amount=$4, updated_at=$5,
+               close_reason=$6, closed_at=$7, closed_by=$8
            WHERE tenant_id=$1 AND id=$2"#,
     )
     .bind(order.tenant_id.as_uuid())
@@ -2675,6 +2755,9 @@ async fn update_purchase_order(
     .bind(order.status.as_str())
     .bind(order.total_amount)
     .bind(order.updated_at)
+    .bind(&order.close_reason)
+    .bind(order.closed_at)
+    .bind(order.closed_by.map(|id| id.as_uuid()))
     .execute(&mut *tx)
     .await?;
     if result.rows_affected() == 0 {
@@ -2728,10 +2811,12 @@ async fn load_purchase_order_row(
     lock: bool,
 ) -> Result<Option<PurchaseOrderRow>, InfraError> {
     let sql = if lock {
-        r#"SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount, created_at, updated_at
+        r#"SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount,
+                  close_reason, closed_at, closed_by, created_at, updated_at
            FROM purchase_orders WHERE tenant_id=$1 AND id=$2 FOR UPDATE"#
     } else {
-        r#"SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount, created_at, updated_at
+        r#"SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount,
+                  close_reason, closed_at, closed_by, created_at, updated_at
            FROM purchase_orders WHERE tenant_id=$1 AND id=$2"#
     };
     sqlx::query_as::<_, PurchaseOrderRow>(sql)
@@ -2863,6 +2948,9 @@ fn map_purchase_order(row: PurchaseOrderRow) -> Result<PurchaseOrder, InfraError
         status: parse_purchase_status(&row.status)?,
         lines: Vec::new(),
         total_amount: row.total_amount,
+        close_reason: row.close_reason,
+        closed_at: row.closed_at,
+        closed_by: row.closed_by.map(Into::into),
         created_at: row.created_at,
         updated_at: row.updated_at,
     })

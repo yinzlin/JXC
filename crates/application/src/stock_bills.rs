@@ -48,6 +48,33 @@ pub trait StockBillRepository: Send + Sync {
         &self,
         tenant_id: TenantId,
     ) -> Result<Option<WarehouseId>, AppError>;
+
+    /// Reload the frozen book quantities of an unexecuted count after stock
+    /// movements were allowed by snapshot mode. Implementations must lock the
+    /// bill and all affected stock rows in the same transaction.
+    async fn recount_check(
+        &self,
+        tenant_id: TenantId,
+        bill_id: StockBillId,
+    ) -> Result<(StockBill, Vec<RecountLine>), AppError>;
+
+    /// Tenant count policies, defaulting to strict freezing and average cost.
+    async fn count_policy(&self, tenant_id: TenantId) -> Result<CountPolicy, AppError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CountPolicy {
+    pub freeze_mode: jxc_domain::CountFreezeMode,
+    pub gain_cost_method: jxc_domain::CheckGainCostMethod,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecountLine {
+    pub detail_id: jxc_domain::StockBillDetailId,
+    pub line_no: i32,
+    pub previous_quantity: jxc_domain::Qty4,
+    pub current_quantity: jxc_domain::Qty4,
+    pub expire_date: Option<chrono::NaiveDate>,
 }
 
 #[derive(Debug, Clone, Default)]

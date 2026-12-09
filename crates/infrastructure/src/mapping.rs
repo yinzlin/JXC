@@ -51,6 +51,7 @@ pub fn parse_purchase_status(value: &str) -> Result<PurchaseOrderStatus, InfraEr
         "partially_received" => Ok(PurchaseOrderStatus::PartiallyReceived),
         "completed" => Ok(PurchaseOrderStatus::Completed),
         "cancelled" => Ok(PurchaseOrderStatus::Cancelled),
+        "closed_short" => Ok(PurchaseOrderStatus::ClosedShort),
         _ => Err(InfraError::message(format!("未知采购单状态: {value}"))),
     }
 }

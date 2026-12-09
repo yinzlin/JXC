@@ -39,17 +39,26 @@ impl PriceStrategyService {
         partner_id: Option<String>,
     ) -> Result<Vec<PriceStrategyDto>, AppError> {
         require_admin(actor.role)?;
-        let kind_enum = kind.map(|k| {
-            PriceStrategyKind::from_str(&k)
-                .ok_or_else(|| DomainError::validation("价格策略类型无效"))
-        }).transpose()?;
+        let kind_enum = kind
+            .map(|k| {
+                PriceStrategyKind::from_str(&k)
+                    .ok_or_else(|| DomainError::validation("价格策略类型无效"))
+            })
+            .transpose()?;
         let pid = product_id
-            .map(|p| jxc_domain::ProductId::from_str(&p).map_err(|_| DomainError::validation("商品ID格式无效")))
+            .map(|p| {
+                jxc_domain::ProductId::from_str(&p)
+                    .map_err(|_| DomainError::validation("商品ID格式无效"))
+            })
             .transpose()?;
         let partner = partner_id
-            .map(|p| jxc_domain::PartnerId::from_str(&p).map_err(|_| DomainError::validation("往来单位ID格式无效")))
+            .map(|p| {
+                jxc_domain::PartnerId::from_str(&p)
+                    .map_err(|_| DomainError::validation("往来单位ID格式无效"))
+            })
             .transpose()?;
-        let page = self.repo
+        let page = self
+            .repo
             .list(actor.tenant_id, kind_enum, pid, partner, Default::default())
             .await?;
         let mut result = Vec::new();
@@ -87,19 +96,25 @@ impl PriceStrategyService {
             }
             None => None,
         };
-        let price = request.price.parse::<rust_decimal::Decimal>()
+        let price = request
+            .price
+            .parse::<rust_decimal::Decimal>()
             .map_err(|_| DomainError::validation("价格格式无效"))?;
-        let effective_from = chrono::NaiveDateTime::parse_from_str(&request.effective_from, "%Y-%m-%dT%H:%M:%S")
-            .or_else(|_| chrono::NaiveDate::parse_from_str(&request.effective_from, "%Y-%m-%d")
-                .map(|d| d.and_hms_opt(0, 0, 0).unwrap()))
-            .map_err(|_| DomainError::validation("生效起始日期格式无效，应为 YYYY-MM-DD"))?
-            .and_utc();
+        let effective_from =
+            chrono::NaiveDateTime::parse_from_str(&request.effective_from, "%Y-%m-%dT%H:%M:%S")
+                .or_else(|_| {
+                    chrono::NaiveDate::parse_from_str(&request.effective_from, "%Y-%m-%d")
+                        .map(|d| d.and_hms_opt(0, 0, 0).unwrap())
+                })
+                .map_err(|_| DomainError::validation("生效起始日期格式无效，应为 YYYY-MM-DD"))?
+                .and_utc();
         let effective_to = match &request.effective_to {
             Some(s) if !s.is_empty() => Some(
                 chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
                     .map_err(|_| DomainError::validation("生效结束日期格式无效，应为 YYYY-MM-DD"))?
-                    .and_hms_opt(23, 59, 59).unwrap()
-                    .and_utc()
+                    .and_hms_opt(23, 59, 59)
+                    .unwrap()
+                    .and_utc(),
             ),
             _ => None,
         };
@@ -141,36 +156,42 @@ impl PriceStrategyService {
         require_admin(actor.role)?;
         let strategy_id = PriceStrategyId::from_str(&id)
             .map_err(|_| DomainError::validation("价格策略ID格式无效"))?;
-        let mut strategy = self.repo
+        let mut strategy = self
+            .repo
             .find(actor.tenant_id, strategy_id)
             .await?
             .ok_or_else(|| DomainError::not_found("价格策略不存在"))?;
-        let price = request.price.parse::<rust_decimal::Decimal>()
+        let price = request
+            .price
+            .parse::<rust_decimal::Decimal>()
             .map_err(|_| DomainError::validation("价格格式无效"))?;
         let effective_from = chrono::NaiveDate::parse_from_str(&request.effective_from, "%Y-%m-%d")
             .map_err(|_| DomainError::validation("生效起始日期格式无效，应为 YYYY-MM-DD"))?
-            .and_hms_opt(0, 0, 0).unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
             .and_utc();
         let effective_to = match &request.effective_to {
             Some(s) if !s.is_empty() => Some(
                 chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
                     .map_err(|_| DomainError::validation("生效结束日期格式无效，应为 YYYY-MM-DD"))?
-                    .and_hms_opt(23, 59, 59).unwrap()
-                    .and_utc()
+                    .and_hms_opt(23, 59, 59)
+                    .unwrap()
+                    .and_utc(),
             ),
             _ => None,
         };
-        strategy.update(price, effective_from, effective_to, request.remark.clone(), request.active)?;
+        strategy.update(
+            price,
+            effective_from,
+            effective_to,
+            request.remark.clone(),
+            request.active,
+        )?;
         let saved = self.writer.update_strategy(&strategy, key).await?;
         Ok(self.to_dto(actor.tenant_id, saved).await?)
     }
 
-    pub async fn delete(
-        &self,
-        actor: ActorContext,
-        id: String,
-        key: &str,
-    ) -> Result<(), AppError> {
+    pub async fn delete(&self, actor: ActorContext, id: String, key: &str) -> Result<(), AppError> {
         require_admin(actor.role)?;
         let strategy_id = PriceStrategyId::from_str(&id)
             .map_err(|_| DomainError::validation("价格策略ID格式无效"))?;
@@ -179,11 +200,17 @@ impl PriceStrategyService {
             .find(actor.tenant_id, strategy_id)
             .await?
             .ok_or_else(|| DomainError::not_found("价格策略不存在"))?;
-        self.writer.delete_strategy(actor.tenant_id, strategy_id, key).await?;
+        self.writer
+            .delete_strategy(actor.tenant_id, strategy_id, key)
+            .await?;
         Ok(())
     }
 
-    async fn to_dto(&self, tenant_id: TenantId, strategy: PriceStrategy) -> Result<PriceStrategyDto, AppError> {
+    async fn to_dto(
+        &self,
+        tenant_id: TenantId,
+        strategy: PriceStrategy,
+    ) -> Result<PriceStrategyDto, AppError> {
         let product = self.products.find(tenant_id, strategy.product_id).await?;
         let product_name = product.as_ref().map(|p| p.name.clone());
         let product_sku = product.as_ref().map(|p| p.sku.clone());
@@ -202,7 +229,9 @@ impl PriceStrategyService {
             partner_role: strategy.partner_role.map(|r| r.as_str().to_string()),
             price: strategy.price.to_string(),
             effective_from: strategy.effective_from.format("%Y-%m-%d").to_string(),
-            effective_to: strategy.effective_to.map(|d| d.format("%Y-%m-%d").to_string()),
+            effective_to: strategy
+                .effective_to
+                .map(|d| d.format("%Y-%m-%d").to_string()),
             remark: strategy.remark,
             active: strategy.active,
             created_at: strategy.created_at.format("%Y-%m-%d %H:%M").to_string(),

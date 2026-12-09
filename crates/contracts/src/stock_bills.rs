@@ -141,3 +141,24 @@ pub struct StockBillDetailDto {
     pub cost_price: Option<String>,
     pub cost_amount: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecountStockBillResponse {
+    pub bill: StockBillDto,
+    pub changes: Vec<RecountLineDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecountLineDto {
+    pub detail_id: Uuid,
+    pub line_no: i32,
+    pub previous_quantity: String,
+    pub current_quantity: String,
+    pub expire_date: Option<chrono::NaiveDate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CountPolicyDto {
+    pub freeze_mode: String,
+    pub gain_cost_method: String,
+}

@@ -95,3 +95,4 @@ typed_id!(StockReservationId);
 typed_id!(StockReservationEventId);
 typed_id!(CostLayerId);
 typed_id!(AccountingPeriodId);
+typed_id!(AlertId);

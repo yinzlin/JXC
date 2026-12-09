@@ -14,11 +14,24 @@ use crate::{
     foundation_ui::FoundationPage,
     inventory::InventoryPage,
     master_data::MasterDataPage,
+    notifications::NotificationsPage,
     opening_ui::OpeningPage,
     orders::OrdersPage,
     price_strategy_ui::PriceStrategyPage,
     stock_bills_ui::StockBillsPage,
 };
+
+#[cfg(target_arch = "wasm32")]
+async fn sleep_60_seconds() {
+    gloo_timers::future::sleep(std::time::Duration::from_secs(60)).await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn sleep_60_seconds() {
+    // Native web tests do not run a real browser event loop. Yield once and
+    // return; wasm builds use the actual timer above.
+    futures_util::future::ready(()).await;
+}
 
 #[component]
 pub fn AppShell(
@@ -56,6 +69,18 @@ pub fn AppShell(
     let mut deleting_category = use_signal(|| None::<(MasterKind, CategoryDto)>);
     let mut delete_busy = use_signal(|| false);
     let mut company_title = use_signal(|| "JXC".to_string());
+    let mut unread_alerts = use_signal(|| 0_i64);
+
+    use_effect(move || {
+        spawn(async move {
+            loop {
+                if let Ok(summary) = ApiClient::new().expiry_alert_summary().await {
+                    unread_alerts.set(summary.unread);
+                }
+                sleep_60_seconds().await;
+            }
+        });
+    });
 
     use_effect(move || {
         spawn(async move {
@@ -375,6 +400,18 @@ pub fn AppShell(
                 div { class: "sidebar-footer", "右键管理分类 · 点击箭头展开树" }
             }
             main { class: "main",
+                div { class: "main-utility-bar",
+                    button {
+                        class: if page == Page::Notifications { "notification-bell active" } else { "notification-bell" },
+                        title: "效期通知中心",
+                        onclick: move |_| on_navigate.call(Page::Notifications),
+                        span { "◔" }
+                        span { "效期通知" }
+                        if unread_alerts() > 0 {
+                            span { class: "notification-badge", "{unread_alerts()}" }
+                        }
+                    }
+                }
                 if let Some(message) = notice {
                     div { class: "alert success notice",
                         "{message}"
@@ -420,6 +457,9 @@ pub fn AppShell(
                         Page::PurchaseOrders => rsx! { OrdersPage { key: "{page:?}", kind: OrderKind::Purchase, user: user.clone(), on_notice } },
                         Page::SalesOrders => rsx! { OrdersPage { key: "{page:?}", kind: OrderKind::Sales, user: user.clone(), on_notice } },
                         Page::Inventory => rsx! { InventoryPage { user: user.clone(), on_notice } },
+                        Page::Notifications => rsx! { NotificationsPage {
+                            user: user.clone(), on_notice, unread_alerts,
+                        } },
                         Page::StockBills => rsx! { StockBillsPage { key: "{page:?}", user: user.clone(), on_notice } },
                         Page::Opening => rsx! { OpeningPage { user: user.clone(), on_notice } },
                         Page::Foundation => rsx! { FoundationPage {

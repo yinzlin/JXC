@@ -30,7 +30,12 @@ pub async fn list_price_strategies(
 ) -> Result<Json<ApiResponse<Vec<PriceStrategyDto>>>, ApiErrorResponse> {
     let items = state
         .price_strategy
-        .list(actor(&context), query.kind, query.product_id, query.partner_id)
+        .list(
+            actor(&context),
+            query.kind,
+            query.product_id,
+            query.partner_id,
+        )
         .await?;
     ok(items)
 }

@@ -2,8 +2,9 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use jxc_contracts::{
-    CreateStockBillRequest, ExecuteStockBillRequest, Page, ReceiveTransitRequest,
-    StockBillDetailDto, StockBillDto, StockBillListItemDto, StockBillListQuery,
+    CountPolicyDto, CreateStockBillRequest, ExecuteStockBillRequest, Page, ReceiveTransitRequest,
+    RecountLineDto, RecountStockBillResponse, StockBillDetailDto, StockBillDto,
+    StockBillListItemDto, StockBillListQuery,
 };
 use jxc_domain::*;
 
@@ -151,6 +152,11 @@ impl StockBillService {
                     unit_price,
                 )?
             };
+            if bill_type == StockBillType::Check {
+                // Count snapshots use qty=0 initially, but an explicit unit
+                // price may be required by the specified gain-cost policy.
+                detail.unit_price = unit_price;
+            }
             if bill_type == StockBillType::Damage {
                 let direction = line
                     .direction
@@ -425,6 +431,64 @@ impl StockBillService {
                 .map_err(AppError::from)?;
         }
         Ok(stock_bill_dto(&bill))
+    }
+
+    pub async fn count_policy(&self, actor: ActorContext) -> Result<CountPolicyDto, AppError> {
+        let policy = self.repository.count_policy(actor.tenant_id).await?;
+        Ok(CountPolicyDto {
+            freeze_mode: policy.freeze_mode.as_str().into(),
+            gain_cost_method: policy.gain_cost_method.as_str().into(),
+        })
+    }
+
+    pub async fn recount(
+        &self,
+        actor: ActorContext,
+        id: StockBillId,
+    ) -> Result<RecountStockBillResponse, AppError> {
+        let bill = self.load(actor.tenant_id, id).await?;
+        Self::require_bill_role(&actor, bill.bill_type)?;
+        let warehouse_id = bill
+            .warehouse_id
+            .ok_or_else(|| AppError::validation("盘点单缺少仓库"))?;
+        self.require_warehouse_write(&actor, warehouse_id).await?;
+        let (bill, changes) = self.repository.recount_check(actor.tenant_id, id).await?;
+        if !changes.is_empty() {
+            self.audit
+                .append(
+                    AuditLogId::new(),
+                    Some(actor.tenant_id),
+                    Some(actor.user_id),
+                    "stock.check_recount",
+                    "stock_bill",
+                    Some(&id.to_string()),
+                    serde_json::json!({
+                        "bill_no": bill.bill_no,
+                        "changes": changes.iter().map(|line| serde_json::json!({
+                            "detail_id": line.detail_id.to_string(),
+                            "line_no": line.line_no,
+                            "previous_quantity": line.previous_quantity.to_string(),
+                            "current_quantity": line.current_quantity.to_string(),
+                            "expire_date": line.expire_date,
+                        })).collect::<Vec<_>>(),
+                    }),
+                )
+                .await
+                .map_err(AppError::from)?;
+        }
+        Ok(RecountStockBillResponse {
+            bill: stock_bill_dto(&bill),
+            changes: changes
+                .into_iter()
+                .map(|line| RecountLineDto {
+                    detail_id: line.detail_id.as_uuid(),
+                    line_no: line.line_no,
+                    previous_quantity: line.previous_quantity.to_string(),
+                    current_quantity: line.current_quantity.to_string(),
+                    expire_date: line.expire_date,
+                })
+                .collect(),
+        })
     }
 
     pub async fn get(

@@ -10,6 +10,7 @@ authors.workspace = true
 jxc-contracts = { path = "../contracts" }
 chrono.workspace = true
 dioxus = { workspace = true, features = ["web"] }
+futures-util = "=0.3.34"
 reqwest.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
@@ -17,6 +18,5 @@ serde_json.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-futures-util = "=0.3.34"
 gloo-timers = { version = "=0.4.1", features = ["futures"] }
 web-sys = { version = "=0.3.107", features = ["Window"] }

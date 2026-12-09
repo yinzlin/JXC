@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use jxc_contracts::*;
 use jxc_domain::{
-    Alias, AliasId, AliasType, BarcodeType, CatalogQuery, CatalogRepository, Category,
-    CategoryId, CategoryKind, DomainError, FoundationRepository, NameOwnerKind, Page, Partner,
-    PartnerId, PartnerKind, PartnerRepository, PartnerRole, Product, ProductBarcode,
-    ProductBarcodeId, ProductId, ProductPartnerLink, ProductPartnerLinkId, ProductRepository,
-    ProductUnit, ProductUnitId, SkuGenerator, SkuSequenceStatus, StubSkuGenerator, Warehouse,
-    WarehouseId, WarehouseRepository,
+    Alias, AliasId, AliasType, BarcodeType, CatalogQuery, CatalogRepository, Category, CategoryId,
+    CategoryKind, DomainError, FoundationRepository, NameOwnerKind, Page, Partner, PartnerId,
+    PartnerKind, PartnerRepository, PartnerRole, Product, ProductBarcode, ProductBarcodeId,
+    ProductId, ProductPartnerLink, ProductPartnerLinkId, ProductRepository, ProductUnit,
+    ProductUnitId, SkuGenerator, SkuSequenceStatus, StubSkuGenerator, Warehouse, WarehouseId,
+    WarehouseRepository,
 };
 
 use crate::{
@@ -1183,7 +1183,11 @@ impl CatalogService {
             return Err(DomainError::validation("别名不属于该资料").into());
         }
         // 被当前资料选为展示别名的别名（无论手工还是历史）有业务引用，禁止物理删除
-        if let Ok(Some(current_display)) = self.catalog.display_alias(actor.tenant_id, owner_kind, owner_id).await {
+        if let Ok(Some(current_display)) = self
+            .catalog
+            .display_alias(actor.tenant_id, owner_kind, owner_id)
+            .await
+        {
             if current_display.id == alias_id {
                 return Err(DomainError::validation("该别名当前为展示别名，不能物理删除").into());
             }

@@ -8,6 +8,9 @@ use crate::api::ApiClient;
 fn setting_key_label(key: &str) -> String {
     match key {
         "inventory.costing_method" => "成本核算方式".into(),
+        "inventory.check.freeze_mode" => "盘点冻结策略".into(),
+        "inventory.check.gain_cost_method" => "盘盈成本策略".into(),
+        "stock.expiry.warning_days" => "效期预警提前天数".into(),
         "industry.food.enabled" => "食品行业扩展".into(),
         "document.number.purchase_order" => "采购订单编号规则".into(),
         "document.number.sales_order" => "销售订单编号规则".into(),
@@ -23,6 +26,26 @@ fn setting_value_display(key: &str, value: &Value) -> String {
         "inventory.costing_method" => match value.as_str() {
             Some("moving_average") => "移动平均法".into(),
             Some(other) => other.to_string(),
+            None => value.to_string(),
+        },
+        "inventory.check.freeze_mode" => match value.as_str() {
+            Some("strict") => "严格冻结：盘点期间禁止其他作业改动同批次".into(),
+            Some("snapshot") => "快照模式：允许其他作业，盘点前可重算账面快照".into(),
+            Some(other) => other.to_string(),
+            None => value.to_string(),
+        },
+        "inventory.check.gain_cost_method" => match value.as_str() {
+            Some("average") => "当前移动平均成本（要求仍有正库存）".into(),
+            Some("last_receipt") => "同批次最近非盘点入库成本".into(),
+            Some("specified") => "盘点明细填写的指定单价".into(),
+            Some(other) => other.to_string(),
+            None => value.to_string(),
+        },
+        "stock.expiry.warning_days" => match value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|v| v.parse().ok()))
+        {
+            Some(days) => format!("提前 {days} 天预警；已过期批次始终提醒"),
             None => value.to_string(),
         },
         "industry.food.enabled" => match value.as_bool() {
@@ -85,7 +108,7 @@ pub(super) fn SettingsPanel(
                 }
             }
             div { class: "notice",
-                span { class: "muted", "常用键：inventory.costing_method、industry.food.enabled、document.number.*、print.template.*" }
+                span { class: "muted", "常用键：inventory.costing_method、inventory.check.freeze_mode（strict/snapshot）、inventory.check.gain_cost_method（average/last_receipt/specified）、stock.expiry.warning_days（1-3650）、industry.food.enabled、document.number.*" }
             }
             if let Some(value) = editor() {
                 SettingEditor { value, on_saved: saved, on_cancel: move |_| editor.set(None) }

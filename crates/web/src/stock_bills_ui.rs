@@ -337,7 +337,7 @@ fn StockBillForm(
     let returns = is_return(&kind);
     let needs_price = matches!(
         kind.as_str(),
-        "purchase_in" | "sale_out" | "return_in" | "return_out"
+        "purchase_in" | "sale_out" | "return_in" | "return_out" | "check"
     );
     let active_warehouses: Vec<_> = warehouses
         .iter()
@@ -604,7 +604,7 @@ fn StockBillForm(
                     thead { tr {
                         th { "SKU" } th { "批次" } th { "效期" }
                         if !is_check { th { "数量" } }
-                        if needs_price { th { "单价" } }
+                        if needs_price { th { if is_check { "盘盈单价（可选）" } else { "单价" } } }
                         if is_damage { th { "方向" } }
                         if returns { th { "来源明细" } }
                         th { "" }
@@ -707,10 +707,11 @@ fn StockBillDetail(
     let mut warehouses = use_signal(Vec::<WarehouseDto>::new);
     let mut skus = use_signal(Vec::<SkuDto>::new);
     let mut employees = use_signal(Vec::<EmployeeDto>::new);
+    let mut count_policy = use_signal(|| None::<CountPolicyDto>);
     let mut quantities = use_signal(HashMap::<Uuid, String>::new);
-    let revision = use_signal(|| 0_u64);
+    let mut revision = use_signal(|| 0_u64);
     let mut error = use_signal(|| None::<String>);
-    let busy = use_signal(|| false);
+    let mut busy = use_signal(|| false);
 
     use_effect(move || {
         let _ = revision();
@@ -747,6 +748,9 @@ fn StockBillDetail(
             }
             if let Ok(list) = api.employees().await {
                 employees.set(list);
+            }
+            if let Ok(policy) = api.count_policy().await {
+                count_policy.set(Some(policy));
             }
         });
     });
@@ -824,6 +828,20 @@ fn StockBillDetail(
                     }
                 }
                 div { class: "detail-grid",
+                    if value.bill_type == "check" {
+                        if let Some(policy) = count_policy() {
+                            div { class: "detail-item", small { "冻结策略" }
+                                if policy.freeze_mode == "snapshot" { "快照模式：可重算后继续盘点" } else { "严格冻结" }
+                            }
+                            div { class: "detail-item", small { "盘盈成本" }
+                                {match policy.gain_cost_method.as_str() {
+                                    "specified" => "按明细指定单价",
+                                    "last_receipt" => "最近非盘点入库成本",
+                                    _ => "当前移动平均成本",
+                                }}
+                            }
+                        }
+                    }
                     div { class: "detail-item", small { "记账仓库" } {warehouse_name(&warehouses(), value.warehouse_id)} }
                     if let Some(target) = value.target_warehouse_id {
                         div { class: "detail-item", small { "目标仓库" } {warehouse_name(&warehouses(), Some(target))} }
@@ -847,7 +865,7 @@ fn StockBillDetail(
                     table {
                         thead { tr {
                             th { "行" } th { "SKU" } th { "批次" } th { "效期" } th { "数量" } th { "已执行" }
-                            if value.bill_type == "check" { th { "实盘" } }
+                            if value.bill_type == "check" { th { "实盘" } th { "差异（实盘−账面）" } }
                             if value.bill_type == "damage" { th { "方向" } }
                             th { "单价" } th { "金额" } th { "成本单价" } th { "成本金额" }
                         } }
@@ -862,6 +880,13 @@ fn StockBillDetail(
                                     td { "{line.executed_quantity}" }
                                     if value.bill_type == "check" {
                                         td { {line.counted_quantity.clone().unwrap_or_else(|| "—".to_string())} }
+                                        td {
+                                            if let Some(counted) = line.counted_quantity.as_deref() {
+                                                span { class: format!("tag {}", count_difference(counted, &line.quantity).1), "{count_difference(counted, &line.quantity).0}" }
+                                            } else {
+                                                span { class: "muted", "未录入" }
+                                            }
+                                        }
                                     }
                                     if value.bill_type == "damage" {
                                         td { match line.direction.as_deref() {
@@ -883,7 +908,7 @@ fn StockBillDetail(
                     div { class: "table-wrap",
                         h4 { if value.bill_type == "check" { "录入实盘数量" } else { "本次执行数量" } }
                         table {
-                            thead { tr { th { "行" } th { "SKU" } th { "剩余 / 账面" } th { if value.bill_type == "check" { "实盘数量" } else { "本次数量" } } } }
+                            thead { tr { th { "行" } th { "SKU" } th { "剩余 / 账面" } th { if value.bill_type == "check" { "实盘数量" } else { "本次数量" } } if value.bill_type == "check" { th { "即时差异" } } } }
                             tbody {
                                 for line in value.details.clone() {
                                     tr { key: "exec-{line.id}",
@@ -905,6 +930,15 @@ fn StockBillDetail(
                                                         quantities.write().insert(line_id, event.value());
                                                     }
                                                 },
+                                            }
+                                        }
+                                        if value.bill_type == "check" {
+                                            td {
+                                                {
+                                                    let entered = quantities().get(&line.id).cloned().unwrap_or_default();
+                                                    let (label, class) = count_difference(&entered, &line.quantity);
+                                                    rsx! { span { class: "tag {class}", "{label}" } }
+                                                }
                                             }
                                         }
                                     }
@@ -937,6 +971,35 @@ fn StockBillDetail(
                     }
                 }
                 div { class: "actions",
+                    if value.bill_type == "check"
+                        && matches!(value.status.as_str(), "submitted" | "approved")
+                        && value.details.iter().all(|line| line.counted_quantity.is_none())
+                        && can_operate(&user, &value.bill_type)
+                    {
+                        button {
+                            class: "secondary",
+                            disabled: busy(),
+                            onclick: move |_| {
+                                if busy() { return; }
+                                busy.set(true);
+                                spawn(async move {
+                                    match ApiClient::new().recount_stock_bill(id).await {
+                                        Ok(result) => {
+                                            revision.set(revision() + 1);
+                                            on_notice.call(if result.changes.is_empty() {
+                                                "账面快照已是最新，无数量变化".into()
+                                            } else {
+                                                format!("已重算 {} 行账面快照，变更已写入审计", result.changes.len())
+                                            });
+                                        }
+                                        Err(message) => on_notice.call(message),
+                                    }
+                                    busy.set(false);
+                                });
+                            },
+                            "重算账面快照"
+                        }
+                    }
                     if value.status == "draft" && can_operate(&user, &value.bill_type) {
                         button { class: "primary", disabled: busy(), onclick: move |_| run_action("submit", None), "提交" }
                         button { class: "danger", disabled: busy(), onclick: move |_| run_action("void", None), "作废" }
@@ -1056,6 +1119,21 @@ fn remaining_label(line: &StockBillDetailDto) -> String {
     (planned - executed).max(Decimal::ZERO).to_string()
 }
 
+fn count_difference(counted: &str, snapshot: &str) -> (String, &'static str) {
+    let Ok(counted) = counted.trim().parse::<Decimal>() else {
+        return ("等待有效实盘数".into(), "tag");
+    };
+    let snapshot = snapshot.parse::<Decimal>().unwrap_or(Decimal::ZERO);
+    let difference = (counted - snapshot).normalize();
+    if difference > Decimal::ZERO {
+        (format!("盘盈 +{difference}"), "tag green")
+    } else if difference < Decimal::ZERO {
+        (format!("盘亏 {difference}"), "tag red")
+    } else {
+        ("账实一致".into(), "tag green")
+    }
+}
+
 fn bill_action(
     id: Uuid,
     action: &'static str,
@@ -1132,5 +1210,13 @@ mod tests {
             cost_amount: None,
         };
         assert_eq!(remaining_label(&line), "0");
+    }
+
+    #[test]
+    fn count_difference_explains_gain_loss_and_match() {
+        assert_eq!(count_difference("2", "3.0000").0, "盘亏 -1");
+        assert_eq!(count_difference("4.5", "3").0, "盘盈 +1.5");
+        assert_eq!(count_difference("3.0000", "3").0, "账实一致");
+        assert_eq!(count_difference("", "3").0, "等待有效实盘数");
     }
 }

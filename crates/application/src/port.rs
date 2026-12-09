@@ -116,6 +116,14 @@ pub trait PurchaseOrderWritePort: Send + Sync {
         receipts: &[ReceiptLine],
         idempotency_key: &str,
     ) -> Result<PurchaseOrder, AppError>;
+    async fn close_short(
+        &self,
+        tenant_id: TenantId,
+        order_id: PurchaseOrderId,
+        operator: UserId,
+        reason: &str,
+        idempotency_key: &str,
+    ) -> Result<PurchaseOrder, AppError>;
 }
 
 #[async_trait]

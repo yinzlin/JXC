@@ -743,6 +743,147 @@ impl StockBillRepository for SqliteStockBillRepository {
             .map_err(|_| AppError::infrastructure("在途仓配置不是有效 UUID"))?;
         Ok(Some(WarehouseId::from_uuid(id)))
     }
+
+    async fn recount_check(
+        &self,
+        tenant_id: TenantId,
+        bill_id: StockBillId,
+    ) -> Result<(StockBill, Vec<jxc_application::RecountLine>), AppError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(InfraError::from)?;
+        let header = sqlx::query("SELECT * FROM stock_bills WHERE tenant_id=?1 AND id=?2")
+            .bind(tenant_id.to_string())
+            .bind(bill_id.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(InfraError::from)?
+            .ok_or_else(|| AppError::from(DomainError::not_found("库存单据不存在")))?;
+        let mut bill = map_bill(&header, load_details_tx(&mut tx, tenant_id, bill_id).await?)?;
+        if bill.bill_type != StockBillType::Check {
+            return Err(AppError::validation("只有盘点单可以重算快照"));
+        }
+        if !matches!(
+            bill.status,
+            StockBillStatus::Submitted | StockBillStatus::Approved
+        ) || bill
+            .details
+            .iter()
+            .any(|line| line.counted_quantity.is_some())
+        {
+            return Err(AppError::conflict(
+                "仅已提交/已审核且尚未录入实盘的盘点单可以重算",
+            ));
+        }
+        let warehouse_id = bill
+            .warehouse_id
+            .ok_or_else(|| AppError::validation("盘点单缺少仓库"))?;
+        let expected_version = bill.version;
+        let mut changes = Vec::new();
+        for line in &mut bill.details {
+            let current: (i64, Option<String>) = sqlx::query_as(
+                "SELECT COALESCE((SELECT qty FROM stocks WHERE tenant_id=?1 \
+                  AND warehouse_id=?2 AND sku_id=?3 AND batch_no=?4),0), \
+                 (SELECT expire_date FROM stocks WHERE tenant_id=?1 \
+                  AND warehouse_id=?2 AND sku_id=?3 AND batch_no=?4)",
+            )
+            .bind(tenant_id.to_string())
+            .bind(warehouse_id.to_string())
+            .bind(line.sku_id.to_string())
+            .bind(&line.batch_no)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
+            let previous = line.quantity;
+            let current_qty = Qty4::from_raw(current.0);
+            let expire_date = current
+                .1
+                .as_deref()
+                .map(|value| {
+                    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+                        .map_err(|_| InfraError::message("库存批次效期格式无效"))
+                })
+                .transpose()?;
+            if previous != current_qty || line.expire_date != expire_date {
+                changes.push(jxc_application::RecountLine {
+                    detail_id: line.id,
+                    line_no: line.line_no,
+                    previous_quantity: previous,
+                    current_quantity: current_qty,
+                    expire_date,
+                });
+            }
+            line.quantity = current_qty;
+            line.expire_date = expire_date;
+            sqlx::query(
+                "UPDATE stock_bill_details SET qty=?3,expire_date=?4 \
+                 WHERE tenant_id=?1 AND id=?2",
+            )
+            .bind(tenant_id.to_string())
+            .bind(line.id.to_string())
+            .bind(current_qty.raw())
+            .bind(expire_date)
+            .execute(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
+        }
+        bill.version += 1;
+        bill.updated_at = chrono::Utc::now();
+        let updated = sqlx::query(
+            "UPDATE stock_bills SET version=version+1,updated_at=?3 \
+             WHERE tenant_id=?1 AND id=?2 AND version=?4",
+        )
+        .bind(tenant_id.to_string())
+        .bind(bill_id.to_string())
+        .bind(support::timestamp(bill.updated_at))
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+        if updated.rows_affected() != 1 {
+            return Err(AppError::conflict("盘点单已被其他操作修改，请重试"));
+        }
+        tx.commit().await.map_err(InfraError::from)?;
+        Ok((bill, changes))
+    }
+
+    async fn count_policy(
+        &self,
+        tenant_id: TenantId,
+    ) -> Result<jxc_application::CountPolicy, AppError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT setting_key,value_json FROM system_settings \
+             WHERE tenant_id=?1 AND setting_key IN \
+             ('inventory.check.freeze_mode','inventory.check.gain_cost_method')",
+        )
+        .bind(tenant_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(InfraError::from)?;
+        let mut policy = jxc_application::CountPolicy {
+            freeze_mode: CountFreezeMode::default(),
+            gain_cost_method: CheckGainCostMethod::default(),
+        };
+        for (key, raw) in rows {
+            let value: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|error| AppError::infrastructure(format!("盘点配置无效: {error}")))?;
+            let text = value.as_str().unwrap_or_default();
+            match key.as_str() {
+                CHECK_FREEZE_MODE_SETTING_KEY => {
+                    policy.freeze_mode = CountFreezeMode::parse(text)
+                        .ok_or_else(|| AppError::infrastructure("盘点冻结策略无效"))?;
+                }
+                CHECK_GAIN_COST_METHOD_SETTING_KEY => {
+                    policy.gain_cost_method = CheckGainCostMethod::parse(text)
+                        .ok_or_else(|| AppError::infrastructure("盘盈成本策略无效"))?;
+                }
+                _ => {}
+            }
+        }
+        Ok(policy)
+    }
 }
 
 async fn stage_qty(
@@ -879,6 +1020,11 @@ async fn execute_special(
     let occurred_at = bill.updated_at;
     let in_transit = bill_type == StockBillType::Transfer && transit_warehouse.is_some();
     let ship_stage = if in_transit { "ship" } else { "execute" };
+    let gain_cost_method = if bill_type == StockBillType::Check {
+        check_gain_cost_method(tx, tenant_id).await?
+    } else {
+        CheckGainCostMethod::Average
+    };
     let mut executed_any = false;
 
     for line in &mut bill.details {
@@ -959,7 +1105,12 @@ async fn execute_special(
         ) {
             return_source_cost(tx, tenant_id, bill_type, line).await?
         } else if direction == LedgerDirection::In {
-            line.unit_price.unwrap_or(Price6::ZERO)
+            if bill_type == StockBillType::Check {
+                check_gain_unit_cost(tx, tenant_id, source_warehouse, line, gain_cost_method)
+                    .await?
+            } else {
+                line.unit_price.unwrap_or(Price6::ZERO)
+            }
         } else {
             Price6::ZERO
         };
@@ -1096,6 +1247,82 @@ async fn execute_special(
         return Err(AppError::conflict("单据已被其他操作修改，请重新加载"));
     }
     Ok(bill.clone())
+}
+
+async fn check_gain_cost_method(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+) -> Result<CheckGainCostMethod, AppError> {
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT value_json FROM system_settings \
+         WHERE tenant_id=?1 AND setting_key='inventory.check.gain_cost_method'",
+    )
+    .bind(tenant_id.to_string())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    let Some(raw) = raw else {
+        return Ok(CheckGainCostMethod::default());
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|_| AppError::infrastructure("盘盈成本策略配置不是合法 JSON"))?;
+    CheckGainCostMethod::parse(value.as_str().unwrap_or_default())
+        .ok_or_else(|| AppError::infrastructure("盘盈成本策略无效"))
+}
+
+async fn check_gain_unit_cost(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    warehouse_id: WarehouseId,
+    line: &StockBillDetail,
+    method: CheckGainCostMethod,
+) -> Result<Price6, AppError> {
+    match method {
+        CheckGainCostMethod::Specified => line.unit_price.ok_or_else(|| {
+            AppError::validation("盘盈成本策略为 specified 时必须在盘点明细填写单价")
+        }),
+        CheckGainCostMethod::Average => {
+            let row: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT qty,avg_cost FROM stocks WHERE tenant_id=?1 \
+                 AND warehouse_id=?2 AND sku_id=?3 AND batch_no=?4",
+            )
+            .bind(tenant_id.to_string())
+            .bind(warehouse_id.to_string())
+            .bind(line.sku_id.to_string())
+            .bind(&line.batch_no)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
+            match row {
+                Some((qty, avg_cost)) if qty > 0 => Ok(Price6::from_raw(avg_cost)),
+                _ => Err(AppError::validation(
+                    "盘盈批次没有正库存均价，无法按 average 确定成本；请改用 last_receipt 或 specified",
+                )),
+            }
+        }
+        CheckGainCostMethod::LastReceipt => {
+            let cost: Option<i64> = sqlx::query_scalar(
+                "SELECT f.unit_cost FROM stock_cost_flows f \
+                 JOIN stock_bills b ON b.tenant_id=f.tenant_id AND b.id=f.bill_id \
+                 WHERE f.tenant_id=?1 AND f.warehouse_id=?2 AND f.sku_id=?3 \
+                   AND f.batch_no=?4 AND f.direction='in' AND f.reversed=0 \
+                   AND b.bill_type<>'check' \
+                 ORDER BY f.occurred_at DESC,f.id DESC LIMIT 1",
+            )
+            .bind(tenant_id.to_string())
+            .bind(warehouse_id.to_string())
+            .bind(line.sku_id.to_string())
+            .bind(&line.batch_no)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
+            cost.map(Price6::from_raw).ok_or_else(|| {
+                AppError::validation(
+                    "盘盈批次没有历史入库成本，无法按 last_receipt 计价；请改用 specified",
+                )
+            })
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

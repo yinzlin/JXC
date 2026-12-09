@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 
 use jxc_application::{AppError, StockLedgerQueryRepository};
-use jxc_contracts::{ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto};
+use jxc_contracts::{
+    ExpiredReleaseAuditDto, ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto,
+};
 use jxc_domain::*;
 
 use crate::{error::InfraError, sqlite::support};
@@ -137,6 +139,134 @@ impl StockLedgerQueryRepository for SqliteStockQueryRepository {
             .map(|result| result.map_err(AppError::from))
             .collect()
     }
+
+    async fn list_expired_release_audits(
+        &self,
+        tenant_id: TenantId,
+        warehouse_ids: &BTreeSet<WarehouseId>,
+        warehouse_id: Option<WarehouseId>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<ExpiredReleaseAuditDto>, AppError> {
+        if warehouse_ids.is_empty() {
+            return Ok(Page {
+                items: Vec::new(),
+                total: 0,
+            });
+        }
+        let build_query = |select: &'static str| {
+            let mut query = QueryBuilder::<Sqlite>::new(select);
+            query.push(
+                " FROM audit_logs a JOIN stock_bills b \
+                   ON b.tenant_id=a.tenant_id AND b.id=a.object_id \
+                 LEFT JOIN users u ON u.tenant_id=a.tenant_id AND u.id=a.user_id \
+                 WHERE a.tenant_id=",
+            );
+            query.push_bind(tenant_id.to_string());
+            query.push(" AND a.action='stock.expired_release'");
+            push_bill_read_scope(&mut query, warehouse_ids);
+            if let Some(warehouse_id) = warehouse_id {
+                query
+                    .push(" AND (b.warehouse_id=")
+                    .push_bind(warehouse_id.to_string())
+                    .push(" OR b.target_warehouse_id=")
+                    .push_bind(warehouse_id.to_string())
+                    .push(" OR b.transit_warehouse_id=")
+                    .push_bind(warehouse_id.to_string())
+                    .push(")");
+            }
+            query
+        };
+
+        let total = build_query("SELECT COUNT(*)")
+            .build_query_scalar::<i64>()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(InfraError::from)?;
+
+        let mut query = build_query(
+            "SELECT a.id,a.object_id,a.user_id,a.detail,a.created_at,u.display_name, \
+                    b.bill_no,b.bill_type,b.warehouse_id,b.target_warehouse_id,b.transit_warehouse_id",
+        );
+        query
+            .push(" ORDER BY a.created_at DESC,a.id DESC LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(InfraError::from)?;
+        let items = rows
+            .iter()
+            .map(map_release_audit)
+            .map(|result| result.map_err(AppError::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Page { items, total })
+    }
+}
+
+fn push_bill_read_scope(query: &mut QueryBuilder<Sqlite>, ids: &BTreeSet<WarehouseId>) {
+    for column in [
+        "b.warehouse_id",
+        "b.target_warehouse_id",
+        "b.transit_warehouse_id",
+    ] {
+        query.push(format!(" AND ({column} IS NULL OR {column} IN ("));
+        let mut separated = query.separated(", ");
+        for id in ids {
+            separated.push_bind(id.to_string());
+        }
+        separated.push_unseparated("))");
+    }
+}
+
+fn map_release_audit(row: &sqlx::sqlite::SqliteRow) -> Result<ExpiredReleaseAuditDto, InfraError> {
+    let detail_text = support::text(row, "detail")?;
+    let detail: serde_json::Value = serde_json::from_str(&detail_text)
+        .map_err(|error| InfraError::message(format!("放行审计 detail 无效: {error}")))?;
+    let bill_id = support::text(row, "object_id")?
+        .parse::<uuid::Uuid>()
+        .map_err(|error| InfraError::message(format!("审计单据 ID 无效: {error}")))?;
+    let operator_user_id = row
+        .try_get::<Option<String>, _>("user_id")?
+        .map(|value| {
+            value
+                .parse::<uuid::Uuid>()
+                .map_err(|error| InfraError::message(format!("审计用户 ID 无效: {error}")))
+        })
+        .transpose()?;
+    let optional_uuid = |name: &str| -> Result<Option<uuid::Uuid>, InfraError> {
+        row.try_get::<Option<String>, _>(name)?
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|error| InfraError::message(format!("{name} 无效: {error}")))
+            })
+            .transpose()
+    };
+    Ok(ExpiredReleaseAuditDto {
+        id: parse_uuid(row, "id")?,
+        bill_id,
+        bill_no: support::text(row, "bill_no")?,
+        bill_type: support::text(row, "bill_type")?,
+        stage: detail
+            .get("stage")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        reason: detail
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        operator_user_id,
+        operator_name: row.try_get("display_name")?,
+        warehouse_id: optional_uuid("warehouse_id")?,
+        target_warehouse_id: optional_uuid("target_warehouse_id")?,
+        transit_warehouse_id: optional_uuid("transit_warehouse_id")?,
+        created_at: support::datetime(row, "created_at")?,
+    })
 }
 
 fn map_balance(row: &sqlx::sqlite::SqliteRow) -> Result<StockBalanceV2Dto, InfraError> {

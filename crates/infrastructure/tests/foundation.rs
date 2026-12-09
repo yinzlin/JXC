@@ -175,7 +175,7 @@ mod sqlite {
             item.dictionary_type == DictionaryType::Currency && item.code == "CNY"
         }));
         let settings = service.list_settings(actor).await.unwrap();
-        assert_eq!(settings.len(), 6);
+        assert_eq!(settings.len(), 9);
         assert!(settings.iter().any(|item| {
             item.setting_key == "inventory.costing_method" && item.value == json!("moving_average")
         }));
@@ -316,7 +316,7 @@ mod sqlite {
             .unwrap();
         assert_eq!(setting.value, json!("monthly_average"));
         assert_eq!(replayed_setting.value, json!("monthly_average"));
-        assert_eq!(service.list_settings(actor).await.unwrap().len(), 6);
+        assert_eq!(service.list_settings(actor).await.unwrap().len(), 9);
     }
 }
 
@@ -343,7 +343,11 @@ mod postgres {
     #[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
     async fn postgres_foundation_bootstrap_and_write_path_are_available() {
         let pool = PgPool::connect(&database_url()).await.unwrap();
-        sqlx::query("DROP SCHEMA public CASCADE")
+        sqlx::query("DROP SCHEMA IF EXISTS public CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE SCHEMA public")
             .execute(&pool)
             .await
             .unwrap();
@@ -383,7 +387,7 @@ mod postgres {
                 .len(),
             19
         );
-        assert_eq!(service.list_settings(actor).await.unwrap().len(), 5);
+        assert_eq!(service.list_settings(actor).await.unwrap().len(), 9);
         let initial_company = service.company(actor).await.unwrap();
         assert_eq!(initial_company.name, "基础资料测试租户");
         let company = service

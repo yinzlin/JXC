@@ -113,6 +113,8 @@ pub(crate) async fn post_in_transaction(
              WHERE b.tenant_id=?1 AND b.bill_type='check' \
                AND b.status IN ('submitted','approved','executing') \
                AND b.warehouse_id=?2 AND d.sku_id=?3 AND d.batch_no=?4 \
+               AND COALESCE((SELECT json_extract(s.value_json,'$') FROM system_settings s \
+                 WHERE s.tenant_id=?1 AND s.setting_key='inventory.check.freeze_mode'),'strict')='strict' \
                AND (?5 IS NULL OR b.id<>?5) LIMIT 1",
     )
     .bind(entry.tenant_id.to_string())

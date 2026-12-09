@@ -6,6 +6,7 @@ mod foundation_ui;
 mod inventory;
 mod layout;
 mod master_data;
+mod notifications;
 mod opening_ui;
 mod orders;
 mod price_strategy_ui;

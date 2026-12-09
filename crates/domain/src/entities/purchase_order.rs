@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     DomainError, DomainEvent, EventLine, PartnerId, ProductId, ProductUnit, PurchaseOrderId,
-    PurchaseOrderLineId, TenantId, UnitSnapshot, WarehouseId, validate_input_quantity,
+    PurchaseOrderLineId, TenantId, UnitSnapshot, UserId, WarehouseId, validate_input_quantity,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -15,6 +15,9 @@ pub enum PurchaseOrderStatus {
     PartiallyReceived,
     Completed,
     Cancelled,
+    /// Closed by an authorized user with unreceived quantities retained as
+    /// a permanent short-receipt difference. No further receipts are allowed.
+    ClosedShort,
 }
 
 impl PurchaseOrderStatus {
@@ -25,6 +28,7 @@ impl PurchaseOrderStatus {
             Self::PartiallyReceived => "partially_received",
             Self::Completed => "completed",
             Self::Cancelled => "cancelled",
+            Self::ClosedShort => "closed_short",
         }
     }
 }
@@ -117,6 +121,9 @@ pub struct PurchaseOrder {
     pub status: PurchaseOrderStatus,
     pub lines: Vec<PurchaseOrderLine>,
     pub total_amount: Decimal,
+    pub close_reason: Option<String>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub closed_by: Option<UserId>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -154,6 +161,9 @@ impl PurchaseOrder {
             status: PurchaseOrderStatus::Draft,
             lines,
             total_amount,
+            close_reason: None,
+            closed_at: None,
+            closed_by: None,
             created_at: now,
             updated_at: now,
         })
@@ -183,6 +193,50 @@ impl PurchaseOrder {
                 expected: "draft 或 submitted".into(),
             }),
         }
+    }
+
+    /// Close an under-received order while preserving every line's ordered,
+    /// received and remaining quantities. Only submitted/partially received
+    /// orders with an actual positive shortage can be closed this way.
+    pub fn close_short(
+        &mut self,
+        reason: &str,
+        operator: UserId,
+    ) -> Result<Vec<(PurchaseOrderLineId, Decimal)>, DomainError> {
+        if !matches!(
+            self.status,
+            PurchaseOrderStatus::Submitted | PurchaseOrderStatus::PartiallyReceived
+        ) {
+            return Err(DomainError::InvalidState {
+                actual: self.status.as_str().into(),
+                expected: "submitted 或 partially_received".into(),
+            });
+        }
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(DomainError::validation("短交结案必须填写原因"));
+        }
+        if reason.chars().count() > 500 {
+            return Err(DomainError::validation("短交结案原因不能超过 500 个字符"));
+        }
+        let shortages: Vec<_> = self
+            .lines
+            .iter()
+            .filter(|line| line.remaining() > Decimal::ZERO)
+            .map(|line| (line.id, line.remaining()))
+            .collect();
+        if shortages.is_empty() {
+            return Err(DomainError::validation(
+                "订单已全部到货，不能按短交结案；请使用正常完成状态",
+            ));
+        }
+        let now = Utc::now();
+        self.status = PurchaseOrderStatus::ClosedShort;
+        self.close_reason = Some(reason.to_string());
+        self.closed_at = Some(now);
+        self.closed_by = Some(operator);
+        self.updated_at = now;
+        Ok(shortages)
     }
 
     pub fn receive(&mut self, receipts: &[ReceiptLine]) -> Result<DomainEvent, DomainError> {

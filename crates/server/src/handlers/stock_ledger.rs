@@ -11,6 +11,7 @@ use crate::{auth::AuthContext, error::ApiErrorResponse, handlers::ok, state::App
 pub struct StockLedgerQuery {
     pub sku_id: Option<String>,
     pub days: Option<i64>,
+    pub warehouse_id: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -49,6 +50,31 @@ pub async fn list_stock_flows_v2(
         .await?)
 }
 
+pub async fn list_expired_release_audits(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<StockLedgerQuery>,
+) -> Result<Json<ApiResponse<Page<ExpiredReleaseAuditDto>>>, ApiErrorResponse> {
+    let warehouse_id = query
+        .warehouse_id
+        .as_deref()
+        .map(parse_uuid)
+        .transpose()?
+        .map(jxc_domain::WarehouseId::from);
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    let page = state
+        .stock_query
+        .expired_release_audits(context.actor, warehouse_id, limit, offset)
+        .await?;
+    ok(Page::new(
+        page.items,
+        page.total,
+        limit.clamp(1, 200),
+        offset.max(0),
+    ))
+}
+
 pub async fn list_expiring_stocks_v2(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -67,13 +93,12 @@ pub async fn list_expiring_stocks_v2(
 
 fn parse_sku(value: Option<String>) -> Result<Option<jxc_domain::SkuId>, ApiErrorResponse> {
     value
-        .map(|value| {
-            value
-                .parse::<uuid::Uuid>()
-                .map(jxc_domain::SkuId::from)
-                .map_err(|_| {
-                    ApiErrorResponse::from(jxc_application::AppError::validation("SKU ID 无效"))
-                })
-        })
+        .map(|value| parse_uuid(&value).map(jxc_domain::SkuId::from))
         .transpose()
+}
+
+fn parse_uuid(value: &str) -> Result<uuid::Uuid, ApiErrorResponse> {
+    value
+        .parse::<uuid::Uuid>()
+        .map_err(|_| ApiErrorResponse::from(jxc_application::AppError::validation("ID 无效")))
 }

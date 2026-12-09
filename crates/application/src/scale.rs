@@ -6,9 +6,7 @@ use jxc_domain::{
     ScaleDevice, ScaleDeviceId, ScaleRepository, ScaleRule, ScaleValueKind, WarehouseRepository,
 };
 
-use crate::{
-    ActorContext, AppError, ScaleWritePort, master_data::product_dto, require_admin,
-};
+use crate::{ActorContext, AppError, ScaleWritePort, master_data::product_dto, require_admin};
 
 pub struct ScaleService {
     scale: Arc<dyn ScaleRepository>,
@@ -35,10 +33,7 @@ impl ScaleService {
         }
     }
 
-    pub async fn list_devices(
-        &self,
-        actor: ActorContext,
-    ) -> Result<Vec<ScaleDeviceDto>, AppError> {
+    pub async fn list_devices(&self, actor: ActorContext) -> Result<Vec<ScaleDeviceDto>, AppError> {
         require_admin(actor.role)?;
         let mut result = Vec::new();
         for device in self.scale.devices(actor.tenant_id).await? {
@@ -79,10 +74,8 @@ impl ScaleService {
                 check_digit: request.check_digit,
             },
         )?;
-        self.device_dto(
-            ScaleWritePort::create_device(self.writer.as_ref(), &device, key).await?,
-        )
-        .await
+        self.device_dto(ScaleWritePort::create_device(self.writer.as_ref(), &device, key).await?)
+            .await
     }
 
     pub async fn update_device(
@@ -123,10 +116,8 @@ impl ScaleService {
             },
             request.active,
         )?;
-        self.device_dto(
-            ScaleWritePort::update_device(self.writer.as_ref(), &device, key).await?,
-        )
-        .await
+        self.device_dto(ScaleWritePort::update_device(self.writer.as_ref(), &device, key).await?)
+            .await
     }
 
     pub async fn delete_device(
@@ -183,19 +174,17 @@ impl ScaleService {
         }
         let device = self
             .scale
-            .device(actor.tenant_id, ScaleDeviceId::from(request.scale_device_id))
+            .device(
+                actor.tenant_id,
+                ScaleDeviceId::from(request.scale_device_id),
+            )
             .await?
             .ok_or_else(|| DomainError::not_found("电子秤设备不存在"))?;
         if !device.active {
             return Err(DomainError::validation("电子秤设备已停用").into());
         }
         let plu = normalize_plu_for_device(&request.plu, &device)?;
-        let code = ProductScaleCode::new(
-            actor.tenant_id,
-            device.id,
-            product_id,
-            plu,
-        )?;
+        let code = ProductScaleCode::new(actor.tenant_id, device.id, product_id, plu)?;
         Ok(scale_code_dto(
             ScaleWritePort::create_product_scale_code(self.writer.as_ref(), &code, key).await?,
             &device,

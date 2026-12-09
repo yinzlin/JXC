@@ -4,10 +4,10 @@ use anyhow::Result;
 use jxc_application::{
     AdminBootstrap, AppError, AuthService, CatalogService, DatabaseHealth,
     DefaultDocumentNumberGenerator, DefaultPriceStrategy, DocumentNumberGenerator,
-    FoundationService, GoodsService, InventoryService, MasterDataService, OpeningService,
-    OutboxDispatcher, OutboxRepository, PasswordHasher, PriceStrategy, PriceStrategyService,
-    PurchaseService, RateLimitStore, SalesService, ScaleService, StockBillService,
-    StockQueryService, StockReservationService,
+    ExpiryNotificationRepository, ExpiryNotificationService, FoundationService, GoodsService,
+    InventoryService, MasterDataService, OpeningService, OutboxDispatcher, OutboxRepository,
+    PasswordHasher, PriceStrategy, PriceStrategyService, PurchaseService, RateLimitStore,
+    SalesService, ScaleService, StockBillService, StockQueryService, StockReservationService,
 };
 use jxc_domain::*;
 use jxc_infrastructure::Argon2PasswordHasher;
@@ -51,7 +51,8 @@ pub async fn build(config: &Config) -> Result<Option<AppState>> {
 #[cfg(feature = "postgres")]
 async fn build_postgres(config: &Config) -> Result<Option<AppState>> {
     use jxc_infrastructure::{
-        PgAdminBootstrap, PgCatalogWriter, PgDatabase, PgFoundationWriter, PgInventoryWriter,
+        PgAdminBootstrap, PgCatalogWriter, PgDatabase, PgExpiryNotificationRepository,
+        PgFoundationWriter, PgInventoryWriter,
         PgMasterDataWriter, PgMigrator, PgOpeningWriter, PgOutboxRepository, PgPurchaseOrderWriter,
         PgRepositories, PgSalesOrderWriter, PgSkuGenerator,
     };
@@ -102,17 +103,20 @@ async fn build_postgres(config: &Config) -> Result<Option<AppState>> {
         sku_gen,
     )
     .await;
-    spawn_outbox(PgOutboxRepository::new(pool));
+    spawn_outbox(
+        PgOutboxRepository::new(pool.clone()),
+        Arc::new(PgExpiryNotificationRepository::new(pool)),
+    );
     Ok(Some(state))
 }
 
 #[cfg(feature = "sqlite")]
 async fn build_sqlite(config: &Config) -> Result<Option<AppState>> {
     use jxc_infrastructure::{
-        SqliteAdminBootstrap, SqliteCatalogWriter, SqliteDatabase, SqliteFoundationWriter,
-        SqliteInventoryWriter, SqliteMasterDataWriter, SqliteMigrator, SqliteOpeningWriter,
-        SqliteOutboxRepository, SqlitePurchaseOrderWriter, SqliteRepositories,
-        SqliteSalesOrderWriter, SqliteSkuGenerator,
+        SqliteAdminBootstrap, SqliteCatalogWriter, SqliteDatabase,
+        SqliteExpiryNotificationRepository, SqliteFoundationWriter, SqliteInventoryWriter,
+        SqliteMasterDataWriter, SqliteMigrator, SqliteOpeningWriter, SqliteOutboxRepository,
+        SqlitePurchaseOrderWriter, SqliteRepositories, SqliteSalesOrderWriter, SqliteSkuGenerator,
     };
     use sqlx::sqlite::{
         SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
@@ -182,7 +186,10 @@ async fn build_sqlite(config: &Config) -> Result<Option<AppState>> {
         sku_gen,
     )
     .await;
-    spawn_outbox(SqliteOutboxRepository::new(pool));
+    spawn_outbox(
+        SqliteOutboxRepository::new(pool.clone()),
+        Arc::new(SqliteExpiryNotificationRepository::new(pool)),
+    );
     Ok(Some(state))
 }
 
@@ -242,6 +249,7 @@ struct RepositoryHandles {
     goods: Arc<dyn GoodsRepository>,
     units: Arc<dyn UnitRepository>,
     stock_query: Arc<dyn jxc_application::StockLedgerQueryRepository>,
+    expiry_notifications: Arc<dyn ExpiryNotificationRepository>,
     stock_reservations: Arc<dyn jxc_application::StockReservationRepository>,
 }
 
@@ -282,6 +290,9 @@ impl RepositoryHandles {
             stock_query: Arc::new(jxc_infrastructure::PgStockQueryRepository::new(
                 repositories.pool.clone(),
             )),
+            expiry_notifications: Arc::new(
+                jxc_infrastructure::PgExpiryNotificationRepository::new(repositories.pool.clone()),
+            ),
             stock_reservations: Arc::new(jxc_infrastructure::PgStockReservationRepository::new(
                 repositories.pool.clone(),
             )),
@@ -326,6 +337,11 @@ impl RepositoryHandles {
             stock_query: Arc::new(jxc_infrastructure::SqliteStockQueryRepository::new(
                 repositories.pool().clone(),
             )),
+            expiry_notifications: Arc::new(
+                jxc_infrastructure::SqliteExpiryNotificationRepository::new(
+                    repositories.pool().clone(),
+                ),
+            ),
             stock_reservations: Arc::new(
                 jxc_infrastructure::SqliteStockReservationRepository::new(
                     repositories.pool().clone(),
@@ -369,6 +385,11 @@ async fn assemble_state(
         repositories.stock_query,
         repositories.warehouse_scopes.clone(),
     ));
+    let expiry_notifications = Arc::new(ExpiryNotificationService::new(
+        repositories.expiry_notifications.clone(),
+        repositories.warehouse_scopes.clone(),
+    ));
+    spawn_expiry_scanner(repositories.expiry_notifications);
     let stock_reservations = Arc::new(StockReservationService::new(
         repositories.stock_reservations,
         repositories.warehouse_scopes.clone(),
@@ -424,6 +445,7 @@ async fn assemble_state(
         stock_bills,
         goods,
         stock_query,
+        expiry_notifications,
         stock_reservations,
         inventory: Arc::new(InventoryService::new(
             repositories.stock,
@@ -477,17 +499,37 @@ async fn build_rate_limiter(config: &Config) -> RateLimiter {
     }
 }
 
-fn spawn_outbox<R>(repository: R)
+fn spawn_outbox<R>(repository: R, expiry_repository: Arc<dyn ExpiryNotificationRepository>)
 where
     R: OutboxRepository + Send + 'static,
 {
     tokio::spawn(async move {
-        let dispatcher = OutboxDispatcher::new(repository, vec![SalesShippedTracingHandler]);
+        let dispatcher = OutboxDispatcher::new(
+            repository,
+            vec![
+                Arc::new(SalesShippedTracingHandler)
+                    as Arc<dyn jxc_application::DomainEventHandler>,
+                Arc::new(crate::expiry_webhook::ExpiryWebhookHandler::new(
+                    expiry_repository,
+                )),
+            ],
+        );
         loop {
             if let Err(error) = dispatcher.dispatch_once().await {
                 tracing::error!(%error, "outbox dispatch failed");
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+}
+
+fn spawn_expiry_scanner(repository: Arc<dyn ExpiryNotificationRepository>) {
+    tokio::spawn(async move {
+        loop {
+            if let Err(error) = repository.scan_expiry_alerts(chrono::Utc::now()).await {
+                tracing::warn!(%error, "expiry alert scan failed");
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
 }

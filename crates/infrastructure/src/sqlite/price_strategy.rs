@@ -1,11 +1,14 @@
 use async_trait::async_trait;
-use sqlx::{QueryBuilder, SqlitePool, AssertSqlSafe};
+use sqlx::{AssertSqlSafe, QueryBuilder, SqlitePool};
 
 use jxc_domain::*;
 
 use crate::{
     error::{InfraError, database_to_domain},
-    sqlite::support::{boolean, datetime, decimal, optional_datetime, optional_text, optional_uuid, text, timestamp, uuid},
+    sqlite::support::{
+        boolean, datetime, decimal, optional_datetime, optional_text, optional_uuid, text,
+        timestamp, uuid,
+    },
 };
 
 const COLUMNS: &str = "id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at";
@@ -106,13 +109,16 @@ impl PriceStrategyRepository for SqlitePriceStrategyRepository {
         tenant_id: TenantId,
         id: PriceStrategyId,
     ) -> Result<Option<PriceStrategy>, DomainError> {
-        let row = sqlx::query(AssertSqlSafe(format!("SELECT {COLUMNS} FROM price_strategies WHERE tenant_id=?1 AND id=?2")))
-            .bind(tenant_id.to_string())
-            .bind(id.to_string())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(database_to_domain)?;
-        row.map(|r| map_strategy(&r).map_err(|e: InfraError| -> DomainError { e.into() })).transpose()
+        let row = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM price_strategies WHERE tenant_id=?1 AND id=?2"
+        )))
+        .bind(tenant_id.to_string())
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_to_domain)?;
+        row.map(|r| map_strategy(&r).map_err(|e: InfraError| -> DomainError { e.into() }))
+            .transpose()
     }
 
     async fn list(
@@ -123,7 +129,8 @@ impl PriceStrategyRepository for SqlitePriceStrategyRepository {
         partner_id: Option<PartnerId>,
         pagination: Pagination,
     ) -> Result<Page<PriceStrategy>, DomainError> {
-        let mut count_qb = QueryBuilder::new("SELECT COUNT(*) FROM price_strategies WHERE tenant_id=");
+        let mut count_qb =
+            QueryBuilder::new("SELECT COUNT(*) FROM price_strategies WHERE tenant_id=");
         count_qb.push_bind(tenant_id.to_string());
         if let Some(k) = kind {
             count_qb.push(" AND kind=").push_bind(k.as_str());
@@ -134,12 +141,15 @@ impl PriceStrategyRepository for SqlitePriceStrategyRepository {
         if let Some(pid) = partner_id {
             count_qb.push(" AND partner_id=").push_bind(pid.to_string());
         }
-        let total: i64 = count_qb.build_query_scalar()
+        let total: i64 = count_qb
+            .build_query_scalar()
             .fetch_one(&self.pool)
             .await
             .map_err(database_to_domain)?;
 
-        let mut list_qb = QueryBuilder::new(format!("SELECT {COLUMNS} FROM price_strategies WHERE tenant_id="));
+        let mut list_qb = QueryBuilder::new(format!(
+            "SELECT {COLUMNS} FROM price_strategies WHERE tenant_id="
+        ));
         list_qb.push_bind(tenant_id.to_string());
         if let Some(k) = kind {
             list_qb.push(" AND kind=").push_bind(k.as_str());
@@ -150,14 +160,18 @@ impl PriceStrategyRepository for SqlitePriceStrategyRepository {
         if let Some(pid) = partner_id {
             list_qb.push(" AND partner_id=").push_bind(pid.to_string());
         }
-        list_qb.push(" ORDER BY created_at DESC LIMIT ").push_bind(pagination.limit);
+        list_qb
+            .push(" ORDER BY created_at DESC LIMIT ")
+            .push_bind(pagination.limit);
         list_qb.push(" OFFSET ").push_bind(pagination.offset);
 
-        let rows = list_qb.build()
+        let rows = list_qb
+            .build()
             .fetch_all(&self.pool)
             .await
             .map_err(database_to_domain)?;
-        let items = rows.iter()
+        let items = rows
+            .iter()
             .map(|r| map_strategy(r).map_err(|e: InfraError| -> DomainError { e.into() }))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Page { items, total })

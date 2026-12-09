@@ -1,6 +1,7 @@
 mod auth;
 mod error;
 mod events;
+mod expiry_notifications;
 mod foundation;
 mod goods_service;
 mod ledger_v2;
@@ -18,6 +19,7 @@ mod stock_reservations;
 pub use auth::*;
 pub use error::AppError;
 pub use events::*;
+pub use expiry_notifications::*;
 pub use foundation::*;
 pub use goods_service::*;
 pub use ledger_v2::*;

@@ -1,4 +1,5 @@
 mod auth;
+mod expiry_notifications;
 mod food;
 mod foundation;
 mod goods;
@@ -14,6 +15,7 @@ mod stock_ledger;
 mod stock_reservations;
 
 pub use auth::*;
+pub use expiry_notifications::*;
 pub use food::*;
 pub use foundation::*;
 pub use goods::*;

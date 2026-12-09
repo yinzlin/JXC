@@ -457,6 +457,70 @@ impl DictionaryEntry {
     }
 }
 
+pub const CHECK_FREEZE_MODE_SETTING_KEY: &str = "inventory.check.freeze_mode";
+pub const CHECK_GAIN_COST_METHOD_SETTING_KEY: &str = "inventory.check.gain_cost_method";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CountFreezeMode {
+    /// Submitted/approved counts block all other postings on snapshot rows.
+    #[default]
+    Strict,
+    /// Other postings are allowed, but count execution rejects drift between
+    /// its frozen snapshot and the current book quantity.
+    Snapshot,
+}
+
+impl CountFreezeMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "strict" => Some(Self::Strict),
+            "snapshot" => Some(Self::Snapshot),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Snapshot => "snapshot",
+        }
+    }
+
+    pub fn blocks_other_postings(self) -> bool {
+        self == Self::Strict
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CheckGainCostMethod {
+    /// Current moving-average cost of the counted stock row.
+    #[default]
+    Average,
+    /// Most recent receipt cost for the same SKU/warehouse/batch.
+    LastReceipt,
+    /// Explicit unit price on the count detail line.
+    Specified,
+}
+
+impl CheckGainCostMethod {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "average" => Some(Self::Average),
+            "last_receipt" => Some(Self::LastReceipt),
+            "specified" => Some(Self::Specified),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Average => "average",
+            Self::LastReceipt => "last_receipt",
+            Self::Specified => "specified",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SystemSetting {
     pub id: Uuid,
@@ -495,6 +559,40 @@ impl SystemSetting {
                 .ok_or_else(|| DomainError::validation("成本核算方式必须是字符串"))?;
             if !matches!(method, "moving_average" | "monthly_average" | "fifo") {
                 return Err(DomainError::validation("成本核算方式无效"));
+            }
+        }
+        if self.setting_key == CHECK_FREEZE_MODE_SETTING_KEY
+            && self
+                .value
+                .as_str()
+                .and_then(CountFreezeMode::parse)
+                .is_none()
+        {
+            return Err(DomainError::validation(
+                "盘点冻结策略必须是 strict（冻结）或 snapshot（快照重算）",
+            ));
+        }
+        if self.setting_key == CHECK_GAIN_COST_METHOD_SETTING_KEY
+            && self
+                .value
+                .as_str()
+                .and_then(CheckGainCostMethod::parse)
+                .is_none()
+        {
+            return Err(DomainError::validation(
+                "盘盈成本策略必须是 average、last_receipt 或 specified",
+            ));
+        }
+        if self.setting_key == "stock.expiry.warning_days" {
+            let days = self.value.as_i64().or_else(|| {
+                self.value
+                    .as_str()
+                    .and_then(|value| value.parse::<i64>().ok())
+            });
+            if !days.is_some_and(|days| (1..=3650).contains(&days)) {
+                return Err(DomainError::validation(
+                    "效期预警天数必须是 1 到 3650 的整数",
+                ));
             }
         }
         if self.setting_key == FOOD_EXTENSION_SETTING_KEY && !self.value.is_boolean() {
@@ -583,6 +681,21 @@ pub fn default_system_settings(
             "inventory.costing_method",
             serde_json::json!("moving_average"),
             Some("默认成本核算参数；当前尚未接入完整成本核算引擎"),
+        ),
+        (
+            CHECK_FREEZE_MODE_SETTING_KEY,
+            serde_json::json!("strict"),
+            Some("盘点冻结策略：strict 冻结同批次其他作业；snapshot 允许作业并在执行前重算快照"),
+        ),
+        (
+            CHECK_GAIN_COST_METHOD_SETTING_KEY,
+            serde_json::json!("average"),
+            Some("盘盈成本：average 当前正库存均价；last_receipt 同批次最近非盘点入库价；specified 明细单价"),
+        ),
+        (
+            "stock.expiry.warning_days",
+            serde_json::json!(30),
+            Some("效期提前预警天数（1-3650）；已过期批次始终预警"),
         ),
         (
             FOOD_EXTENSION_SETTING_KEY,
@@ -733,7 +846,7 @@ mod tests {
         }));
 
         let settings = default_system_settings(tenant_id, None);
-        assert_eq!(settings.len(), 6);
+        assert_eq!(settings.len(), 9);
         for setting in &settings {
             setting.validate().unwrap();
         }
@@ -742,6 +855,62 @@ mod tests {
             .find(|setting| setting.setting_key == FOOD_EXTENSION_SETTING_KEY)
             .unwrap();
         assert_eq!(food.value, serde_json::json!(false));
+    }
+
+    #[test]
+    fn count_policy_settings_accept_only_supported_values() {
+        let tenant_id = TenantId::new();
+        let now = Utc::now();
+        let mut setting = SystemSetting {
+            id: Uuid::now_v7(),
+            tenant_id,
+            setting_key: CHECK_FREEZE_MODE_SETTING_KEY.into(),
+            value: serde_json::json!("snapshot"),
+            description: None,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        setting.validate().unwrap();
+        setting.value = serde_json::json!("invalid");
+        assert!(setting.validate().is_err());
+        setting.value = serde_json::json!(true);
+        assert!(setting.validate().is_err());
+
+        setting.setting_key = CHECK_GAIN_COST_METHOD_SETTING_KEY.into();
+        for method in ["average", "last_receipt", "specified"] {
+            setting.value = serde_json::json!(method);
+            setting.validate().unwrap();
+        }
+        setting.value = serde_json::json!("fifo");
+        assert!(setting.validate().is_err());
+    }
+
+    #[test]
+    fn expiry_warning_days_are_bounded_integers() {
+        let mut setting = SystemSetting {
+            id: Uuid::now_v7(),
+            tenant_id: TenantId::new(),
+            setting_key: "stock.expiry.warning_days".into(),
+            value: serde_json::json!(30),
+            description: None,
+            updated_by: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        setting.validate().unwrap();
+        setting.value = serde_json::json!("3650");
+        setting.validate().unwrap();
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!(3651),
+            serde_json::json!(1.5),
+            serde_json::json!("not-a-number"),
+            serde_json::json!(true),
+        ] {
+            setting.value = invalid;
+            assert!(setting.validate().is_err());
+        }
     }
 
     #[test]

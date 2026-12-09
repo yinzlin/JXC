@@ -692,7 +692,7 @@ async fn pg_count_freeze_void_and_expired_release_follow_the_same_boundaries() {
 
     use jxc_application::StockLedgerQueryRepository;
     use jxc_infrastructure::PgStockQueryRepository;
-    let query = PgStockQueryRepository::new(pool);
+    let query = PgStockQueryRepository::new(pool.clone());
     let readable = std::collections::BTreeSet::from([warehouse]);
     let expiring = query
         .list_expiring(tenant, Some(&readable), 30, 100, 0)
@@ -707,4 +707,165 @@ async fn pg_count_freeze_void_and_expired_release_follow_the_same_boundaries() {
         .await
         .unwrap();
     assert!(hidden.is_empty(), "临期查询必须在 SQL 层应用仓库集合");
+
+    sqlx::query(
+        "INSERT INTO audit_logs (id,tenant_id,user_id,action,object_type,object_id,detail) \
+         VALUES (gen_random_uuid(),$1,NULL,'stock.expired_release','stock_bill',$2, \
+                 '{\"reason\":\"PG 放行审计验证\"}'::jsonb)",
+    )
+    .bind(tenant.as_uuid())
+    .bind(sale.id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let audits = query
+        .list_expired_release_audits(tenant, &readable, Some(warehouse), 20, 0)
+        .await
+        .unwrap();
+    assert_eq!(audits.total, 1);
+    assert_eq!(audits.items.len(), 1);
+    assert_eq!(audits.items[0].bill_id, sale.id.as_uuid());
+    assert_eq!(audits.items[0].reason, "PG 放行审计验证");
+    let hidden_audits = query
+        .list_expired_release_audits(tenant, &no_access, None, 20, 0)
+        .await
+        .unwrap();
+    assert_eq!(hidden_audits.total, 0, "审计不得绕过单据仓库可读范围");
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn pg_snapshot_recount_and_specified_gain_cost_work_with_zero_snapshot() {
+    let (pool, tenant, warehouse, sku) = fixture().await;
+    let repository = PgStockBillRepository::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO system_settings (id,tenant_id,setting_key,value_json) \
+         VALUES (gen_random_uuid(),$1,'inventory.check.freeze_mode','\"snapshot\"'::jsonb), \
+                (gen_random_uuid(),$1,'inventory.check.gain_cost_method','\"specified\"'::jsonb)",
+    )
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut incoming = bill(tenant, warehouse, sku, "PI-PG-RECOUNT-FUND");
+    incoming.details[0].quantity = Qty4::from_raw(100_000);
+    repository
+        .create(&incoming, "pg-recount-fund-create")
+        .await
+        .unwrap();
+    incoming.transition(StockBillStatus::Submitted).unwrap();
+    let saved = repository
+        .save_status(&incoming, "pg-recount-fund-submit")
+        .await
+        .unwrap();
+    incoming.version = saved.version;
+    incoming.transition(StockBillStatus::Approved).unwrap();
+    let saved = repository
+        .save_status(&incoming, "pg-recount-fund-approve")
+        .await
+        .unwrap();
+    incoming.version = saved.version;
+    repository
+        .execute(
+            tenant,
+            ExecuteStockBill {
+                bill_id: incoming.id,
+                lines: vec![],
+                idempotency_key: "pg-recount-fund-execute".into(),
+                release_expired: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut count = bill_of_type(
+        tenant,
+        warehouse,
+        sku,
+        "CK-PG-RECOUNT",
+        StockBillType::Check,
+        None,
+    );
+    count.details[0].quantity = Qty4::ZERO;
+    count.details[0].unit_price = Some(Price6::from_raw(4_250_000));
+    let detail_id = count.details[0].id;
+    repository
+        .create(&count, "pg-recount-count-create")
+        .await
+        .unwrap();
+    count.transition(StockBillStatus::Submitted).unwrap();
+    let saved = repository
+        .save_status(&count, "pg-recount-count-submit")
+        .await
+        .unwrap();
+    count.version = saved.version;
+
+    let mut sale = bill_of_type(
+        tenant,
+        warehouse,
+        sku,
+        "SO-PG-RECOUNT",
+        StockBillType::SaleOut,
+        None,
+    );
+    sale.details[0].quantity = Qty4::from_raw(30_000);
+    repository
+        .create(&sale, "pg-recount-sale-create")
+        .await
+        .unwrap();
+    sale.transition(StockBillStatus::Submitted).unwrap();
+    let saved = repository
+        .save_status(&sale, "pg-recount-sale-submit")
+        .await
+        .unwrap();
+    sale.version = saved.version;
+    sale.transition(StockBillStatus::Approved).unwrap();
+    let saved = repository
+        .save_status(&sale, "pg-recount-sale-approve")
+        .await
+        .unwrap();
+    sale.version = saved.version;
+    repository
+        .execute(
+            tenant,
+            ExecuteStockBill {
+                bill_id: sale.id,
+                lines: vec![],
+                idempotency_key: "pg-recount-sale-execute".into(),
+                release_expired: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (recounted, changes) = repository.recount_check(tenant, count.id).await.unwrap();
+    assert_eq!(recounted.details[0].quantity, Qty4::from_raw(70_000));
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].previous_quantity, Qty4::from_raw(100_000));
+
+    count = recounted;
+    count.transition(StockBillStatus::Approved).unwrap();
+    let saved = repository
+        .save_status(&count, "pg-recount-count-approve")
+        .await
+        .unwrap();
+    count.version = saved.version;
+    let closed = repository
+        .execute(
+            tenant,
+            ExecuteStockBill {
+                bill_id: count.id,
+                lines: vec![ExecuteStockBillLine {
+                    detail_id,
+                    quantity: Qty4::from_raw(80_000),
+                }],
+                idempotency_key: "pg-recount-count-execute".into(),
+                release_expired: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed.status, StockBillStatus::Closed);
+    assert_eq!(closed.details[0].cost_amount.unwrap().to_string(), "4.2500");
 }

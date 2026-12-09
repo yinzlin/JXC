@@ -119,6 +119,25 @@ pub async fn receive_purchase_order(
         .map_err(ApiErrorResponse::from)?)
 }
 
+pub async fn close_purchase_short(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    IdempotencyKey(idempotency_key): IdempotencyKey,
+    Json(request): Json<ClosePurchaseShortRequest>,
+) -> Result<Json<ApiResponse<PurchaseOrderDto>>, ApiErrorResponse> {
+    ok(state
+        .purchase
+        .close_short(
+            actor(&context),
+            PurchaseOrderId::from(id),
+            request,
+            idempotency_key.as_str(),
+        )
+        .await
+        .map_err(ApiErrorResponse::from)?)
+}
+
 pub async fn list_sales_orders(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,

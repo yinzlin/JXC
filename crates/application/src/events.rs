@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use jxc_domain::DomainEvent;
@@ -25,13 +27,13 @@ pub trait OutboxRepository: Send + Sync {
     async fn mark_failed(&self, id: &str, error: &str) -> Result<(), AppError>;
 }
 
-pub struct OutboxDispatcher<R, H> {
+pub struct OutboxDispatcher<R> {
     repository: R,
-    handlers: Vec<H>,
+    handlers: Vec<Arc<dyn DomainEventHandler>>,
 }
 
-impl<R, H> OutboxDispatcher<R, H> {
-    pub fn new(repository: R, handlers: Vec<H>) -> Self {
+impl<R> OutboxDispatcher<R> {
+    pub fn new(repository: R, handlers: Vec<Arc<dyn DomainEventHandler>>) -> Self {
         Self {
             repository,
             handlers,
@@ -39,10 +41,9 @@ impl<R, H> OutboxDispatcher<R, H> {
     }
 }
 
-impl<R, H> OutboxDispatcher<R, H>
+impl<R> OutboxDispatcher<R>
 where
     R: OutboxRepository,
-    H: DomainEventHandler,
 {
     pub async fn dispatch_once(&self) -> Result<usize, AppError> {
         let messages = self.repository.fetch_pending(100).await?;

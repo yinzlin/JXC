@@ -605,6 +605,44 @@ async fn postgres_idempotency_replay_matrix_preserves_entities_and_side_effects(
         .unwrap();
     assert_eq!(received.lines[0].received_quantity, Decimal::from(1));
     assert_eq!(received_replay.lines[0].received_quantity, Decimal::from(1));
+    let close_request = ClosePurchaseShortRequest {
+        reason: "PG 短交差异不再补发".into(),
+    };
+    let closed = purchase
+        .close_short(
+            actor,
+            purchase_order.id.into(),
+            close_request.clone(),
+            "purchase-short-close-replay",
+        )
+        .await
+        .unwrap();
+    let closed_replay = purchase
+        .close_short(
+            actor,
+            purchase_order.id.into(),
+            close_request,
+            "purchase-short-close-replay",
+        )
+        .await
+        .unwrap();
+    assert_eq!(closed.status, "closed_short");
+    assert_eq!(closed.lines[0].remaining_quantity, Decimal::from(1));
+    assert_eq!(closed.close_reason.as_deref(), Some("PG 短交差异不再补发"));
+    assert_eq!(
+        closed_replay.closed_at.map(|at| at.timestamp_micros()),
+        closed.closed_at.map(|at| at.timestamp_micros())
+    );
+    let short_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs \
+         WHERE tenant_id=$1 AND action='purchase_order.short_close' AND object_id=$2",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(purchase_order.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(short_audits, 1);
 
     let sales_request = CreateSalesOrderRequest {
         customer_id: partner.id,

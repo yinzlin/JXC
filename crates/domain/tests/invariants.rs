@@ -1,8 +1,8 @@
 use jxc_domain::{
     Alias, AliasType, DomainError, MovementType, NameOwnerKind, Partner, PartnerId, PartnerKind,
     Product, ProductId, PurchaseOrder, PurchaseOrderLine, PurchaseOrderStatus, ReceiptLine,
-    SalesOrder, SalesOrderLine, SalesOrderStatus, ShipmentLine, StockMovement, TenantId, Warehouse,
-    WarehouseId,
+    SalesOrder, SalesOrderLine, SalesOrderStatus, ShipmentLine, StockMovement, TenantId, UserId,
+    Warehouse, WarehouseId,
 };
 use rust_decimal::Decimal;
 
@@ -94,6 +94,50 @@ fn purchase_state_machine_supports_partial_and_complete_receipts() {
         .unwrap();
     assert_eq!(order.status, PurchaseOrderStatus::Completed);
     assert_eq!(order.total_amount, Decimal::new(12500, 2));
+}
+
+#[test]
+fn purchase_short_close_preserves_differences_and_blocks_more_receipts() {
+    let operator = UserId::new();
+    let mut order = purchase(Decimal::from(10));
+    assert!(order.close_short("未交", operator).is_err(), "草稿不能结案");
+    order.submit().unwrap();
+    let line_id = order.lines[0].id;
+    order
+        .receive(&[ReceiptLine {
+            line_id,
+            quantity: Decimal::from(4),
+        }])
+        .unwrap();
+
+    assert!(order.close_short("  ", operator).is_err());
+    let shortages = order.close_short("供应商不再补发", operator).unwrap();
+    assert_eq!(shortages, vec![(line_id, Decimal::from(6))]);
+    assert_eq!(order.status, PurchaseOrderStatus::ClosedShort);
+    assert_eq!(order.close_reason.as_deref(), Some("供应商不再补发"));
+    assert_eq!(order.closed_by, Some(operator));
+    assert!(order.closed_at.is_some());
+    assert_eq!(order.lines[0].received_quantity, Decimal::from(4));
+    assert_eq!(order.lines[0].remaining(), Decimal::from(6));
+    assert!(
+        order
+            .receive(&[ReceiptLine {
+                line_id,
+                quantity: Decimal::from(1),
+            }])
+            .is_err(),
+        "短交结案后禁止继续到货"
+    );
+
+    let mut completed = purchase(Decimal::from(2));
+    completed.submit().unwrap();
+    completed
+        .receive(&[ReceiptLine {
+            line_id: completed.lines[0].id,
+            quantity: Decimal::from(2),
+        }])
+        .unwrap();
+    assert!(completed.close_short("无差异", operator).is_err());
 }
 
 #[test]

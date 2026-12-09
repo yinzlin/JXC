@@ -20,6 +20,9 @@ struct PurchaseOrderRow {
     warehouse_id: Uuid,
     status: String,
     total_amount: Decimal,
+    close_reason: Option<String>,
+    closed_at: Option<DateTime<Utc>>,
+    closed_by: Option<Uuid>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -106,7 +109,9 @@ impl PurchaseOrderRepository for PgPurchaseOrderRepository {
 
     async fn update(&self, order: &PurchaseOrder) -> Result<(), DomainError> {
         let result = sqlx::query(
-            r#"UPDATE purchase_orders SET status=$3, total_amount=$4, updated_at=$5
+            r#"UPDATE purchase_orders
+               SET status=$3, total_amount=$4, updated_at=$5,
+                   close_reason=$6, closed_at=$7, closed_by=$8
                WHERE tenant_id=$1 AND id=$2"#,
         )
         .bind(order.tenant_id.as_uuid())
@@ -114,6 +119,9 @@ impl PurchaseOrderRepository for PgPurchaseOrderRepository {
         .bind(order.status.as_str())
         .bind(order.total_amount)
         .bind(order.updated_at)
+        .bind(&order.close_reason)
+        .bind(order.closed_at)
+        .bind(order.closed_by.map(|id| id.as_uuid()))
         .execute(&self.pool)
         .await
         .map_err(database_to_domain)?;
@@ -129,7 +137,8 @@ impl PurchaseOrderRepository for PgPurchaseOrderRepository {
         id: PurchaseOrderId,
     ) -> Result<Option<PurchaseOrder>, DomainError> {
         let row = sqlx::query_as::<_, PurchaseOrderRow>(
-            r#"SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount, created_at, updated_at
+            r#"SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount,
+                      close_reason, closed_at, closed_by, created_at, updated_at
                FROM purchase_orders WHERE tenant_id=$1 AND id=$2"#,
         )
         .bind(tenant_id.as_uuid())
@@ -157,7 +166,8 @@ impl PurchaseOrderRepository for PgPurchaseOrderRepository {
                 .await
                 .map_err(database_to_domain)?;
         let rows = sqlx::query_as::<_, PurchaseOrderRow>(
-            r#"SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount, created_at, updated_at
+            r#"SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount,
+                      close_reason, closed_at, closed_by, created_at, updated_at
                FROM purchase_orders WHERE tenant_id=$1
                ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3"#,
         )
@@ -383,6 +393,9 @@ fn map_purchase_order(
         status: parse_purchase_status(&row.status)?,
         lines,
         total_amount: row.total_amount,
+        close_reason: row.close_reason,
+        closed_at: row.closed_at,
+        closed_by: row.closed_by.map(Into::into),
         created_at: row.created_at,
         updated_at: row.updated_at,
     })

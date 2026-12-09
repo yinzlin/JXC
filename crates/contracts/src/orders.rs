@@ -39,6 +39,10 @@ pub struct PurchaseOrderLineDto {
     pub unit_factor: Decimal,
     pub base_quantity: Decimal,
     pub received_base_quantity: Decimal,
+    /// Ordered input quantity minus cumulatively received input quantity.
+    /// Retained after short-receipt closure as the permanent difference.
+    pub remaining_quantity: Decimal,
+    pub remaining_base_quantity: Decimal,
     pub partner_product_name: Option<String>,
     pub partner_product_code: Option<String>,
 }
@@ -71,6 +75,9 @@ pub struct PurchaseOrderDto {
     pub status: String,
     pub lines: Vec<PurchaseOrderLineDto>,
     pub total_amount: Decimal,
+    pub close_reason: Option<String>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub closed_by: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -99,6 +106,11 @@ pub struct ReceiptLineRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReceivePurchaseRequest {
     pub lines: Vec<ReceiptLineRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClosePurchaseShortRequest {
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

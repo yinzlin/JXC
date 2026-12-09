@@ -139,6 +139,10 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
             post(receive_purchase_order),
         )
         .route(
+            "/purchase-orders/{id}/close-short",
+            post(close_purchase_short),
+        )
+        .route(
             "/sales-orders",
             get(list_sales_orders).post(create_sales_order),
         )
@@ -189,7 +193,9 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
             get(list_stock_bills).post(create_stock_bill),
         )
         .route("/stock-bills/export", get(export_stock_bills))
+        .route("/stock-bills/count-policy", get(get_count_policy))
         .route("/stock-bills/{id}", get(get_stock_bill))
+        .route("/stock-bills/{id}/recount", post(recount_stock_bill))
         .route("/stock-bills/{id}/submit", post(submit_stock_bill))
         .route("/stock-bills/{id}/approve", post(approve_stock_bill))
         .route("/stock-bills/{id}/void", post(void_stock_bill))
@@ -198,8 +204,25 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
             "/stock-bills/{id}/receive-transit",
             post(receive_transit_stock_bill),
         )
+        .route("/v2/expiry-alerts", get(list_expiry_alerts))
+        .route("/v2/expiry-alerts/summary", get(expiry_alert_summary))
+        .route(
+            "/v2/expiry-alerts/read-all",
+            post(mark_all_expiry_alerts_read),
+        )
+        .route("/v2/expiry-alerts/scan", post(scan_expiry_alerts))
+        .route(
+            "/v2/expiry-alerts/webhook-config",
+            get(get_expiry_webhook_config).put(save_expiry_webhook_config),
+        )
+        .route("/v2/expiry-alerts/{id}/read", post(mark_expiry_alert_read))
+        .route("/v2/expiry-alerts/{id}/handle", post(handle_expiry_alert))
         .route("/v2/stocks", get(list_stock_balances_v2))
         .route("/v2/stocks/expiring", get(list_expiring_stocks_v2))
+        .route(
+            "/v2/stocks/expired-release-audits",
+            get(list_expired_release_audits),
+        )
         .route("/v2/stock-flows", get(list_stock_flows_v2))
         .route(
             "/v2/stock-reservations",

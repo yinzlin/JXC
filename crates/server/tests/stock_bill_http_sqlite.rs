@@ -947,6 +947,143 @@ fn transfer_count_and_damage_use_directional_ledger() {
 }
 
 #[test]
+fn purchase_short_close_retains_difference_and_blocks_later_receipts() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "PO-SHORT");
+    let (_, sku) = create_sku(&server, &admin);
+    let product: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "short-product-create",
+        json!({ "sku": "PO-SHORT-P1", "name": "短交测试商品", "unit": "个" }),
+    );
+    server.write::<jxc_contracts::ProductSkuBindingDto>(
+        &admin,
+        Method::POST,
+        "/api/v2/product-sku-bindings",
+        "short-bind-1",
+        json!({ "product_id": product.id, "sku_id": sku }),
+    );
+    let supplier: jxc_contracts::PartnerDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/partners",
+        "short-supplier",
+        json!({
+            "kind": "supplier", "code": "PO-SHORT-SUP", "name": "短交供应商",
+            "contact_name": null, "phone": null
+        }),
+    );
+    let order: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/purchase-orders",
+        "short-po-create",
+        json!({
+            "supplier_id": supplier.id,
+            "warehouse_id": warehouse,
+            "lines": [{ "product_id": product.id, "quantity": "10", "unit_price": "2.5" }]
+        }),
+    );
+    let missing_reason = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/close-short", order.id),
+        "short-close-draft-empty",
+        json!({ "reason": "" }),
+    );
+    assert_eq!(missing_reason.status(), StatusCode::CONFLICT);
+
+    let order: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/submit", order.id),
+        "short-po-submit",
+        json!({}),
+    );
+    let received: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/receive", order.id),
+        "short-recv-4",
+        json!({ "lines": [{ "line_id": order.lines[0].id, "quantity": "4" }] }),
+    );
+    assert_eq!(received.lines[0].remaining_quantity.to_string(), "6");
+    assert_eq!(received.lines[0].remaining_base_quantity.to_string(), "6");
+
+    let empty = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/close-short", order.id),
+        "short-close-empty-reason",
+        json!({ "reason": "   " }),
+    );
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+
+    let closed: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/close-short", order.id),
+        "short-close-main-key",
+        json!({ "reason": "供应商确认剩余 6 个不再补发" }),
+    );
+    assert_eq!(closed.status, "closed_short");
+    assert_eq!(
+        closed.close_reason.as_deref(),
+        Some("供应商确认剩余 6 个不再补发")
+    );
+    assert_eq!(closed.closed_by, Some(login.user.id));
+    assert!(closed.closed_at.is_some());
+    assert_eq!(closed.lines[0].received_quantity.to_string(), "4");
+    assert_eq!(closed.lines[0].remaining_quantity.to_string(), "6");
+
+    let replay: jxc_contracts::PurchaseOrderDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/close-short", order.id),
+        "short-close-main-key",
+        json!({ "reason": "幂等重放不应覆盖原因" }),
+    );
+    assert_eq!(replay.status, "closed_short");
+    assert_eq!(replay.close_reason, closed.close_reason);
+    assert_eq!(
+        replay.closed_at.map(|at| at.timestamp_millis()),
+        closed.closed_at.map(|at| at.timestamp_millis())
+    );
+
+    let blocked = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/purchase-orders/{}/receive", order.id),
+        "short-recv-after-close",
+        json!({ "lines": [{ "line_id": order.lines[0].id, "quantity": "1" }] }),
+    );
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let audit_count: i64 = runtime.block_on(async {
+        let pool = sqlx::SqlitePool::connect(server.process.database.to_str().unwrap())
+            .await
+            .unwrap();
+        let count = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE tenant_id=?1 \
+             AND action='purchase_order.short_close' AND object_id=?2",
+        )
+        .bind(login.user.tenant_id.to_string())
+        .bind(order.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        count
+    });
+    assert_eq!(audit_count, 1, "幂等重放不得重复写逐行差异审计");
+}
+
+#[test]
 fn returns_require_source_and_respect_returnable_quantity() {
     let server = TestServer::start();
     let admin = server.client();
@@ -1635,6 +1772,40 @@ fn expired_batch_requires_audited_release_and_open_count_freezes_stock() {
     });
     assert_eq!(audit_count, 1);
 
+    let audits: jxc_contracts::Page<jxc_contracts::ExpiredReleaseAuditDto> =
+        decode(server.get_response(
+            &admin,
+            "/api/v2/stocks/expired-release-audits?limit=20&offset=0",
+        ));
+    assert_eq!(audits.total, 1);
+    assert_eq!(audits.items.len(), 1);
+    assert_eq!(audits.items[0].bill_id, sale.id);
+    assert_eq!(audits.items[0].bill_no, sale.bill_no);
+    assert_eq!(audits.items[0].reason, "临期促销，负责人已批准");
+    assert_eq!(audits.items[0].warehouse_id, Some(warehouse));
+    assert_eq!(
+        audits.items[0].operator_user_id,
+        Some(login.user.id),
+        "审计列表应关联实际操作人"
+    );
+    let filtered: jxc_contracts::Page<jxc_contracts::ExpiredReleaseAuditDto> =
+        decode(server.get_response(
+            &admin,
+            &format!(
+                "/api/v2/stocks/expired-release-audits?warehouse_id={warehouse}&limit=20&offset=0"
+            ),
+        ));
+    assert_eq!(filtered.total, 1);
+    let other_warehouse = create_warehouse(&server, &admin, "EXP-AUDIT-OTHER");
+    let excluded: jxc_contracts::Page<jxc_contracts::ExpiredReleaseAuditDto> =
+        decode(server.get_response(
+            &admin,
+            &format!(
+                "/api/v2/stocks/expired-release-audits?warehouse_id={other_warehouse}&limit=20&offset=0"
+            ),
+        ));
+    assert_eq!(excluded.total, 0);
+
     // A user without any warehouse grant must not see expiring batch rows.
     let password_hash: String = runtime.block_on(async {
         sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
@@ -1660,6 +1831,36 @@ fn expired_batch_requires_audited_release_and_open_count_freezes_stock() {
     let hidden: Vec<jxc_contracts::ExpiringStockV2Dto> =
         decode(server.get_response(&viewer_client, "/api/v2/stocks/expiring?days=30"));
     assert!(hidden.is_empty());
+    let hidden_audits: jxc_contracts::Page<jxc_contracts::ExpiredReleaseAuditDto> =
+        decode(server.get_response(
+            &viewer_client,
+            "/api/v2/stocks/expired-release-audits?limit=20&offset=0",
+        ));
+    assert_eq!(hidden_audits.total, 0);
+    assert!(hidden_audits.items.is_empty());
+    let forbidden = server.get_response(
+        &viewer_client,
+        &format!(
+            "/api/v2/stocks/expired-release-audits?warehouse_id={warehouse}&limit=20&offset=0"
+        ),
+    );
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    create_scoped_user(
+        &server,
+        tenant_id,
+        "expiry-auditor",
+        "sales",
+        &[(warehouse, true, false)],
+    );
+    let auditor_client = server.client();
+    server.login(&auditor_client, "expiry-auditor");
+    let scoped: jxc_contracts::Page<jxc_contracts::ExpiredReleaseAuditDto> =
+        decode(server.get_response(
+            &auditor_client,
+            "/api/v2/stocks/expired-release-audits?limit=20&offset=0",
+        ));
+    assert_eq!(scoped.total, 1, "只读仓库授权应能查询本仓放行审计");
     runtime.block_on(pool.close());
 }
 
@@ -2274,4 +2475,268 @@ fn expiry_query_covers_today_and_keeps_unexpired_and_zero_stock_out() {
     let clamped: Vec<jxc_contracts::ExpiringStockV2Dto> =
         decode(server.get_response(&admin, "/api/v2/stocks/expiring?days=0&limit=200"));
     assert_eq!(clamped.len(), 2);
+}
+
+fn save_setting(server: &TestServer, admin: &Client, key: &str, value: Value, idem: &str) {
+    server.write::<jxc_contracts::SystemSettingDto>(
+        admin,
+        Method::PUT,
+        &format!("/api/settings/{key}"),
+        idem,
+        json!({ "setting_key": key, "value": value }),
+    );
+}
+
+#[test]
+fn snapshot_count_allows_movements_and_recount_refreshes_traceably() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "RECOUNT");
+    let (_, sku) = create_sku(&server, &admin);
+    save_setting(
+        &server,
+        &admin,
+        "inventory.check.freeze_mode",
+        json!("snapshot"),
+        "set-count-snapshot",
+    );
+
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "recount-receipt-create",
+        json!({
+            "bill_type": "purchase_in", "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "RC-A", "quantity": "10", "unit_price": "2" }]
+        }),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "recount-receipt");
+
+    let count: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "recount-count-create",
+        json!({
+            "bill_type": "check", "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "RC-A", "quantity": "0" }]
+        }),
+    );
+    server.write::<StockBillDto>(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", count.id),
+        "recount-count-submit",
+        json!({}),
+    );
+
+    let sale: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "recount-sale-create",
+        json!({
+            "bill_type": "sale_out", "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "RC-A", "quantity": "3", "unit_price": "4" }]
+        }),
+    );
+    approve(&server, &admin, &sale, "recount-sale");
+    let shipped = execute_lines(
+        &server,
+        &admin,
+        &sale,
+        "recount-sale-execute",
+        json!([{ "detail_id": sale.details[0].id, "quantity": "3" }]),
+    );
+    assert_eq!(shipped.status, "closed", "snapshot 模式不冻结其他作业");
+
+    let recounted: jxc_contracts::RecountStockBillResponse = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/recount", count.id),
+        "recount-action-key",
+        json!({}),
+    );
+    assert_eq!(recounted.changes.len(), 1);
+    assert_eq!(recounted.changes[0].previous_quantity, "10.0000");
+    assert_eq!(recounted.changes[0].current_quantity, "7.0000");
+    assert_eq!(recounted.bill.details[0].quantity, "7.0000");
+
+    // A second recount without drift is a no-op and must not inflate version
+    // through a separate audit event.
+    let again: jxc_contracts::RecountStockBillResponse = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/recount", count.id),
+        "recount-action-key-2",
+        json!({}),
+    );
+    assert!(again.changes.is_empty());
+    assert_eq!(again.bill.version, recounted.bill.version + 1);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let audit_count: i64 = runtime.block_on(async {
+        let pool = sqlx::SqlitePool::connect(server.process.database.to_str().unwrap())
+            .await
+            .unwrap();
+        let count = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE tenant_id=?1 \
+             AND action='stock.check_recount' AND object_id=?2",
+        )
+        .bind(login.user.tenant_id.to_string())
+        .bind(count.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        count
+    });
+    assert_eq!(audit_count, 1, "只有实际变化才写重算审计");
+}
+
+#[test]
+fn check_gain_cost_policy_supports_specified_and_last_receipt() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "GAIN-COST");
+    let (_, sku) = create_sku(&server, &admin);
+
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "gain-receipt-create",
+        json!({
+            "bill_type": "purchase_in", "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "GAIN-A", "quantity": "2", "unit_price": "3.5" }]
+        }),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "gain-receipt");
+
+    // Zero-balance row has no average cost, so average must fail rather than
+    // silently posting a zero-value gain.
+    let issue: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "gain-issue-create",
+        json!({
+            "bill_type": "damage", "warehouse_id": warehouse, "reason": "清空测试批次",
+            "responsible_employee_id": employee_id(&server, &admin),
+            "lines": [{ "sku_id": sku, "batch_no": "GAIN-A", "quantity": "2", "direction": "out" }]
+        }),
+    );
+    approve(&server, &admin, &issue, "gain-issue");
+    execute_lines(
+        &server,
+        &admin,
+        &issue,
+        "gain-issue-execute",
+        json!([{ "detail_id": issue.details[0].id, "quantity": "2" }]),
+    );
+    let count: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "gain-count-create",
+        json!({
+            "bill_type": "check", "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "GAIN-A", "quantity": "0" }]
+        }),
+    );
+    approve(&server, &admin, &count, "gain-count");
+    let average_failure = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", count.id),
+        "gain-average-failure",
+        json!({ "lines": [{ "detail_id": count.details[0].id, "quantity": "1" }] }),
+    );
+    assert_eq!(average_failure.status(), StatusCode::BAD_REQUEST);
+
+    save_setting(
+        &server,
+        &admin,
+        "inventory.check.gain_cost_method",
+        json!("specified"),
+        "set-gain-specified",
+    );
+    let specified_missing_price = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/execute", count.id),
+        "gain-specified-missing-price",
+        json!({ "lines": [{ "detail_id": count.details[0].id, "quantity": "1" }] }),
+    );
+    assert_eq!(specified_missing_price.status(), StatusCode::BAD_REQUEST);
+
+    // Unit price is entered on the count detail, not on the execution request.
+    // Recreate the count with an explicit price after returning and voiding
+    // the approved one through the supported state transitions.
+    server.write::<StockBillDto>(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", count.id),
+        "gain-count-unapprove",
+        json!({}),
+    );
+    server.write::<StockBillDto>(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/void", count.id),
+        "gain-count-void",
+        json!({}),
+    );
+    let priced: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "gain-priced-count-create",
+        json!({
+            "bill_type": "check", "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "GAIN-A", "quantity": "0", "unit_price": "4.25" }]
+        }),
+    );
+    approve(&server, &admin, &priced, "gain-priced-count");
+    let gained = execute_lines(
+        &server,
+        &admin,
+        &priced,
+        "gain-priced-execute",
+        json!([{ "detail_id": priced.details[0].id, "quantity": "1" }]),
+    );
+    assert_eq!(gained.status, "closed");
+    assert_eq!(gained.details[0].cost_amount.as_deref(), Some("4.2500"));
+
+    save_setting(
+        &server,
+        &admin,
+        "inventory.check.gain_cost_method",
+        json!("last_receipt"),
+        "set-gain-last-receipt",
+    );
+    let second: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "gain-second-count-create",
+        json!({
+            "bill_type": "check", "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "batch_no": "GAIN-A", "quantity": "1" }]
+        }),
+    );
+    approve(&server, &admin, &second, "gain-second-count");
+    let second = execute_lines(
+        &server,
+        &admin,
+        &second,
+        "gain-second-execute",
+        json!([{ "detail_id": second.details[0].id, "quantity": "2" }]),
+    );
+    // Current book is one, physical count is two, so one gain is valued at the
+    // latest non-check receipt cost (3.5), not at the specified 4.25.
+    assert_eq!(second.details[0].cost_amount.as_deref(), Some("3.5000"));
 }

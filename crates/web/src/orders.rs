@@ -373,7 +373,10 @@ fn PurchaseDetail(
     let mut products = use_signal(Vec::<ProductDto>::new);
     let mut partners = use_signal(Vec::<PartnerDto>::new);
     let mut quantities = use_signal(HashMap::<Uuid, Decimal>::new);
-    let revision = use_signal(|| 0_u64);
+    let mut close_reason = use_signal(String::new);
+    let mut show_close_form = use_signal(|| false);
+    let mut closing = use_signal(|| false);
+    let mut revision = use_signal(|| 0_u64);
     let mut error = use_signal(|| None::<String>);
 
     use_effect(move || {
@@ -383,9 +386,12 @@ fn PurchaseDetail(
                 Ok(value) => {
                     let mut map = HashMap::new();
                     for line in &value.lines {
-                        map.insert(line.id, line.quantity - line.received_quantity);
+                        map.insert(line.id, line.remaining_quantity);
                     }
                     quantities.set(map);
+                    if value.status != "submitted" && value.status != "partially_received" {
+                        show_close_form.set(false);
+                    }
                     order.set(Some(value));
                 }
                 Err(message) => error.set(Some(message)),
@@ -412,10 +418,14 @@ fn PurchaseDetail(
                     div { class: "detail-item", small { "仓库" } "{value.warehouse_display_name.clone().unwrap_or_else(|| short_id(value.warehouse_id))}" }
                     div { class: "detail-item", small { "总金额" } "¥{value.total_amount}" }
                     div { class: "detail-item", small { "更新时间" } {value.updated_at.format("%Y-%m-%d %H:%M").to_string()} }
+                    if value.status == "closed_short" {
+                        div { class: "detail-item", small { "短交结案原因" } {value.close_reason.clone().unwrap_or_default()} }
+                        div { class: "detail-item", small { "结案时间" } {value.closed_at.map(|at| at.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()} }
+                    }
                 }
                 div { class: "table-wrap",
                     table {
-                        thead { tr { th { "商品 / 供应商专属名称" } th { "单位快照" } th { "换算率" } th { "订单输入数量" } th { "订单基准数量" } th { "已入库输入 / 基准" } th { "本次入库（输入）" } } }
+                        thead { tr { th { "商品 / 供应商专属名称" } th { "单位快照" } th { "换算率" } th { "订单输入数量" } th { "订单基准数量" } th { "已入库输入 / 基准" } th { "未交输入 / 基准" } th { "本次入库（输入）" } } }
                         tbody {
                             for line in value.lines.clone() {
                                 tr { key: "{line.id}",
@@ -429,7 +439,13 @@ fn PurchaseDetail(
                                     td { "{line.base_quantity}" }
                                     td { "{line.received_quantity} / {line.received_base_quantity}" }
                                     td {
+                                        span { class: if line.remaining_quantity > Decimal::ZERO { "tag amber" } else { "tag green" },
+                                            "{line.remaining_quantity} / {line.remaining_base_quantity}"
+                                        }
+                                    }
+                                    td {
                                         input {
+                                            disabled: value.status == "closed_short",
                                             r#type: "number",
                                             step: "any",
                                             value: "{quantities().get(&line.id).copied().unwrap_or_default()}",
@@ -452,7 +468,7 @@ fn PurchaseDetail(
                     if value.status == "draft" && user.can_manage_purchase() {
                         button { class: "primary", onclick: move |_| purchase_action(id, "submit", None, revision, on_notice), "提交" }
                     }
-                    if matches!(value.status.as_str(), "draft" | "submitted" | "partially_received") && user.can_manage_purchase() {
+                    if matches!(value.status.as_str(), "draft" | "submitted") && user.can_manage_purchase() {
                         button { class: "danger", onclick: move |_| purchase_action(id, "cancel", None, revision, on_notice), "取消" }
                     }
                     if matches!(value.status.as_str(), "submitted" | "partially_received") && (user.can_manage_inventory() || user.can_manage_purchase()) {
@@ -471,6 +487,54 @@ fn PurchaseDetail(
                                 purchase_action(id, "receive", Some(json!({ "lines": lines })), revision, on_notice);
                             },
                             "确认入库"
+                        }
+                        if value.lines.iter().any(|line| line.remaining_quantity > Decimal::ZERO) {
+                            button {
+                                class: "danger",
+                                disabled: closing(),
+                                onclick: move |_| show_close_form.set(true),
+                                "短交结案"
+                            }
+                        }
+                    }
+                }
+                if show_close_form() {
+                    form {
+                        class: "panel close-short-form",
+                        onsubmit: move |event| {
+                            event.prevent_default();
+                            let reason = close_reason().trim().to_string();
+                            if reason.is_empty() {
+                                on_notice.call("短交结案必须填写原因".into());
+                                return;
+                            }
+                            closing.set(true);
+                            spawn(async move {
+                                let request = ClosePurchaseShortRequest { reason };
+                                match ApiClient::new().purchase_action(id, "close-short", Some(serde_json::to_value(request).unwrap_or_default())).await {
+                                    Ok(_) => {
+                                        show_close_form.set(false);
+                                        close_reason.set(String::new());
+                                        revision.set(revision() + 1);
+                                        on_notice.call("采购单已按短交结案，未交数量已保留并写入审计".into());
+                                    }
+                                    Err(message) => on_notice.call(message),
+                                }
+                                closing.set(false);
+                            });
+                        },
+                        h4 { "确认短交结案" }
+                        p { class: "muted", "结案后禁止继续到货；订单数量、已收数量与未交差异都会保留，不生成库存或成本调整。" }
+                        label { "差异原因"
+                            textarea {
+                                value: "{close_reason()}",
+                                placeholder: "例如：供应商确认剩余数量不再补发",
+                                oninput: move |event| close_reason.set(event.value()),
+                            }
+                        }
+                        div { class: "form-actions",
+                            button { class: "primary", disabled: closing(), "确认结案" }
+                            button { r#type: "button", class: "ghost", onclick: move |_| show_close_form.set(false), "取消" }
                         }
                     }
                 }
@@ -675,6 +739,7 @@ pub fn status_label(status: &str) -> String {
         "draft" => "草稿".into(),
         "submitted" => "已提交".into(),
         "partially_received" => "部分入库".into(),
+        "closed_short" => "短交结案".into(),
         "partially_shipped" => "部分出库".into(),
         "received" | "shipped" | "completed" => "已完成".into(),
         "cancelled" => "已取消".into(),
@@ -687,6 +752,7 @@ pub fn status_class(status: &str) -> &'static str {
         "draft" => "tag",
         "submitted" | "partially_received" | "partially_shipped" => "tag amber",
         "received" | "completed" | "shipped" => "tag green",
+        "closed_short" => "tag amber",
         "cancelled" => "tag red",
         _ => "tag blue",
     }

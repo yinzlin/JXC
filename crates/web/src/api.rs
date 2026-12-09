@@ -869,6 +869,20 @@ impl ApiClient {
         .await
     }
 
+    pub async fn recount_stock_bill(&self, id: Uuid) -> Result<RecountStockBillResponse, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/stock-bills/{id}/recount"),
+            json!({}),
+        )
+        .await
+    }
+
+    pub async fn count_policy(&self) -> Result<CountPolicyDto, String> {
+        self.send(Method::GET, "/api/stock-bills/count-policy", None, true)
+            .await
+    }
+
     pub async fn skus(&self) -> Result<Vec<SkuDto>, String> {
         self.send(Method::GET, "/api/v2/skus", None, true).await
     }
@@ -881,6 +895,97 @@ impl ApiClient {
             true,
         )
         .await
+    }
+
+    pub async fn expiry_alerts(
+        &self,
+        status: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<ExpiryAlertDto>, String> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+        if let Some(status) = status {
+            query.push(("status", status.to_string()));
+        }
+        self.get_page("/api/v2/expiry-alerts", &query).await
+    }
+
+    pub async fn expiry_alert_summary(&self) -> Result<ExpiryAlertSummaryDto, String> {
+        self.send(Method::GET, "/api/v2/expiry-alerts/summary", None, true)
+            .await
+    }
+
+    pub async fn mark_expiry_alert_read(&self, id: Uuid) -> Result<(), String> {
+        self.send::<Value>(
+            Method::POST,
+            &format!("/api/v2/expiry-alerts/{id}/read"),
+            Some(json!({})),
+            false,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn mark_all_expiry_alerts_read(&self) -> Result<u64, String> {
+        self.send(
+            Method::POST,
+            "/api/v2/expiry-alerts/read-all",
+            Some(json!({})),
+            false,
+        )
+        .await
+    }
+
+    pub async fn handle_expiry_alert(
+        &self,
+        id: Uuid,
+        remark: String,
+    ) -> Result<ExpiryAlertDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/v2/expiry-alerts/{id}/handle"),
+            HandleExpiryAlertRequest { remark },
+        )
+        .await
+    }
+
+    pub async fn scan_expiry_alerts(&self) -> Result<u64, String> {
+        let result: ExpiryScanResultDto = self
+            .write(Method::POST, "/api/v2/expiry-alerts/scan", json!({}))
+            .await?;
+        Ok(result.events)
+    }
+
+    pub async fn expiry_webhook_config(&self) -> Result<ExpiryWebhookConfigDto, String> {
+        self.send(
+            Method::GET,
+            "/api/v2/expiry-alerts/webhook-config",
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn save_expiry_webhook_config(
+        &self,
+        request: SaveExpiryWebhookConfigRequest,
+    ) -> Result<ExpiryWebhookConfigDto, String> {
+        self.write(Method::PUT, "/api/v2/expiry-alerts/webhook-config", request)
+            .await
+    }
+
+    pub async fn expired_release_audits(
+        &self,
+        warehouse_id: Option<Uuid>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<ExpiredReleaseAuditDto>, String> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+        if let Some(id) = warehouse_id {
+            query.push(("warehouse_id", id.to_string()));
+        }
+        self.get_page("/api/v2/stocks/expired-release-audits", &query)
+            .await
     }
 
     async fn get_page<T: DeserializeOwned>(

@@ -4,6 +4,7 @@ mod backup;
 mod composition;
 mod config;
 mod error;
+mod expiry_webhook;
 mod handlers;
 #[cfg(feature = "sqlite")]
 mod importer;

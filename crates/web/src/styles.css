@@ -362,6 +362,42 @@ textarea { min-height: 80px; resize: vertical; }
 .content { padding: 10px; animation: rise .5s var(--ease) both; flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; }
 @keyframes rise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
 
+/* 全局通知入口 */
+.main-utility-bar { display: flex; justify-content: flex-end; align-items: center; padding: 8px 26px 0; flex: 0 0 auto; }
+.notification-bell { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 999px; background: var(--surface); color: var(--muted); border: 1px solid var(--rule); font-size: 12px; }
+.notification-bell:hover, .notification-bell.active { color: var(--seal); border-color: var(--seal); }
+.notification-badge { min-width: 19px; height: 19px; padding: 0 5px; display: inline-flex; align-items: center; justify-content: center; border-radius: 999px; background: var(--seal); color: white; font-size: 11px; font-weight: 700; }
+
+/* 效期通知中心 */
+.notification-header { align-items: flex-start; }
+.alert-summary-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 18px; }
+.summary-card { display: flex; align-items: baseline; gap: 10px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius); }
+.summary-card strong { font-size: 26px; color: var(--ink); }
+.summary-card span { color: var(--muted); font-size: 13px; }
+.summary-card.danger strong { color: var(--danger); }
+.summary-card.warning strong { color: var(--amber); }
+.alert-list { display: flex; flex-direction: column; gap: 12px; }
+.expiry-alert-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px 18px; padding: 16px 18px; background: var(--surface); border: 1px solid var(--rule); border-left: 4px solid var(--rule-strong); border-radius: var(--radius); }
+.expiry-alert-card.unread { border-left-color: var(--seal); box-shadow: var(--shadow-sm); }
+.alert-card-main { min-width: 0; }
+.alert-card-title { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.alert-card-title strong { font-size: 15px; }
+.unread-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--seal); }
+.alert-card-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 9px; color: var(--muted); font-size: 12px; }
+.alert-card-meta span { overflow-wrap: anywhere; }
+.alert-card-actions { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+.alert-handle-result { margin-top: 10px; padding: 9px 11px; border-radius: 8px; background: var(--surface-2); font-size: 13px; overflow-wrap: anywhere; }
+.expiry-handle-form { grid-column: 1 / -1; padding-top: 12px; border-top: 1px dashed var(--rule); }
+.expiry-handle-form label { display: grid; gap: 7px; font-size: 12px; color: var(--muted); }
+.expiry-handle-form textarea { min-height: 76px; width: 100%; }
+.expiry-handle-form .form-actions { margin-top: 10px; }
+.webhook-settings { margin-top: 24px; }
+.webhook-settings summary { cursor: pointer; font-weight: 650; color: var(--seal); }
+.webhook-settings form { display: grid; gap: 13px; margin-top: 16px; }
+.webhook-settings label { display: grid; gap: 7px; font-size: 13px; color: var(--muted); }
+.webhook-settings .checkbox-line { display: flex; align-items: center; gap: 9px; }
+.webhook-settings .checkbox-line input { width: 17px; height: 17px; }
+
 /* 面板 */
 .panel { background: var(--surface); border: 1px solid var(--rule); border-radius: var(--radius); padding: 22px; margin-bottom: 22px; box-shadow: var(--shadow-sm); }
 .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
@@ -465,6 +501,14 @@ td small { display: block; margin-top: 4px; color: var(--muted); }
 
 /* 系统参数：配置键中文主标签 + 英文键副标签 */
 .setting-key-sub { display: block; font-size: 11px; font-weight: 400; margin-top: 2px; }
+.audit-filter { margin: 4px 0 14px; }
+.audit-filter label { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.audit-filter select { min-width: 190px; }
+.audit-reason { min-width: 220px; max-width: 380px; white-space: normal; }
+.audit-warehouses { min-width: 180px; }
+.close-short-form { margin-top: 16px; }
+.close-short-form label { display: grid; gap: 8px; }
+.close-short-form textarea { min-height: 76px; }
 
 /* ---------- 工作台 Hero · 账房首页 ---------- */
 .hero {
@@ -755,6 +799,14 @@ td small { display: block; margin-top: 4px; color: var(--muted); }
   .app-shell.sidebar-collapsed .nav-item { width: 48px; flex: 0 0 48px; }
   .sidebar-footer { display: none; }
   .content { padding: 20px 16px 40px; }
+  .main-utility-bar { padding: 8px 16px 0; }
+  .alert-summary-grid { grid-template-columns: 1fr; gap: 8px; }
+  .summary-card { padding: 10px 14px; }
+  .summary-card strong { font-size: 22px; }
+  .expiry-alert-card { grid-template-columns: minmax(0, 1fr); padding: 14px; }
+  .alert-card-actions { width: 100%; }
+  .alert-card-actions button { flex: 1; min-height: 38px; }
+  .notification-header { flex-direction: column; }
   .notice { margin: 14px 16px 0; }
   .panel { padding: 16px; }
   .hero { padding: 26px; flex-direction: column; }

@@ -44,3 +44,22 @@ pub struct ExpiringStockV2Dto {
     pub available_quantity: String,
     pub days_remaining: i64,
 }
+
+/// Immutable audit event for an authorized expired-batch release. Warehouse
+/// visibility is derived from the referenced stock bill, not from the
+/// free-form JSON payload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpiredReleaseAuditDto {
+    pub id: Uuid,
+    pub bill_id: Uuid,
+    pub bill_no: String,
+    pub bill_type: String,
+    pub stage: Option<String>,
+    pub reason: String,
+    pub operator_user_id: Option<Uuid>,
+    pub operator_name: Option<String>,
+    pub warehouse_id: Option<Uuid>,
+    pub target_warehouse_id: Option<Uuid>,
+    pub transit_warehouse_id: Option<Uuid>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}

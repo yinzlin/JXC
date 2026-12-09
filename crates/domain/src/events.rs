@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ProductId, PurchaseOrderId, SalesOrderId, TenantId, WarehouseId};
+use crate::ids::{
+    AlertId, ProductId, PurchaseOrderId, SalesOrderId, SkuId, StockId, TenantId, WarehouseId,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -37,6 +39,19 @@ pub enum DomainEvent {
         quantity: String,
         occurred_at: DateTime<Utc>,
     },
+    ExpiryAlertRaised {
+        tenant_id: TenantId,
+        alert_id: AlertId,
+        stock_id: StockId,
+        warehouse_id: WarehouseId,
+        sku_id: SkuId,
+        batch_no: String,
+        expire_date: chrono::NaiveDate,
+        alert_type: String,
+        generation: i64,
+        quantity: String,
+        occurred_at: DateTime<Utc>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -55,6 +70,7 @@ impl DomainEvent {
             Self::SalesOrderCreated { .. } => "sales_order.created",
             Self::SalesShipped { .. } => "sales.shipped",
             Self::StockAdjusted { .. } => "stock.adjusted",
+            Self::ExpiryAlertRaised { .. } => "stock.expiry_alert.raised",
         }
     }
 
@@ -64,7 +80,8 @@ impl DomainEvent {
             | Self::PurchaseReceived { tenant_id, .. }
             | Self::SalesOrderCreated { tenant_id, .. }
             | Self::SalesShipped { tenant_id, .. }
-            | Self::StockAdjusted { tenant_id, .. } => *tenant_id,
+            | Self::StockAdjusted { tenant_id, .. }
+            | Self::ExpiryAlertRaised { tenant_id, .. } => *tenant_id,
         }
     }
 }

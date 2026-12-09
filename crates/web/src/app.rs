@@ -14,6 +14,7 @@ pub enum Page {
     PurchaseOrders,
     SalesOrders,
     Inventory,
+    Notifications,
     StockBills,
     Opening,
     Foundation,

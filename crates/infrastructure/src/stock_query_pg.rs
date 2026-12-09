@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
 use jxc_application::{AppError, StockLedgerQueryRepository};
-use jxc_contracts::{ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto};
+use jxc_contracts::{
+    ExpiredReleaseAuditDto, ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto,
+};
 use jxc_domain::*;
 
 use crate::error::InfraError;
@@ -135,6 +137,116 @@ impl StockLedgerQueryRepository for PgStockQueryRepository {
             .map(|result| result.map_err(AppError::from))
             .collect()
     }
+
+    async fn list_expired_release_audits(
+        &self,
+        tenant_id: TenantId,
+        warehouse_ids: &BTreeSet<WarehouseId>,
+        warehouse_id: Option<WarehouseId>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<ExpiredReleaseAuditDto>, AppError> {
+        if warehouse_ids.is_empty() {
+            return Ok(Page {
+                items: Vec::new(),
+                total: 0,
+            });
+        }
+        let build_query = |select: &'static str| {
+            let mut query = QueryBuilder::<Postgres>::new(select);
+            query.push(
+                " FROM audit_logs a JOIN stock_bills b \
+                   ON b.tenant_id=a.tenant_id AND b.id::text=a.object_id \
+                 LEFT JOIN users u ON u.tenant_id=a.tenant_id AND u.id=a.user_id \
+                 WHERE a.tenant_id=",
+            );
+            query.push_bind(tenant_id.as_uuid());
+            query.push(" AND a.action='stock.expired_release'");
+            push_bill_read_scope(&mut query, warehouse_ids);
+            if let Some(warehouse_id) = warehouse_id {
+                query
+                    .push(" AND (b.warehouse_id=")
+                    .push_bind(warehouse_id.as_uuid())
+                    .push(" OR b.target_warehouse_id=")
+                    .push_bind(warehouse_id.as_uuid())
+                    .push(" OR b.transit_warehouse_id=")
+                    .push_bind(warehouse_id.as_uuid())
+                    .push(")");
+            }
+            query
+        };
+
+        let total = build_query("SELECT COUNT(*)")
+            .build_query_scalar::<i64>()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(InfraError::from)?;
+
+        let mut query = build_query(
+            "SELECT a.id,a.object_id,a.user_id,a.detail,a.created_at,u.display_name, \
+                    b.bill_no,b.bill_type,b.warehouse_id,b.target_warehouse_id,b.transit_warehouse_id",
+        );
+        query
+            .push(" ORDER BY a.created_at DESC,a.id DESC LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(InfraError::from)?;
+        let items = rows
+            .iter()
+            .map(map_release_audit)
+            .map(|result| result.map_err(AppError::from))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Page { items, total })
+    }
+}
+
+fn push_bill_read_scope(query: &mut QueryBuilder<Postgres>, ids: &BTreeSet<WarehouseId>) {
+    for column in [
+        "b.warehouse_id",
+        "b.target_warehouse_id",
+        "b.transit_warehouse_id",
+    ] {
+        query.push(format!(" AND ({column} IS NULL OR {column} IN ("));
+        let mut separated = query.separated(", ");
+        for id in ids {
+            separated.push_bind(id.as_uuid());
+        }
+        separated.push_unseparated("))");
+    }
+}
+
+fn map_release_audit(row: &sqlx::postgres::PgRow) -> Result<ExpiredReleaseAuditDto, InfraError> {
+    let detail: serde_json::Value = row.try_get("detail")?;
+    let object_id: String = row.try_get("object_id")?;
+    let bill_id = object_id
+        .parse::<uuid::Uuid>()
+        .map_err(|error| InfraError::message(format!("审计单据 ID 无效: {error}")))?;
+    Ok(ExpiredReleaseAuditDto {
+        id: row.try_get("id")?,
+        bill_id,
+        bill_no: row.try_get("bill_no")?,
+        bill_type: row.try_get("bill_type")?,
+        stage: detail
+            .get("stage")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        reason: detail
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        operator_user_id: row.try_get("user_id")?,
+        operator_name: row.try_get("display_name")?,
+        warehouse_id: row.try_get("warehouse_id")?,
+        target_warehouse_id: row.try_get("target_warehouse_id")?,
+        transit_warehouse_id: row.try_get("transit_warehouse_id")?,
+        created_at: row.try_get("created_at")?,
+    })
 }
 
 fn push_scope(query: &mut QueryBuilder<Postgres>, ids: Option<&BTreeSet<WarehouseId>>) {

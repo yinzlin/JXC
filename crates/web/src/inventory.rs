@@ -10,6 +10,7 @@ enum InventoryTab {
     Balances,
     Movements,
     Expiring,
+    ReleaseAudits,
 }
 
 #[component]
@@ -19,12 +20,16 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
     let mut balances = use_signal(Vec::<StockBalanceDto>::new);
     let mut movements = use_signal(Vec::<StockMovementDto>::new);
     let mut expiring = use_signal(Vec::<ExpiringStockV2Dto>::new);
+    let mut release_audits = use_signal(Vec::<ExpiredReleaseAuditDto>::new);
+    let mut audit_total = use_signal(|| 0_i64);
+    let mut audit_warehouse = use_signal(String::new);
     let mut skus = use_signal(Vec::<SkuDto>::new);
     let mut products = use_signal(Vec::<ProductDto>::new);
     let mut warehouses = use_signal(Vec::<WarehouseDto>::new);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut show_adjust = use_signal(|| false);
+    let tz_offset = use_context::<Signal<i64>>();
     let mut offset = use_signal(|| 0_i64);
     let mut balance_total = use_signal(|| 0_i64);
     let mut movement_total = use_signal(|| 0_i64);
@@ -34,6 +39,16 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
         let _ = tab();
         let offset = offset();
         let active_tab = tab();
+        let audit_warehouse_id = if active_tab == InventoryTab::ReleaseAudits {
+            let value = audit_warehouse();
+            if value.is_empty() {
+                None
+            } else {
+                Uuid::parse_str(&value).ok()
+            }
+        } else {
+            None
+        };
         loading.set(true);
         error.set(None);
         spawn(async move {
@@ -66,6 +81,18 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
                     skus.set(items);
                 }
             }
+            if active_tab == InventoryTab::ReleaseAudits {
+                match api
+                    .expired_release_audits(audit_warehouse_id, 20, offset)
+                    .await
+                {
+                    Ok(page) => {
+                        audit_total.set(page.total);
+                        release_audits.set(page.items);
+                    }
+                    Err(message) => error.set(Some(message)),
+                }
+            }
             loading.set(false);
         });
     });
@@ -95,6 +122,7 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
             button { class: if tab() == InventoryTab::Balances { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::Balances); offset.set(0); }, "库存余额" }
             button { class: if tab() == InventoryTab::Movements { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::Movements); offset.set(0); }, "库存台账" }
             button { class: if tab() == InventoryTab::Expiring { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::Expiring); offset.set(0); }, "效期预警" }
+            button { class: if tab() == InventoryTab::ReleaseAudits { "active" } else { "" }, onclick: move |_| { tab.set(InventoryTab::ReleaseAudits); offset.set(0); }, "放行审计" }
         }
         if let Some(message) = error() { div { class: "alert error", "{message}" } }
         if loading() {
@@ -139,7 +167,7 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
                 if movements().is_empty() { div { class: "empty", "暂无库存流水。" } }
             }
             Pagination { total: movement_total(), offset: offset(), limit: 20, on_change: move |value| offset.set(value) }
-        } else {
+        } else if tab() == InventoryTab::Expiring {
             div { class: "table-wrap",
                 table {
                     thead { tr { th { "批次号" } th { "SKU" } th { "仓库" } th { "效期" } th { "剩余天数" } th { "账面数量" } th { "可用数量" } } }
@@ -169,7 +197,72 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
                 }
                 if expiring().is_empty() { div { class: "empty", "未来 30 天内没有临期或已过期批次。" } }
             }
+        } else {
+            div { class: "toolbar audit-filter",
+                label { "仓库范围",
+                    select {
+                        value: "{audit_warehouse()}",
+                        onchange: move |event| {
+                            audit_warehouse.set(event.value());
+                            offset.set(0);
+                        },
+                        option { value: "", "全部可读仓库" }
+                        for item in warehouses().into_iter().filter(|item| item.active) {
+                            option { key: "{item.id}", value: "{item.id}", "{item.name}" }
+                        }
+                    }
+                }
+                span { class: "muted", "仅展示成功记账的过期放行；失败请求不会产生审计。" }
+            }
+            div { class: "table-wrap",
+                table {
+                    thead { tr { th { "时间" } th { "单据" } th { "环节" } th { "放行原因" } th { "操作人" } th { "源仓 / 目标仓 / 在途仓" } } }
+                    tbody {
+                        for item in release_audits() {
+                            tr { key: "{item.id}",
+                                td { {(item.created_at + chrono::Duration::hours(tz_offset())).format("%Y-%m-%d %H:%M:%S").to_string()} }
+                                td {
+                                    strong { "{item.bill_no}" }
+                                    span { class: "muted setting-key-sub", "{stock_bill_type_label(&item.bill_type)}" }
+                                }
+                                td { {release_stage_label(item.stage.as_deref())} }
+                                td { class: "audit-reason", "{item.reason}" }
+                                td { {item.operator_name.clone().unwrap_or_else(|| crate::app::short_id(item.operator_user_id.unwrap_or_default()))} }
+                                td { class: "audit-warehouses",
+                                    span { {warehouse_name(&warehouses(), item.warehouse_id.unwrap_or_default())} }
+                                    if item.target_warehouse_id.is_some() {
+                                        span { " → {warehouse_name(&warehouses(), item.target_warehouse_id.unwrap_or_default())}" }
+                                    }
+                                    if item.transit_warehouse_id.is_some() {
+                                        span { "（经 {warehouse_name(&warehouses(), item.transit_warehouse_id.unwrap_or_default())}）" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if release_audits().is_empty() { div { class: "empty", "当前范围内没有过期批次放行记录。" } }
+            }
+            Pagination { total: audit_total(), offset: offset(), limit: 20, on_change: move |value| offset.set(value) }
         }
+    }
+}
+
+fn release_stage_label(stage: Option<&str>) -> String {
+    match stage {
+        Some("receive_transit") => "在途到货放行".into(),
+        Some(other) => other.to_string(),
+        None => "单据执行出库".into(),
+    }
+}
+
+fn stock_bill_type_label(kind: &str) -> String {
+    match kind {
+        "sale_out" => "销售出库".into(),
+        "transfer" => "调拨".into(),
+        "return_out" => "采购退货".into(),
+        "damage" => "报损报溢".into(),
+        _ => kind.to_string(),
     }
 }
 

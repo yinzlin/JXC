@@ -198,6 +198,9 @@ fn map_purchase_order(
         status: parse_purchase_status(&text(row, "status")?)?,
         lines,
         total_amount: decimal(row, "total_amount")?,
+        close_reason: optional_text(row, "close_reason")?,
+        closed_at: super::support::optional_datetime(row, "closed_at")?,
+        closed_by: optional_uuid(row, "closed_by")?.map(Into::into),
         created_at: datetime(row, "created_at")?,
         updated_at: datetime(row, "updated_at")?,
     })
@@ -729,11 +732,15 @@ impl PurchaseOrderRepository for SqlitePurchaseOrderRepository {
 
     async fn update(&self, order: &PurchaseOrder) -> Result<(), DomainError> {
         let result = sqlx::query(
-            "UPDATE purchase_orders SET status=?3, total_amount=?4, updated_at=?5 WHERE tenant_id=?1 AND id=?2",
+            "UPDATE purchase_orders SET status=?3, total_amount=?4, updated_at=?5, close_reason=?6, closed_at=?7, closed_by=?8 WHERE tenant_id=?1 AND id=?2",
         )
         .bind(order.tenant_id.to_string()).bind(order.id.to_string()).bind(order.status.as_str())
         .bind(order.total_amount.to_string())
-        .bind(order.updated_at.to_rfc3339()).execute(&self.pool).await.map_err(database_to_domain)?;
+        .bind(order.updated_at.to_rfc3339())
+        .bind(&order.close_reason)
+        .bind(order.closed_at.map(|at| at.to_rfc3339()))
+        .bind(order.closed_by.map(|id| id.to_string()))
+        .execute(&self.pool).await.map_err(database_to_domain)?;
         if result.rows_affected() == 0 {
             return Err(DomainError::not_found("采购单不存在"));
         }
@@ -746,7 +753,7 @@ impl PurchaseOrderRepository for SqlitePurchaseOrderRepository {
         id: PurchaseOrderId,
     ) -> Result<Option<PurchaseOrder>, DomainError> {
         let row = sqlx::query(
-            "SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount, created_at, updated_at FROM purchase_orders WHERE tenant_id=?1 AND id=?2",
+            "SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount, close_reason, closed_at, closed_by, created_at, updated_at FROM purchase_orders WHERE tenant_id=?1 AND id=?2",
         )
         .bind(tenant_id.to_string())
         .bind(id.to_string())
@@ -772,7 +779,7 @@ impl PurchaseOrderRepository for SqlitePurchaseOrderRepository {
                 .await
                 .map_err(database_to_domain)?;
         let rows = sqlx::query(
-            "SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount, created_at, updated_at FROM purchase_orders WHERE tenant_id=?1 ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+            "SELECT id, tenant_id, order_no, supplier_id, warehouse_id, status, total_amount, close_reason, closed_at, closed_by, created_at, updated_at FROM purchase_orders WHERE tenant_id=?1 ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3",
         )
             .bind(tenant_id.to_string()).bind(pagination.limit).bind(pagination.offset)
             .fetch_all(&self.pool).await.map_err(database_to_domain)?;

@@ -6,6 +6,10 @@ pub mod password;
 #[cfg(feature = "postgres")]
 pub mod bundle;
 #[cfg(feature = "postgres")]
+pub mod expiry_notifications_pg;
+#[cfg(feature = "sqlite")]
+pub mod expiry_notifications_sqlite;
+#[cfg(feature = "postgres")]
 pub mod foundation_write;
 #[cfg(feature = "postgres")]
 pub mod goods_pg;
@@ -60,6 +64,10 @@ pub mod write;
 #[cfg(feature = "postgres")]
 pub use bundle::PgRepositories;
 pub use error::InfraError;
+#[cfg(feature = "postgres")]
+pub use expiry_notifications_pg::PgExpiryNotificationRepository;
+#[cfg(feature = "sqlite")]
+pub use expiry_notifications_sqlite::SqliteExpiryNotificationRepository;
 #[cfg(feature = "postgres")]
 pub use foundation_write::PgFoundationWriter;
 #[cfg(feature = "postgres")]

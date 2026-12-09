@@ -94,6 +94,22 @@ pub async fn receive_transit_stock_bill(
         .await?)
 }
 
+pub async fn recount_stock_bill(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<RecountStockBillResponse>>, ApiErrorResponse> {
+    let id = parse_id(&id)?;
+    ok(state.stock_bills.recount(context.actor, id).await?)
+}
+
+pub async fn get_count_policy(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> Result<Json<ApiResponse<CountPolicyDto>>, ApiErrorResponse> {
+    ok(state.stock_bills.count_policy(context.actor).await?)
+}
+
 pub async fn list_stock_bills(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,

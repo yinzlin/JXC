@@ -125,10 +125,10 @@ async fn outbox_dispatcher_delivers_stable_event_id_and_marks_processed() {
     let deliveries = Arc::new(Mutex::new(Vec::new()));
     let dispatcher = OutboxDispatcher::new(
         repository.clone(),
-        vec![RecordingHandler {
+        vec![Arc::new(RecordingHandler {
             deliveries: deliveries.clone(),
             fail: false,
-        }],
+        })],
     );
 
     assert_eq!(dispatcher.dispatch_once().await.unwrap(), 1);
@@ -159,10 +159,10 @@ async fn outbox_dispatcher_records_handler_and_payload_failures() {
     ]);
     let dispatcher = OutboxDispatcher::new(
         repository.clone(),
-        vec![RecordingHandler {
+        vec![Arc::new(RecordingHandler {
             deliveries: Arc::new(Mutex::new(Vec::new())),
             fail: true,
-        }],
+        })],
     );
 
     assert_eq!(dispatcher.dispatch_once().await.unwrap(), 0);

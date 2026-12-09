@@ -190,6 +190,29 @@ impl PurchaseService {
         self.purchase_response(order).await
     }
 
+    pub async fn close_short(
+        &self,
+        actor: ActorContext,
+        id: PurchaseOrderId,
+        request: ClosePurchaseShortRequest,
+        idempotency_key: &str,
+    ) -> Result<PurchaseOrderDto, AppError> {
+        if !actor.role.can_manage_inventory() && !actor.role.can_manage_purchase() {
+            return Err(AppError::Forbidden);
+        }
+        let order = self
+            .writer
+            .close_short(
+                actor.tenant_id,
+                id,
+                actor.user_id,
+                &request.reason,
+                idempotency_key,
+            )
+            .await?;
+        self.purchase_response(order).await
+    }
+
     pub async fn get(
         &self,
         actor: ActorContext,
@@ -826,11 +849,16 @@ pub fn purchase_order_dto(order: PurchaseOrder) -> PurchaseOrderDto {
                 unit_factor: line.unit_factor,
                 base_quantity: line.base_quantity,
                 received_base_quantity: line.received_base_quantity,
+                remaining_quantity: line.quantity - line.received_quantity,
+                remaining_base_quantity: line.base_quantity - line.received_base_quantity,
                 partner_product_name: line.partner_product_name,
                 partner_product_code: line.partner_product_code,
             })
             .collect(),
         total_amount: order.total_amount,
+        close_reason: order.close_reason,
+        closed_at: order.closed_at,
+        closed_by: order.closed_by.map(|id| id.as_uuid()),
         created_at: order.created_at,
         updated_at: order.updated_at,
     }

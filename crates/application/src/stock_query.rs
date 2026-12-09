@@ -1,6 +1,8 @@
 use std::{collections::BTreeSet, sync::Arc};
 
-use jxc_contracts::{ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto};
+use jxc_contracts::{
+    ExpiredReleaseAuditDto, ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto,
+};
 use jxc_domain::*;
 
 use crate::{ActorContext, AppError};
@@ -35,6 +37,17 @@ pub trait StockLedgerQueryRepository: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<ExpiringStockV2Dto>, AppError>;
+
+    /// Authorized expiry-release audit events whose referenced bill is
+    /// readable in all of its source/target/transit warehouses.
+    async fn list_expired_release_audits(
+        &self,
+        tenant_id: TenantId,
+        warehouse_ids: &BTreeSet<WarehouseId>,
+        warehouse_id: Option<WarehouseId>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<ExpiredReleaseAuditDto>, AppError>;
 }
 
 pub struct StockQueryService {
@@ -127,6 +140,32 @@ impl StockQueryService {
                 limit.clamp(1, 200),
                 offset.max(0),
             )
+            .await
+    }
+
+    pub async fn expired_release_audits(
+        &self,
+        actor: ActorContext,
+        warehouse_id: Option<WarehouseId>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<ExpiredReleaseAuditDto>, AppError> {
+        let scope = self.scope(&actor).await?.unwrap_or_default();
+        if let Some(warehouse_id) = warehouse_id
+            && !scope.contains(&warehouse_id)
+        {
+            return Err(AppError::Forbidden);
+        }
+        let limit = limit.clamp(1, 200);
+        let offset = offset.max(0);
+        if scope.is_empty() {
+            return Ok(Page {
+                items: Vec::new(),
+                total: 0,
+            });
+        }
+        self.repository
+            .list_expired_release_audits(actor.tenant_id, &scope, warehouse_id, limit, offset)
             .await
     }
 }
