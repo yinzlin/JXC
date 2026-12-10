@@ -4,10 +4,11 @@ use anyhow::Result;
 use jxc_application::{
     AdminBootstrap, AppError, AuthService, CatalogService, DatabaseHealth,
     DefaultDocumentNumberGenerator, DefaultPriceStrategy, DocumentNumberGenerator,
-    ExpiryNotificationRepository, ExpiryNotificationService, FoundationService, GoodsService,
-    InventoryService, MasterDataService, OpeningService, OutboxDispatcher, OutboxRepository,
-    PasswordHasher, PriceStrategy, PriceStrategyService, PurchaseService, RateLimitStore,
-    SalesService, ScaleService, StockBillService, StockQueryService, StockReservationService,
+    ExpiryNotificationRepository, ExpiryNotificationService, ExternalMappingService,
+    FoundationService, GoodsService, InventoryService, MasterDataService, OpeningService,
+    OutboxDispatcher, OutboxRepository, PasswordHasher, PriceStrategy, PriceStrategyService,
+    PurchaseService, RateLimitStore, SalesService, ScaleService, StockBillService,
+    StockQueryService, StockReservationService,
 };
 use jxc_domain::*;
 use jxc_infrastructure::Argon2PasswordHasher;
@@ -52,9 +53,9 @@ pub async fn build(config: &Config) -> Result<Option<AppState>> {
 async fn build_postgres(config: &Config) -> Result<Option<AppState>> {
     use jxc_infrastructure::{
         PgAdminBootstrap, PgCatalogWriter, PgDatabase, PgExpiryNotificationRepository,
-        PgFoundationWriter, PgInventoryWriter,
-        PgMasterDataWriter, PgMigrator, PgOpeningWriter, PgOutboxRepository, PgPurchaseOrderWriter,
-        PgRepositories, PgSalesOrderWriter, PgSkuGenerator,
+        PgFoundationWriter, PgInventoryWriter, PgMasterDataWriter, PgMigrator, PgOpeningWriter,
+        PgOutboxRepository, PgPurchaseOrderWriter, PgRepositories, PgSalesOrderWriter,
+        PgSkuGenerator,
     };
 
     let database_url = config
@@ -248,6 +249,7 @@ struct RepositoryHandles {
     stock_bill_repository: Arc<dyn jxc_application::StockBillRepository>,
     goods: Arc<dyn GoodsRepository>,
     units: Arc<dyn UnitRepository>,
+    external_mappings: Arc<dyn ExternalMappingRepository>,
     stock_query: Arc<dyn jxc_application::StockLedgerQueryRepository>,
     expiry_notifications: Arc<dyn ExpiryNotificationRepository>,
     stock_reservations: Arc<dyn jxc_application::StockReservationRepository>,
@@ -285,6 +287,9 @@ impl RepositoryHandles {
                 repositories.pool.clone(),
             )),
             units: Arc::new(jxc_infrastructure::PgUnitRepository::new(
+                repositories.pool.clone(),
+            )),
+            external_mappings: Arc::new(jxc_infrastructure::PgExternalMappingRepository::new(
                 repositories.pool.clone(),
             )),
             stock_query: Arc::new(jxc_infrastructure::PgStockQueryRepository::new(
@@ -334,6 +339,9 @@ impl RepositoryHandles {
             units: Arc::new(jxc_infrastructure::SqliteUnitRepository::new(
                 repositories.pool().clone(),
             )),
+            external_mappings: Arc::new(jxc_infrastructure::SqliteExternalMappingRepository::new(
+                repositories.pool().clone(),
+            )),
             stock_query: Arc::new(jxc_infrastructure::SqliteStockQueryRepository::new(
                 repositories.pool().clone(),
             )),
@@ -381,6 +389,7 @@ async fn assemble_state(
         repositories.audit_logs.clone(),
     ));
     let goods = Arc::new(GoodsService::new(repositories.goods, repositories.units));
+    let external_mappings = Arc::new(ExternalMappingService::new(repositories.external_mappings));
     let stock_query = Arc::new(StockQueryService::new(
         repositories.stock_query,
         repositories.warehouse_scopes.clone(),
@@ -444,6 +453,7 @@ async fn assemble_state(
         )),
         stock_bills,
         goods,
+        external_mappings,
         stock_query,
         expiry_notifications,
         stock_reservations,

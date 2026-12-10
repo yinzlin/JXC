@@ -47,6 +47,18 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/v2/skus", get(list_skus).post(create_sku))
         .route("/v2/units", get(list_units).post(create_unit))
         .route(
+            "/v2/external-mappings",
+            get(list_external_mappings).post(bind_external_mapping),
+        )
+        .route(
+            "/v2/external-mappings/source",
+            get(find_external_mapping_by_source),
+        )
+        .route(
+            "/v2/external-mappings/{id}",
+            get(get_external_mapping).delete(unbind_external_mapping),
+        )
+        .route(
             "/v2/product-sku-bindings",
             get(list_product_sku_bindings).post(bind_product_sku),
         )

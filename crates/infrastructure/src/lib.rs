@@ -10,6 +10,10 @@ pub mod expiry_notifications_pg;
 #[cfg(feature = "sqlite")]
 pub mod expiry_notifications_sqlite;
 #[cfg(feature = "postgres")]
+pub mod external_mapping_pg;
+#[cfg(feature = "sqlite")]
+pub mod external_mapping_sqlite;
+#[cfg(feature = "postgres")]
 pub mod foundation_write;
 #[cfg(feature = "postgres")]
 pub mod goods_pg;
@@ -72,6 +76,10 @@ pub use error::InfraError;
 pub use expiry_notifications_pg::PgExpiryNotificationRepository;
 #[cfg(feature = "sqlite")]
 pub use expiry_notifications_sqlite::SqliteExpiryNotificationRepository;
+#[cfg(feature = "postgres")]
+pub use external_mapping_pg::PgExternalMappingRepository;
+#[cfg(feature = "sqlite")]
+pub use external_mapping_sqlite::SqliteExternalMappingRepository;
 #[cfg(feature = "postgres")]
 pub use foundation_write::PgFoundationWriter;
 #[cfg(feature = "postgres")]

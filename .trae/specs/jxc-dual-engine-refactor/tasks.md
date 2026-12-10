@@ -91,7 +91,9 @@
   - `StockScope` 已接入库存余额和流水的 COUNT/列表 SQL，授权集合在数据库层过滤；指定越权仓库返回 Forbidden，库存调整要求写权限。
   - SQLite 全量基础设施测试通过；PG19 迁移、旧库守卫及幂等库存/订单核心测试通过。
   - 第八轮复核：`PgGoodsRepository` 已在 `composition.rs` 接入 `GoodsService`，PG 商品/SKU 往返测试已在 disposable `jxc_v2_infra_test` 实测通过，旧的“最终接入与复验待核”事项关闭。仓库授权并集、写隐含读、默认无权限和管理员全量由 `warehouse_scope_v2` 验证；库存列表/详情/单据的 SQL scope 与越权 HTTP 由既有 `stock_bill_http_sqlite` 场景覆盖。
-  - 尚未完成：`external_entity_mapping` 仍只有表和 `ExternalMapping` 结构，没有仓储/服务/API；别名、往来单位商品关系、商品条码、电子秤 PLU 与价格策略仍以旧 `product_id` 为主，尚未迁移/关联到 goods/SKU，也缺少对应的双端往返回归。主数据合并用例及 Web 切换属于 Task 5。因此 Task 4 保持 `in_progress`，Task 5 不提前启动为 completed。
+  - 外部映射垂直切片（第九轮）：`ExternalEntityType`/`MappingMatchType`/`ExternalMapping` 已具备来源长度、置信度和规范化校验；`ExternalMappingRepository` 提供来源键/ID 查询、筛选分页、绑定与解绑。SQLite/PG 均在事务内校验 goods/skus/partners/warehouses 目标属于当前租户，复用 `idempotency_records`，同来源同目标重放返回原映射，不同目标返回 409，解绑同键重放成功、新键删除不存在记录返回 404。PG 另加来源键事务级 advisory 锁，SQLite 使用 `BEGIN IMMEDIATE`；列表统计与查询使用相同固定 SQL 条件。
+  - HTTP：`GET/POST /api/v2/external-mappings`、`GET /api/v2/external-mappings/source`、`GET/DELETE /api/v2/external-mappings/{id}` 已接入。所有登录用户可查询，绑定/解绑仅 admin；写操作要求 8–128 字符 `Idempotency-Key`，置信度使用四位小数字符串。应用内存测试覆盖重放、冲突、权限和解绑；`external_mapping_v2` 的 SQLite 与 PG ignored 场景均通过（四类目标、跨租户不可见/拒绝、筛选、冲突与幂等）；真实 HTTP 场景通过，完整 `stock_bill_http_sqlite` 18/18、SQLite 基础设施全套、应用 7/7 与 `cargo check --workspace` 均通过。
+  - 尚未完成：别名、往来单位商品关系、商品条码、电子秤 PLU 与价格策略仍以旧 `product_id` 为主，尚未迁移/关联到 goods/SKU，也缺少对应的双端往返回归；外部映射尚无 Web 管理入口，评分匹配、导入批次、冲突队列和回滚属于 Task 13。主数据合并用例及 Web 切换属于 Task 5。因此 Task 4 保持 `in_progress`，Task 5 不提前启动为 completed。
 
 ## Task 5: 完成主数据用例、物料合并与 Web 录入
 - **Status**: `pending`

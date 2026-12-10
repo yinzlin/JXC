@@ -1,5 +1,6 @@
 mod auth;
 mod expiry_notifications;
+mod external_mappings;
 mod food;
 mod foundation;
 mod goods;
@@ -17,6 +18,7 @@ mod stock_reservations;
 
 pub use auth::*;
 pub use expiry_notifications::*;
+pub use external_mappings::*;
 pub use food::*;
 pub use foundation::*;
 pub use goods::*;

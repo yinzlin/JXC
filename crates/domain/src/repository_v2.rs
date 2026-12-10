@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 
 use crate::{
-    ExternalMappingId, Goods, GoodsId, ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId,
+    ExternalMappingId, Goods, GoodsId, Page, ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId,
     WarehouseId, WarehouseScopeId,
 };
 
@@ -138,15 +138,185 @@ pub trait UnitRepository: Send + Sync {
     async fn list(&self, tenant_id: TenantId) -> Result<Vec<Unit>, crate::DomainError>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExternalEntityType {
+    Goods,
+    Sku,
+    Partner,
+    Warehouse,
+}
+
+impl ExternalEntityType {
+    pub const ALL: [Self; 4] = [Self::Goods, Self::Sku, Self::Partner, Self::Warehouse];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Goods => "goods",
+            Self::Sku => "sku",
+            Self::Partner => "partner",
+            Self::Warehouse => "warehouse",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, crate::DomainError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "goods" => Ok(Self::Goods),
+            "sku" => Ok(Self::Sku),
+            "partner" => Ok(Self::Partner),
+            "warehouse" => Ok(Self::Warehouse),
+            _ => Err(crate::DomainError::validation(
+                "实体类型仅支持 goods、sku、partner、warehouse",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappingMatchType {
+    Strong,
+    Scored,
+    Manual,
+}
+
+impl MappingMatchType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strong => "strong",
+            Self::Scored => "scored",
+            Self::Manual => "manual",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, crate::DomainError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "strong" => Ok(Self::Strong),
+            "scored" => Ok(Self::Scored),
+            "manual" => Ok(Self::Manual),
+            _ => Err(crate::DomainError::validation(
+                "匹配方式仅支持 strong、scored、manual",
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalMapping {
     pub id: ExternalMappingId,
     pub tenant_id: TenantId,
-    pub entity_type: String,
+    pub entity_type: ExternalEntityType,
     pub source_system: String,
     pub source_code: String,
     pub target_id: uuid::Uuid,
-    pub match_type: String,
+    pub match_type: MappingMatchType,
+    /// 万分之一为单位，10000 表示 100%。
     pub confidence_raw: i32,
     pub batch_id: Option<uuid::Uuid>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl ExternalMapping {
+    pub fn new(
+        tenant_id: TenantId,
+        entity_type: ExternalEntityType,
+        source_system: impl Into<String>,
+        source_code: impl Into<String>,
+        target_id: uuid::Uuid,
+        match_type: MappingMatchType,
+        confidence_raw: i32,
+    ) -> Result<Self, crate::DomainError> {
+        let (source_system, source_code) = Self::normalize_source(source_system, source_code)?;
+        if !(0..=10_000).contains(&confidence_raw) {
+            return Err(crate::DomainError::validation(
+                "映射置信度必须在 0 到 1 之间",
+            ));
+        }
+        Ok(Self {
+            id: ExternalMappingId::new(),
+            tenant_id,
+            entity_type,
+            source_system,
+            source_code,
+            target_id,
+            match_type,
+            confidence_raw,
+            batch_id: None,
+            created_at: chrono::Utc::now(),
+        })
+    }
+
+    pub fn normalize_source(
+        source_system: impl Into<String>,
+        source_code: impl Into<String>,
+    ) -> Result<(String, String), crate::DomainError> {
+        let source_system = source_system.into().trim().to_string();
+        let source_code = source_code.into().trim().to_string();
+        if source_system.is_empty() || source_system.chars().count() > 64 {
+            return Err(crate::DomainError::validation(
+                "来源系统长度必须为 1-64 个字符",
+            ));
+        }
+        if source_code.is_empty() || source_code.chars().count() > 128 {
+            return Err(crate::DomainError::validation(
+                "来源编码长度必须为 1-128 个字符",
+            ));
+        }
+        Ok((source_system, source_code))
+    }
+
+    /// 用于幂等作用域和数据库锁；长度前缀避免分隔符碰撞。
+    pub fn source_reference(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.entity_type.as_str(),
+            self.source_system.chars().count(),
+            self.source_system,
+            self.source_code.chars().count(),
+            self.source_code
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalMappingFilter {
+    pub entity_type: Option<ExternalEntityType>,
+    pub source_system: Option<String>,
+    pub target_id: Option<uuid::Uuid>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[async_trait]
+pub trait ExternalMappingRepository: Send + Sync {
+    async fn find_by_source(
+        &self,
+        tenant_id: TenantId,
+        entity_type: ExternalEntityType,
+        source_system: &str,
+        source_code: &str,
+    ) -> Result<Option<ExternalMapping>, crate::DomainError>;
+
+    async fn get(
+        &self,
+        tenant_id: TenantId,
+        id: ExternalMappingId,
+    ) -> Result<Option<ExternalMapping>, crate::DomainError>;
+
+    async fn list(
+        &self,
+        tenant_id: TenantId,
+        filter: ExternalMappingFilter,
+    ) -> Result<Page<ExternalMapping>, crate::DomainError>;
+
+    async fn bind(
+        &self,
+        mapping: &ExternalMapping,
+        idempotency_key: &str,
+    ) -> Result<ExternalMapping, crate::DomainError>;
+
+    async fn unbind(
+        &self,
+        tenant_id: TenantId,
+        id: ExternalMappingId,
+        idempotency_key: &str,
+    ) -> Result<(), crate::DomainError>;
 }

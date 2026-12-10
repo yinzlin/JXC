@@ -1921,6 +1921,170 @@ fn create_scoped_user(
 }
 
 #[test]
+fn external_mappings_http_permissions_idempotency_and_lookup() {
+    use jxc_contracts::{ExternalMappingDto, Page};
+
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let (goods_id, sku_id) = create_sku(&server, &admin);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    let password_hash: String = runtime.block_on(async {
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    runtime.block_on(async {
+        sqlx::query(
+            "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+             VALUES (?1,?2,'mapping-sales',?3,'映射销售员','sales',1)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(login.user.tenant_id.to_string())
+        .bind(&password_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    });
+    let sales = server.client();
+    server.login(&sales, "mapping-sales");
+
+    let path = "/api/v2/external-mappings";
+    let body = json!({
+        "entity_type": "sku",
+        "source_system": "shopify",
+        "source_code": "SKU-EXT-001",
+        "target_id": sku_id
+    });
+    let forbidden = server.write_response(
+        &sales,
+        Method::POST,
+        path,
+        "mapping-sales-bind-001",
+        body.clone(),
+    );
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    let missing_key = admin
+        .post(format!("{}{path}", server.base))
+        .json(&body)
+        .send()
+        .unwrap();
+    assert_eq!(missing_key.status(), StatusCode::BAD_REQUEST);
+
+    let created: ExternalMappingDto = server.write(
+        &admin,
+        Method::POST,
+        path,
+        "mapping-http-bind-001",
+        body.clone(),
+    );
+    assert_eq!(created.entity_type, "sku");
+    assert_eq!(created.match_type, "manual");
+    assert_eq!(created.confidence, "1.0000");
+    assert_eq!(created.target_id, sku_id);
+
+    let replay: ExternalMappingDto = server.write(
+        &admin,
+        Method::POST,
+        path,
+        "mapping-http-bind-001",
+        body.clone(),
+    );
+    assert_eq!(replay.id, created.id);
+
+    let looked_up: ExternalMappingDto = decode(server.get_response(
+        &sales,
+        "/api/v2/external-mappings/source?entity_type=sku&source_system=shopify&source_code=SKU-EXT-001",
+    ));
+    assert_eq!(looked_up.id, created.id);
+    let by_id: ExternalMappingDto =
+        decode(server.get_response(&sales, &format!("{path}/{}", created.id)));
+    assert_eq!(by_id.id, created.id);
+    let listed: Page<ExternalMappingDto> = decode(server.get_response(
+        &sales,
+        "/api/v2/external-mappings?entity_type=sku&source_system=shopify&target_id=",
+    ));
+    assert_eq!(
+        listed.total, 1,
+        "空 target_id 应被视为未提供而不是无效 UUID"
+    );
+
+    let conflict = server.write_response(
+        &admin,
+        Method::POST,
+        path,
+        "mapping-http-bind-002",
+        json!({
+            "entity_type": "sku",
+            "source_system": "shopify",
+            "source_code": "SKU-EXT-001",
+            "target_id": goods_id,
+            "match_type": "scored",
+            "confidence": "0.8000"
+        }),
+    );
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    let invalid_confidence = server.write_response(
+        &admin,
+        Method::POST,
+        path,
+        "mapping-http-bind-003",
+        json!({
+            "entity_type": "goods",
+            "source_system": "shopify",
+            "source_code": "GOODS-EXT-001",
+            "target_id": goods_id,
+            "match_type": "scored",
+            "confidence": "0.90001"
+        }),
+    );
+    assert_eq!(invalid_confidence.status(), StatusCode::BAD_REQUEST);
+
+    let missing_target = server.write_response(
+        &admin,
+        Method::POST,
+        path,
+        "mapping-http-bind-004",
+        json!({
+            "entity_type": "goods",
+            "source_system": "shopify",
+            "source_code": "GOODS-EXT-404",
+            "target_id": Uuid::now_v7()
+        }),
+    );
+    assert_eq!(missing_target.status(), StatusCode::NOT_FOUND);
+
+    let unbound: jxc_contracts::UnbindExternalMappingResponse = server.write(
+        &admin,
+        Method::DELETE,
+        &format!("{path}/{}", created.id),
+        "mapping-http-unbind-001",
+        Value::Null,
+    );
+    assert!(unbound.unbound);
+    let replay_unbind: jxc_contracts::UnbindExternalMappingResponse = server.write(
+        &admin,
+        Method::DELETE,
+        &format!("{path}/{}", created.id),
+        "mapping-http-unbind-001",
+        Value::Null,
+    );
+    assert!(replay_unbind.unbound);
+    let missing_after_delete = server.get_response(&admin, &format!("{path}/{}", created.id));
+    assert_eq!(missing_after_delete.status(), StatusCode::NOT_FOUND);
+}
+
+#[test]
 fn expired_release_requires_inventory_role() {
     let server = TestServer::start();
     let admin = server.client();
