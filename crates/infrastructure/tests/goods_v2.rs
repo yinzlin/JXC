@@ -69,7 +69,12 @@ fn goods(tenant: TenantId, unit_id: UnitId) -> Goods {
 async fn goods_and_sku_roundtrip_preserves_exact_integers_and_tenant_isolation() {
     let (pool, tenant, unit_id) = fixture().await;
     let repository = SqliteGoodsRepository::new(pool.clone());
-    let goods_entity = goods(tenant, unit_id);
+    let mut goods_entity = goods(tenant, unit_id);
+    let created_at = chrono::DateTime::parse_from_rfc3339("2026-12-10T01:02:03.123456Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    goods_entity.created_at = created_at;
+    goods_entity.updated_at = created_at;
     repository.create_goods(&goods_entity).await.unwrap();
 
     let loaded = repository
@@ -77,6 +82,13 @@ async fn goods_and_sku_roundtrip_preserves_exact_integers_and_tenant_isolation()
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(
+        loaded
+            .created_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "2026-12-10T01:02:03.123Z"
+    );
+    assert_eq!(loaded.updated_at, loaded.created_at);
     assert_eq!(loaded.name, "土鸡蛋");
     assert_eq!(loaded.base_unit_name, "枚");
     assert_eq!(loaded.reference_purchase_price.unwrap().raw(), 1_234_567);

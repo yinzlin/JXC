@@ -330,7 +330,7 @@ impl FoundationService {
                 return Err(AppError::validation("单位不属于当前单位组"));
             }
             let unit = UnitGroupUnit {
-                id: input.id.unwrap_or_else(Uuid::new_v4),
+                id: input.id.unwrap_or_else(Uuid::now_v7),
                 unit_group_id: group.id,
                 name: input.name.trim().to_string(),
                 factor_to_base: input.factor_to_base,
@@ -513,7 +513,7 @@ impl FoundationService {
             .into_iter()
             .find(|setting| setting.setting_key == request.setting_key);
         let setting = SystemSetting {
-            id: existing.as_ref().map_or_else(Uuid::new_v4, |item| item.id),
+            id: existing.as_ref().map_or_else(Uuid::now_v7, |item| item.id),
             tenant_id: actor.tenant_id,
             setting_key: request.setting_key.trim().to_string(),
             value: request.value,

@@ -11,8 +11,8 @@ use jxc_application::{
 };
 use jxc_contracts::*;
 use jxc_domain::{
-    Goods, GoodsFlags, GoodsRepository, Page, Pagination, PartnerKind, Product, ProductId, Rate6,
-    Role, Sku, TenantId,
+    Goods, GoodsFlags, GoodsRepository, Page, Pagination, PartnerKind, Price6, Product, ProductId,
+    Qty4, Rate6, Role, Sku, TenantId, UnitId,
 };
 use jxc_infrastructure::{
     PgCatalogWriter, PgGoodsRepository, PgInventoryWriter, PgMasterDataWriter,
@@ -153,6 +153,134 @@ async fn migrations_tenant_isolation_constraints_and_append_only_ledger() {
             .unwrap();
     assert_eq!(same_sku_count, 1);
     assert_ne!(product.id, ProductId::new());
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn goods_and_sku_roundtrip_preserves_fixed_point_and_utc_micros() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let other_tenant = TenantId::new();
+    let unit_id = UnitId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 商品'),($2,'PG 另一租户')")
+        .bind(tenant.as_uuid())
+        .bind(other_tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES ($1,$2,'PCS','枚')")
+        .bind(unit_id.as_uuid())
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let repository = PgGoodsRepository::new(pool.clone());
+    let mut goods = Goods::new(
+        tenant,
+        "G-PG-ROUNDTRIP",
+        "PG 定点商品",
+        Some("30 枚/盒".into()),
+        "枚",
+        None,
+        GoodsFlags {
+            has_batch: true,
+            has_expire: true,
+            ..GoodsFlags::default()
+        },
+    )
+    .unwrap();
+    goods.base_unit_id = Some(unit_id);
+    goods.reference_purchase_price = Some(Price6::from_raw(1_234_567));
+    goods.reference_sale_price = Some(Price6::from_raw(2_345_678));
+    goods.minimum_stock = Some(Qty4::from_raw(1_000));
+    goods.maximum_stock = Some(Qty4::from_raw(99_999_999));
+    let created_at = chrono::DateTime::parse_from_rfc3339("2026-12-10T01:02:03.123456Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    goods.created_at = created_at;
+    goods.updated_at = created_at;
+    repository.create_goods(&goods).await.unwrap();
+
+    let loaded = repository
+        .find_goods(tenant, goods.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.base_unit_name, "枚");
+    assert_eq!(loaded.reference_purchase_price.unwrap().raw(), 1_234_567);
+    assert_eq!(loaded.reference_sale_price.unwrap().raw(), 2_345_678);
+    assert_eq!(loaded.minimum_stock.unwrap().raw(), 1_000);
+    assert_eq!(loaded.maximum_stock.unwrap().raw(), 99_999_999);
+    assert!(loaded.flags.has_batch && loaded.flags.has_expire);
+    assert_eq!(
+        loaded.created_at.timestamp_micros(),
+        created_at.timestamp_micros()
+    );
+    assert!(
+        repository
+            .find_goods(other_tenant, goods.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let sku = Sku::new(
+        tenant,
+        goods.id,
+        "SKU-PG-ROUNDTRIP",
+        "盒",
+        Rate6::from_raw(30_000_000),
+        Some("30 枚装".into()),
+        Some("6900000000002".into()),
+    )
+    .unwrap();
+    repository.create_sku(&sku).await.unwrap();
+    let loaded_sku = repository
+        .find_sku_by_code(tenant, "SKU-PG-ROUNDTRIP")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_sku.conversion_rate.raw(), 30_000_000);
+    assert_eq!(loaded_sku.unit_name, "");
+    assert_eq!(loaded_sku.barcode.as_deref(), Some("6900000000002"));
+    assert_eq!(
+        loaded_sku.created_at.timestamp_micros(),
+        sku.created_at.timestamp_micros()
+    );
+    assert!(
+        repository
+            .find_sku(other_tenant, sku.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let duplicate = Goods::new(
+        tenant,
+        "g-pg-roundtrip",
+        "重复编码",
+        None,
+        "枚",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    assert!(repository.create_goods(&duplicate).await.is_err());
     pool.close().await;
 }
 

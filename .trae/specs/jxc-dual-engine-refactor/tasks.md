@@ -62,6 +62,11 @@
   - `rule` TR-3.2: `0.1 + 0.2`、四位数量、六位成本、四位金额、舍入、超精度和 i64/i128 边界测试通过。
   - `rule` TR-3.3: SQLite 存取不经过 REAL，PG numeric 与 Rust 定点值往返一致；UTC 时间双端往返一致。
 - **Notes**: 可保留 `Decimal` 仅作为 API 输入解析与展示转换，不作为内部记账运算类型。
+- **Current Evidence**:
+  - `Qty4`/`Money4`/`Price6`/`Rate6` 已统一 i64 raw 与 i128 聚合，覆盖 0.1+0.2、四位数量、六位成本、金额乘除、半值远离零、超精度拒绝、i64/i128 溢出、十进制字符串序列化和 JSON 浮点拒绝；领域测试 36/36 通过，其中包含 UUIDv7 版本与时间顺序。
+  - 生产代码 `application/domain/infrastructure` 已无 `Uuid::new_v4()`；单位组明细与系统设置两个遗漏的业务 ID 生成点已改为 `Uuid::now_v7()`。HTTP 请求 ID、会话令牌和前端测试/幂等随机值不属于业务实体 ID，未强行改成 UUIDv7。
+  - SQLite `goods_v2` 增加非整毫秒 UTC 时间写入/读取断言，确认按既有毫秒精度持久化；PG `goods_and_sku_roundtrip_preserves_fixed_point_and_utc_micros` 在 `jxc_v2_infra_test` 通过，验证 NUMERIC→i64 定点值、UTC 微秒、编码唯一和跨租户不可读。`cargo test -p jxc-infrastructure --no-default-features --features sqlite` 全绿，`cargo check --workspace` 通过。
+  - 尚未完成：旧订单、期初、价格策略等历史边界仍以 `Decimal` 流转；`migrations-v2/sqlite` 的历史表及 0034 重建表仍有 `CAST(... AS REAL)` CHECK。它们不属于新 `stocks/skus/goods` 的整数存储，但 TR-3.3 所要求的“SQLite 存取不经过 REAL”尚不能对整个 schema 宣称通过，Task 3 保持 `in_progress`。
 
 ## Task 4: 落地物料/SKU/单位/外部映射与仓库授权 schema
 - **Status**: `in_progress`
@@ -85,7 +90,8 @@
   - SQLite/PG `WarehouseScopeRepository` 完成；用户直接授权 + 角色授权取并集，写隐含读，管理员显式全量，普通用户默认无权限。
   - `StockScope` 已接入库存余额和流水的 COUNT/列表 SQL，授权集合在数据库层过滤；指定越权仓库返回 Forbidden，库存调整要求写权限。
   - SQLite 全量基础设施测试通过；PG19 迁移、旧库守卫及幂等库存/订单核心测试通过。
-  - 尚未完成：PG GoodsRepository 的最终接入与复验（子任务结果待核）、外部映射 API、主数据合并用例及 Web 切换，因此 Task 4/5 不标记完成。
+  - 第八轮复核：`PgGoodsRepository` 已在 `composition.rs` 接入 `GoodsService`，PG 商品/SKU 往返测试已在 disposable `jxc_v2_infra_test` 实测通过，旧的“最终接入与复验待核”事项关闭。仓库授权并集、写隐含读、默认无权限和管理员全量由 `warehouse_scope_v2` 验证；库存列表/详情/单据的 SQL scope 与越权 HTTP 由既有 `stock_bill_http_sqlite` 场景覆盖。
+  - 尚未完成：`external_entity_mapping` 仍只有表和 `ExternalMapping` 结构，没有仓储/服务/API；别名、往来单位商品关系、商品条码、电子秤 PLU 与价格策略仍以旧 `product_id` 为主，尚未迁移/关联到 goods/SKU，也缺少对应的双端往返回归。主数据合并用例及 Web 切换属于 Task 5。因此 Task 4 保持 `in_progress`，Task 5 不提前启动为 completed。
 
 ## Task 5: 完成主数据用例、物料合并与 Web 录入
 - **Status**: `pending`
