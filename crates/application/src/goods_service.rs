@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use jxc_contracts::{
-    BindProductSkuRequest, CreateGoodsRequest, CreateSkuRequest, CreateUnitRequest,
-    EnsureDefaultProductSkuRequest, GoodsDto, GoodsFlagsDto, ProductSkuBindingDto, SkuDto, UnitDto,
+    BindProductSkuRequest, CreateGoodsRequest, CreateGoodsWithDefaultSkuRequest, CreateSkuRequest,
+    CreateUnitRequest, DeactivationImpactDto, EnsureDefaultProductSkuRequest, GoodsDto,
+    GoodsFlagsDto, GoodsWithDefaultSkuDto, Page as ContractPage, ProductSkuBindingDto, SkuDto,
+    UnitDto, UpdateGoodsRequest, UpdateSkuRequest,
 };
 use jxc_domain::{GoodsRepository, UnitRepository, *};
 
@@ -22,33 +24,134 @@ impl GoodsService {
         &self,
         actor: ActorContext,
         request: CreateGoodsRequest,
+        idempotency_key: &str,
     ) -> Result<GoodsDto, AppError> {
         require_master_data_write(actor.role)?;
-        let flags = GoodsFlags {
-            has_batch: request.flags.has_batch,
-            has_expire: request.flags.has_expire,
-            has_serial_number: request.flags.has_serial_number,
-            is_service: request.flags.is_service,
-            is_bom_root: request.flags.is_bom_root,
-            purchase_allowed: request.flags.purchase_allowed,
-            sales_allowed: request.flags.sales_allowed,
-            production_consumable: request.flags.production_consumable,
-            manufactured: request.flags.manufactured,
-            track_inventory: request.flags.track_inventory,
-            allow_negative_stock: request.flags.allow_negative_stock,
-        };
-        let mut goods = Goods::new(
+        let goods = self.new_goods(actor.tenant_id, request).await?;
+        let result = self
+            .goods
+            .create_goods_idempotent(&goods, idempotency_key)
+            .await?;
+        if let Some(json) = result.response_json {
+            return serde_json::from_str(&json)
+                .map_err(|error| AppError::infrastructure(format!("幂等响应快照损坏: {error}")));
+        }
+        Ok(goods_dto(&result.value))
+    }
+
+    pub async fn create_goods_with_default_sku(
+        &self,
+        actor: ActorContext,
+        request: CreateGoodsWithDefaultSkuRequest,
+        idempotency_key: &str,
+    ) -> Result<GoodsWithDefaultSkuDto, AppError> {
+        require_master_data_write(actor.role)?;
+        let goods = self.new_goods(actor.tenant_id, request.goods).await?;
+        let sku_code = request
+            .sku_code
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| goods.goods_code.clone());
+        let mut sku = Sku::new(
             actor.tenant_id,
+            goods.id,
+            sku_code,
+            goods.base_unit_name.clone(),
+            Rate6::from_raw(1_000_000),
+            request.package_spec,
+            request.barcode,
+        )?;
+        sku.unit_id = goods.base_unit_id;
+        let result = self
+            .goods
+            .create_goods_with_default_sku_idempotent(&goods, &sku, idempotency_key)
+            .await?;
+        if let Some(json) = result.response_json {
+            return serde_json::from_str(&json)
+                .map_err(|error| AppError::infrastructure(format!("幂等响应快照损坏: {error}")));
+        }
+        let (goods, sku) = result.value;
+        Ok(GoodsWithDefaultSkuDto {
+            goods: goods_dto(&goods),
+            sku: sku_dto(&sku),
+        })
+    }
+
+    async fn new_goods(
+        &self,
+        tenant_id: TenantId,
+        request: CreateGoodsRequest,
+    ) -> Result<Goods, AppError> {
+        let mut goods = Goods::new(
+            tenant_id,
             request.goods_code,
             request.name,
             request.spec_base,
-            request.base_unit_name,
+            request.base_unit_name.clone(),
             request.category_id.map(Into::into),
-            flags,
+            flags_from_dto(request.flags),
         )?;
-        goods.base_unit_id = request.base_unit_id.map(Into::into);
-        self.goods.create_goods(&goods).await?;
-        Ok(goods_dto(&goods))
+        let unit = self
+            .resolve_unit(
+                tenant_id,
+                request.base_unit_id.map(Into::into),
+                &request.base_unit_name,
+            )
+            .await?;
+        goods.base_unit_id = Some(unit.id);
+        goods.base_unit_name = unit.name;
+        Ok(goods)
+    }
+
+    async fn require_unit(&self, tenant_id: TenantId, id: UnitId) -> Result<Unit, AppError> {
+        self.units
+            .find(tenant_id, id)
+            .await?
+            .ok_or_else(|| AppError::from(DomainError::validation("所选单位不存在")))
+    }
+
+    async fn resolve_unit(
+        &self,
+        tenant_id: TenantId,
+        unit_id: Option<UnitId>,
+        unit_name: &str,
+    ) -> Result<Unit, AppError> {
+        let requested_name = unit_name.trim();
+        if let Some(unit_id) = unit_id {
+            let unit = self.require_unit(tenant_id, unit_id).await?;
+            if requested_name.is_empty() || requested_name == unit.name {
+                return Ok(unit);
+            }
+        }
+        if requested_name.is_empty() {
+            return Err(AppError::validation("单位名称不能为空"));
+        }
+        if let Some(unit) = self
+            .units
+            .list(tenant_id)
+            .await?
+            .into_iter()
+            .find(|unit| unit.active && unit.name == requested_name)
+        {
+            return Ok(unit);
+        }
+        let unit = Unit {
+            id: UnitId::new(),
+            tenant_id,
+            code: None,
+            name: requested_name.to_string(),
+            active: true,
+        };
+        match self.units.create(&unit).await {
+            Ok(()) => Ok(unit),
+            Err(DomainError::Conflict(_)) => self
+                .units
+                .list(tenant_id)
+                .await?
+                .into_iter()
+                .find(|unit| unit.name == requested_name)
+                .ok_or_else(|| AppError::conflict("单位创建发生冲突，请重试")),
+            Err(error) => Err(AppError::from(error)),
+        }
     }
 
     pub async fn get_goods(&self, actor: ActorContext, id: GoodsId) -> Result<GoodsDto, AppError> {
@@ -59,10 +162,89 @@ impl GoodsService {
             .ok_or_else(|| AppError::from(DomainError::not_found("物料不存在")))
     }
 
+    pub async fn update_goods(
+        &self,
+        actor: ActorContext,
+        id: GoodsId,
+        request: UpdateGoodsRequest,
+        idempotency_key: &str,
+    ) -> Result<GoodsDto, AppError> {
+        require_master_data_write(actor.role)?;
+        let mut goods = self.require_goods(actor.tenant_id, id).await?;
+        let requested_unit_name = if request.base_unit_name.trim().is_empty() {
+            goods.base_unit_name.clone()
+        } else {
+            request.base_unit_name.clone()
+        };
+        let requested_unit_id = request
+            .base_unit_id
+            .or(goods.base_unit_id.map(|id| id.as_uuid()));
+        goods.name = request.name;
+        goods.spec_base = request.spec_base;
+        goods.image_url = request.image_url;
+        goods.category_id = request.category_id.map(Into::into);
+        goods.flags = flags_from_dto(request.flags);
+        goods.active = request.active;
+        let unit = self
+            .resolve_unit(
+                actor.tenant_id,
+                requested_unit_id.map(Into::into),
+                &requested_unit_name,
+            )
+            .await?;
+        goods.base_unit_id = Some(unit.id);
+        goods.base_unit_name = unit.name;
+        goods.updated_at = chrono::Utc::now();
+        let result = self
+            .goods
+            .update_goods_idempotent(&goods, idempotency_key)
+            .await?;
+        if let Some(json) = result.response_json {
+            return serde_json::from_str(&json)
+                .map_err(|error| AppError::infrastructure(format!("幂等响应快照损坏: {error}")));
+        }
+        Ok(goods_dto(&result.value))
+    }
+
+    pub async fn deactivation_impact(
+        &self,
+        actor: ActorContext,
+        target: DeactivationTarget,
+    ) -> Result<DeactivationImpactDto, AppError> {
+        match target {
+            DeactivationTarget::Goods(id) => {
+                self.require_goods(actor.tenant_id, id).await?;
+            }
+            DeactivationTarget::Sku(id) => {
+                self.require_sku(actor.tenant_id, id).await?;
+            }
+        }
+        let impact = self
+            .goods
+            .deactivation_impact(actor.tenant_id, target)
+            .await?;
+        Ok(impact_dto(impact))
+    }
+
+    async fn require_goods(&self, tenant_id: TenantId, id: GoodsId) -> Result<Goods, AppError> {
+        self.goods
+            .find_goods(tenant_id, id)
+            .await?
+            .ok_or_else(|| AppError::from(DomainError::not_found("物料不存在")))
+    }
+
+    async fn require_sku(&self, tenant_id: TenantId, id: SkuId) -> Result<Sku, AppError> {
+        self.goods
+            .find_sku(tenant_id, id)
+            .await?
+            .ok_or_else(|| AppError::from(DomainError::not_found("SKU 不存在")))
+    }
+
     pub async fn create_sku(
         &self,
         actor: ActorContext,
         request: CreateSkuRequest,
+        idempotency_key: &str,
     ) -> Result<SkuDto, AppError> {
         require_master_data_write(actor.role)?;
         let goods = self
@@ -75,14 +257,77 @@ impl GoodsService {
             actor.tenant_id,
             goods.id,
             request.sku_code,
-            request.unit_name,
+            request.unit_name.clone(),
             rate,
             request.package_spec,
             request.barcode,
         )?;
-        sku.unit_id = request.unit_id.map(Into::into);
-        self.goods.create_sku(&sku).await?;
-        Ok(sku_dto(&sku))
+        let unit = self
+            .resolve_unit(
+                actor.tenant_id,
+                request.unit_id.map(Into::into),
+                &request.unit_name,
+            )
+            .await?;
+        sku.unit_id = Some(unit.id);
+        sku.unit_name = unit.name;
+        let result = self
+            .goods
+            .create_sku_idempotent(&sku, idempotency_key)
+            .await?;
+        if let Some(json) = result.response_json {
+            return serde_json::from_str(&json)
+                .map_err(|error| AppError::infrastructure(format!("幂等响应快照损坏: {error}")));
+        }
+        Ok(sku_dto(&result.value))
+    }
+
+    pub async fn get_sku(&self, actor: ActorContext, id: SkuId) -> Result<SkuDto, AppError> {
+        self.require_sku(actor.tenant_id, id)
+            .await
+            .map(|sku| sku_dto(&sku))
+    }
+
+    pub async fn update_sku(
+        &self,
+        actor: ActorContext,
+        id: SkuId,
+        request: UpdateSkuRequest,
+        idempotency_key: &str,
+    ) -> Result<SkuDto, AppError> {
+        require_master_data_write(actor.role)?;
+        let mut sku = self.require_sku(actor.tenant_id, id).await?;
+        let requested_unit_name = if request.unit_name.trim().is_empty() {
+            self.require_goods(actor.tenant_id, sku.goods_id)
+                .await?
+                .base_unit_name
+        } else {
+            request.unit_name.clone()
+        };
+        let requested_unit_id = request.unit_id.or(sku.unit_id.map(|id| id.as_uuid()));
+        let unit = self
+            .resolve_unit(
+                actor.tenant_id,
+                requested_unit_id.map(Into::into),
+                &requested_unit_name,
+            )
+            .await?;
+        sku.unit_id = Some(unit.id);
+        sku.unit_name = unit.name;
+        sku.conversion_rate = request.conversion_rate.parse()?;
+        sku.package_spec = request.package_spec;
+        sku.barcode = request.barcode;
+        sku.active = request.active;
+        sku.updated_at = chrono::Utc::now();
+        let result = self
+            .goods
+            .update_sku_idempotent(&sku, idempotency_key)
+            .await?;
+        if let Some(json) = result.response_json {
+            return serde_json::from_str(&json)
+                .map_err(|error| AppError::infrastructure(format!("幂等响应快照损坏: {error}")));
+        }
+        Ok(sku_dto(&result.value))
     }
 
     pub async fn list_skus(
@@ -112,6 +357,40 @@ impl GoodsService {
                 dto
             })
             .collect())
+    }
+
+    pub async fn search_goods(
+        &self,
+        actor: ActorContext,
+        keyword: Option<String>,
+        active: Option<bool>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<ContractPage<GoodsDto>, AppError> {
+        if !(1..=200).contains(&limit) || offset < 0 {
+            return Err(AppError::validation(
+                "limit 必须在 1-200 之间，offset 不能小于 0",
+            ));
+        }
+        let (items, total) = self
+            .goods
+            .search_goods(
+                actor.tenant_id,
+                keyword.as_deref().unwrap_or("").trim(),
+                active,
+                limit,
+                offset,
+            )
+            .await?;
+        let items = items
+            .iter()
+            .map(|goods| {
+                let mut dto = goods_dto(goods);
+                dto.image_url = None;
+                dto
+            })
+            .collect();
+        Ok(ContractPage::new(items, total, limit, offset))
     }
 
     pub async fn create_unit(
@@ -195,6 +474,56 @@ fn require_master_data_write(role: Role) -> Result<(), AppError> {
         Ok(())
     } else {
         Err(AppError::Forbidden)
+    }
+}
+
+pub fn goods_response_json(goods: &Goods) -> Result<String, AppError> {
+    Ok(serde_json::to_string(&goods_dto(goods))
+        .map_err(|error| AppError::infrastructure(format!("序列化物料响应失败: {error}")))?)
+}
+
+pub fn sku_response_json(sku: &Sku) -> Result<String, AppError> {
+    Ok(serde_json::to_string(&sku_dto(sku))
+        .map_err(|error| AppError::infrastructure(format!("序列化 SKU 响应失败: {error}")))?)
+}
+
+pub fn goods_with_sku_response_json(goods: &Goods, sku: &Sku) -> Result<String, AppError> {
+    Ok(serde_json::to_string(&GoodsWithDefaultSkuDto {
+        goods: goods_dto(goods),
+        sku: sku_dto(sku),
+    })
+    .map_err(|error| AppError::infrastructure(format!("序列化物料/SKU 响应失败: {error}")))?)
+}
+
+fn flags_from_dto(flags: GoodsFlagsDto) -> GoodsFlags {
+    GoodsFlags {
+        has_batch: flags.has_batch,
+        has_expire: flags.has_expire,
+        has_serial_number: flags.has_serial_number,
+        is_service: flags.is_service,
+        is_bom_root: flags.is_bom_root,
+        purchase_allowed: flags.purchase_allowed,
+        sales_allowed: flags.sales_allowed,
+        production_consumable: flags.production_consumable,
+        manufactured: flags.manufactured,
+        track_inventory: flags.track_inventory,
+        allow_negative_stock: flags.allow_negative_stock,
+    }
+}
+
+fn impact_dto(impact: DeactivationImpact) -> DeactivationImpactDto {
+    DeactivationImpactDto {
+        blocked: impact.blocked(),
+        message: impact.message(),
+        open_stock_bills: impact.open_stock_bills,
+        open_legacy_orders: impact.open_legacy_orders,
+        bound_product_ids: impact
+            .bound_product_ids
+            .into_iter()
+            .map(|id| id.as_uuid())
+            .collect(),
+        open_stock_bill_count: impact.open_stock_bill_count,
+        open_legacy_order_count: impact.open_legacy_order_count,
     }
 }
 

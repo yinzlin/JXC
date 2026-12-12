@@ -8,6 +8,7 @@ use crate::{api::ApiClient, layout::AppShell};
 pub enum Page {
     Dashboard,
     Products,
+    GoodsSkus,
     Warehouses,
     Partners,
     ProductLinks,

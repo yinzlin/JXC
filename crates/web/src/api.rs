@@ -887,8 +887,100 @@ impl ApiClient {
         self.send(Method::GET, "/api/v2/goods", None, true).await
     }
 
+    pub async fn goods_detail(&self, id: Uuid) -> Result<GoodsDto, String> {
+        self.send(Method::GET, &format!("/api/v2/goods/{id}"), None, true)
+            .await
+    }
+
+    pub async fn goods_page(
+        &self,
+        keyword: &str,
+        active: Option<bool>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<GoodsDto>, String> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+        add_search_query(&mut query, keyword);
+        if let Some(active) = active {
+            query.push(("active", active.to_string()));
+        }
+        self.get_page("/api/v2/goods/search", &query).await
+    }
+
+    pub async fn create_goods(&self, request: CreateGoodsRequest) -> Result<GoodsDto, String> {
+        self.write(Method::POST, "/api/v2/goods", request).await
+    }
+
+    pub async fn create_goods_with_default_sku(
+        &self,
+        request: CreateGoodsWithDefaultSkuRequest,
+    ) -> Result<GoodsWithDefaultSkuDto, String> {
+        self.write(Method::POST, "/api/v2/goods/with-default-sku", request)
+            .await
+    }
+
+    pub async fn update_goods(
+        &self,
+        id: Uuid,
+        request: UpdateGoodsRequest,
+    ) -> Result<GoodsDto, String> {
+        self.write(Method::PUT, &format!("/api/v2/goods/{id}"), request)
+            .await
+    }
+
+    pub async fn goods_deactivation_impact(
+        &self,
+        id: Uuid,
+    ) -> Result<DeactivationImpactDto, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/v2/goods/{id}/deactivation-impact"),
+            None,
+            true,
+        )
+        .await
+    }
+
     pub async fn skus(&self) -> Result<Vec<SkuDto>, String> {
         self.send(Method::GET, "/api/v2/skus", None, true).await
+    }
+
+    pub async fn skus_for_goods(&self, goods_id: Uuid) -> Result<Vec<SkuDto>, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/v2/skus?goods_id={goods_id}"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn create_sku(&self, request: CreateSkuRequest) -> Result<SkuDto, String> {
+        self.write(Method::POST, "/api/v2/skus", request).await
+    }
+
+    pub async fn sku_detail(&self, id: Uuid) -> Result<SkuDto, String> {
+        self.send(Method::GET, &format!("/api/v2/skus/{id}"), None, true)
+            .await
+    }
+
+    pub async fn update_sku(&self, id: Uuid, request: UpdateSkuRequest) -> Result<SkuDto, String> {
+        self.write(Method::PUT, &format!("/api/v2/skus/{id}"), request)
+            .await
+    }
+
+    pub async fn sku_deactivation_impact(&self, id: Uuid) -> Result<DeactivationImpactDto, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/v2/skus/{id}/deactivation-impact"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn units(&self) -> Result<Vec<UnitDto>, String> {
+        self.send(Method::GET, "/api/v2/units", None, true).await
     }
 
     pub async fn product_sku_bindings(&self) -> Result<Vec<ProductSkuBindingDto>, String> {

@@ -21,7 +21,17 @@ impl WarehouseAccess {
 #[async_trait]
 pub trait GoodsRepository: Send + Sync {
     async fn create_goods(&self, goods: &Goods) -> Result<(), crate::DomainError>;
+    async fn create_goods_idempotent(
+        &self,
+        goods: &Goods,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<Goods>, crate::DomainError>;
     async fn update_goods(&self, goods: &Goods) -> Result<(), crate::DomainError>;
+    async fn update_goods_idempotent(
+        &self,
+        goods: &Goods,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<Goods>, crate::DomainError>;
     async fn find_goods(
         &self,
         tenant_id: TenantId,
@@ -33,9 +43,43 @@ pub trait GoodsRepository: Send + Sync {
         code: &str,
     ) -> Result<Option<Goods>, crate::DomainError>;
     async fn list_goods(&self, tenant_id: TenantId) -> Result<Vec<Goods>, crate::DomainError>;
+    async fn search_goods(
+        &self,
+        tenant_id: TenantId,
+        keyword: &str,
+        active: Option<bool>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Goods>, i64), crate::DomainError>;
+    async fn create_goods_with_default_sku(
+        &self,
+        goods: &Goods,
+        sku: &Sku,
+    ) -> Result<(), crate::DomainError>;
+    async fn create_goods_with_default_sku_idempotent(
+        &self,
+        goods: &Goods,
+        sku: &Sku,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<(Goods, Sku)>, crate::DomainError>;
+    async fn deactivation_impact(
+        &self,
+        tenant_id: TenantId,
+        target: DeactivationTarget,
+    ) -> Result<DeactivationImpact, crate::DomainError>;
 
     async fn create_sku(&self, sku: &Sku) -> Result<(), crate::DomainError>;
+    async fn create_sku_idempotent(
+        &self,
+        sku: &Sku,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<Sku>, crate::DomainError>;
     async fn update_sku(&self, sku: &Sku) -> Result<(), crate::DomainError>;
+    async fn update_sku_idempotent(
+        &self,
+        sku: &Sku,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<Sku>, crate::DomainError>;
     async fn find_sku(
         &self,
         tenant_id: TenantId,
@@ -78,6 +122,70 @@ pub trait GoodsRepository: Send + Sync {
         product_id: ProductId,
         created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<ProductSkuBinding, crate::DomainError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotentGoodsWrite<T> {
+    pub value: T,
+    pub replayed: bool,
+    pub response_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeactivationTarget {
+    Goods(GoodsId),
+    Sku(SkuId),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeactivationImpact {
+    pub open_stock_bills: Vec<String>,
+    pub open_legacy_orders: Vec<String>,
+    pub bound_product_ids: Vec<ProductId>,
+    pub open_stock_bill_count: i64,
+    pub open_legacy_order_count: i64,
+}
+
+impl DeactivationImpact {
+    pub fn blocked(&self) -> bool {
+        self.open_stock_bill_count > 0 || self.open_legacy_order_count > 0
+    }
+
+    pub fn message(&self) -> String {
+        let mut parts = Vec::new();
+        if self.open_stock_bill_count > 0 {
+            let suffix = if self.open_stock_bill_count > self.open_stock_bills.len() as i64 {
+                "等"
+            } else {
+                ""
+            };
+            parts.push(format!(
+                "未审核库存单据（共 {} 张）：{}{suffix}",
+                self.open_stock_bill_count,
+                self.open_stock_bills.join("、")
+            ));
+        }
+        if self.open_legacy_order_count > 0 {
+            let suffix = if self.open_legacy_order_count > self.open_legacy_orders.len() as i64 {
+                "等"
+            } else {
+                ""
+            };
+            parts.push(format!(
+                "未审核旧订单（共 {} 张）：{}{suffix}",
+                self.open_legacy_order_count,
+                self.open_legacy_orders.join("、")
+            ));
+        }
+        if parts.is_empty() {
+            "没有阻止停用的未审核单据".to_string()
+        } else {
+            format!(
+                "存在未审核单据，不能停用；请先审核、关闭或作废。{}",
+                parts.join("；")
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

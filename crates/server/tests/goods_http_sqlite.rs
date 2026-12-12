@@ -1,0 +1,381 @@
+#![cfg(feature = "sqlite")]
+
+use std::{
+    net::TcpListener,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+use jxc_contracts::{
+    ApiResponse, GoodsDto, GoodsWithDefaultSkuDto, LoginRequest, LoginResponse, Page, SkuDto,
+};
+use reqwest::{
+    Method, StatusCode,
+    blocking::{Client, Response},
+    cookie::Jar,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+struct ServerProcess {
+    child: Child,
+    database: PathBuf,
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.database);
+        let _ = std::fs::remove_file(format!("{}-shm", self.database.display()));
+        let _ = std::fs::remove_file(format!("{}-wal", self.database.display()));
+    }
+}
+
+struct TestServer {
+    base: String,
+    #[allow(dead_code)]
+    process: ServerProcess,
+}
+
+impl TestServer {
+    fn start() -> Self {
+        let port = free_port();
+        let database = std::env::temp_dir().join(format!("jxc-goods-http-{}.db", Uuid::now_v7()));
+        let child = Command::new(env!("CARGO_BIN_EXE_jxc-server"))
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("JXC_PROFILE", "windows-single")
+            .env("SQLITE_PATH", &database)
+            .env("WEB_MODE", "external")
+            .env("JXC_TEST_ALLOW_EXTERNAL_WEB", "1")
+            .env("HOST", "127.0.0.1")
+            .env("PORT", port.to_string())
+            .env("RUN_MIGRATIONS", "true")
+            .env("COOKIE_SECURE", "false")
+            .env("RATE_LIMIT_MODE", "local")
+            .env("BOOTSTRAP_ADMIN_USERNAME", "admin")
+            .env("BOOTSTRAP_ADMIN_PASSWORD", "test-admin-password")
+            .env("RUST_LOG", "error")
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut process = ServerProcess { child, database };
+        let base = format!("http://127.0.0.1:{port}");
+        let health = Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        for _ in 0..100 {
+            assert!(
+                process.child.try_wait().unwrap().is_none(),
+                "SQLite 测试服务启动失败"
+            );
+            if health
+                .get(format!("{base}/health/ready"))
+                .send()
+                .is_ok_and(|r| r.status().is_success())
+            {
+                return Self { base, process };
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("SQLite 测试服务在 10 秒内未就绪");
+    }
+
+    fn client(&self) -> Client {
+        let jar = Arc::new(Jar::default());
+        Client::builder()
+            .cookie_provider(jar)
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap()
+    }
+
+    fn login(&self, client: &Client, username: &str) -> LoginResponse {
+        decode(
+            client
+                .post(format!("{}/api/auth/login", self.base))
+                .json(&LoginRequest {
+                    username: username.into(),
+                    password: "test-admin-password".into(),
+                })
+                .send()
+                .unwrap(),
+        )
+    }
+
+    fn write_response(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+        key: &str,
+        body: Value,
+    ) -> Response {
+        client
+            .request(method, format!("{}{path}", self.base))
+            .header("Idempotency-Key", key)
+            .json(&body)
+            .send()
+            .unwrap()
+    }
+
+    fn write<T: serde::de::DeserializeOwned>(
+        &self,
+        client: &Client,
+        method: Method,
+        path: &str,
+        key: &str,
+        body: Value,
+    ) -> T {
+        decode(self.write_response(client, method, path, key, body))
+    }
+
+    fn get(&self, client: &Client, path: &str) -> Response {
+        client.get(format!("{}{path}", self.base)).send().unwrap()
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn decode<T: serde::de::DeserializeOwned>(response: Response) -> T {
+    let status = response.status();
+    let text = response.text().unwrap();
+    assert!(status.is_success(), "HTTP {status}: {text}");
+    serde_json::from_str::<ApiResponse<T>>(&text)
+        .unwrap_or_else(|error| panic!("响应格式错误: {error}: {text}"))
+        .data
+}
+
+fn create_simple(
+    server: &TestServer,
+    admin: &Client,
+    code: &str,
+    key: &str,
+) -> GoodsWithDefaultSkuDto {
+    server.write(
+        admin,
+        Method::POST,
+        "/api/v2/goods/with-default-sku",
+        key,
+        json!({
+            "goods_code": code,
+            "name": format!("{code} 物料"),
+            "spec_base": "30枚/盒",
+            "base_unit_name": "枚",
+            "sku_code": format!("{code}-DEFAULT"),
+            "conversion_rate": "1"
+        }),
+    )
+}
+
+#[test]
+fn goods_and_sku_http_workflow_idempotency_search_permissions_and_deactivation() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let _admin_login = server.login(&admin, "admin");
+
+    let created = create_simple(&server, &admin, "HTTP-GOODS-1", "http-simple-key-0001");
+    assert_eq!(created.sku.goods_id, created.goods.id);
+    assert_eq!(created.sku.conversion_rate, "1.000000");
+    assert!(
+        created.goods.base_unit_id.is_some(),
+        "手工单位应自动建档并关联"
+    );
+    let replay = create_simple(&server, &admin, "HTTP-GOODS-1", "http-simple-key-0001");
+    assert_eq!(replay.goods.id, created.goods.id);
+    assert_eq!(replay.sku.id, created.sku.id);
+
+    for index in 2..=3 {
+        create_simple(
+            &server,
+            &admin,
+            &format!("HTTP-GOODS-{index}"),
+            &format!("http-simple-key-{index:04}"),
+        );
+    }
+    let page: Page<GoodsDto> = decode(server.get(
+        &admin,
+        "/api/v2/goods/search?keyword=HTTP-GOODS&limit=2&offset=0",
+    ));
+    assert_eq!(page.total, 3);
+    assert_eq!(page.items.len(), 2);
+    let second: Page<GoodsDto> = decode(server.get(
+        &admin,
+        "/api/v2/goods/search?keyword=HTTP-GOODS&limit=2&offset=2",
+    ));
+    assert_eq!(second.items.len(), 1);
+    assert!(server.get(&admin, "/api/v2/goods/search?limit=0").status() == StatusCode::BAD_REQUEST);
+
+    let mut update = json!({
+        "name": "已编辑物料",
+        "spec_base": "新规格",
+        "base_unit_name": "枚",
+        "flags": { "purchase_allowed": true, "sales_allowed": true, "track_inventory": true },
+        "active": true
+    });
+    let updated: GoodsDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/v2/goods/{}", created.goods.id),
+        "http-goods-update-0001",
+        update.clone(),
+    );
+    assert_eq!(updated.name, "已编辑物料");
+    assert_eq!(updated.spec_base.as_deref(), Some("新规格"));
+    let later_update: GoodsDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/v2/goods/{}", created.goods.id),
+        "http-goods-update-0002",
+        json!({
+            "name": "后续修改",
+            "spec_base": "新规格",
+            "base_unit_name": "枚",
+            "flags": { "purchase_allowed": true, "sales_allowed": true, "track_inventory": true },
+            "active": true
+        }),
+    );
+    assert_eq!(later_update.name, "后续修改");
+    update["name"] = json!("重放不应覆盖");
+    let replayed: GoodsDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/v2/goods/{}", created.goods.id),
+        "http-goods-update-0001",
+        update,
+    );
+    assert_eq!(replayed.name, "已编辑物料", "旧键必须返回首次响应快照");
+
+    let extra_sku: SkuDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/skus",
+        "http-sku-create-0001",
+        json!({
+            "goods_id": created.goods.id,
+            "sku_code": "HTTP-BOX-30",
+            "unit_name": "箱",
+            "conversion_rate": "30",
+            "package_spec": "30枚/箱",
+            "barcode": "6900000000001"
+        }),
+    );
+    assert_eq!(extra_sku.conversion_rate, "30.000000");
+    let edited_sku: SkuDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/v2/skus/{}", extra_sku.id),
+        "http-sku-update-0001",
+        json!({
+            "unit_name": "箱",
+            "conversion_rate": "30",
+            "package_spec": "30枚/箱（新）",
+            "barcode": "6900000000002",
+            "active": true
+        }),
+    );
+    assert_eq!(edited_sku.package_spec.as_deref(), Some("30枚/箱（新）"));
+    assert_eq!(edited_sku.barcode.as_deref(), Some("6900000000002"));
+
+    // 未认证请求必须在进入用例前被拒绝；已认证角色的主数据写权限由领域服务单测覆盖。
+    let anonymous = server.client();
+    let unauthorized = server.write_response(
+        &anonymous,
+        Method::POST,
+        "/api/v2/goods/with-default-sku",
+        "http-anonymous-forbidden-0001",
+        json!({ "goods_code": "NO-AUTH", "name": "未登录", "base_unit_name": "个" }),
+    );
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let warehouse: jxc_contracts::WarehouseDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/warehouses",
+        "http-goods-warehouse-0001",
+        json!({ "code": "GOODS-W", "name": "物料停用测试仓" }),
+    );
+    let bill: jxc_contracts::StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "http-goods-draft-bill-0001",
+        json!({
+            "bill_type": "other_out",
+            "warehouse_id": warehouse.id,
+            "lines": [{ "sku_id": created.sku.id, "quantity": "1" }]
+        }),
+    );
+    let impact: jxc_contracts::DeactivationImpactDto = decode(server.get(
+        &admin,
+        &format!("/api/v2/goods/{}/deactivation-impact", created.goods.id),
+    ));
+    assert!(impact.blocked);
+    assert_eq!(impact.open_stock_bill_count, 1);
+    assert!(impact.open_stock_bills.contains(&bill.bill_no));
+
+    let blocked = server.write_response(
+        &admin,
+        Method::PUT,
+        &format!("/api/v2/goods/{}", created.goods.id),
+        "http-goods-deactivate-blocked-0001",
+        json!({
+            "name": "后续修改",
+            "spec_base": "新规格",
+            "base_unit_name": "枚",
+            "flags": { "purchase_allowed": true, "sales_allowed": true, "track_inventory": true },
+            "active": false
+        }),
+    );
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    let error_text = blocked.text().unwrap();
+    let error: jxc_contracts::ApiError = serde_json::from_str(&error_text)
+        .unwrap_or_else(|error| panic!("错误响应格式错误: {error}: {error_text}"));
+    assert!(
+        error.message.contains(&bill.bill_no),
+        "停用冲突应包含真实单号：{}",
+        error.message
+    );
+
+    let voided: jxc_contracts::StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/void", bill.id),
+        "http-goods-bill-void-0001",
+        json!({}),
+    );
+    assert_eq!(voided.status, "void");
+    let deactivated: GoodsDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/v2/goods/{}", created.goods.id),
+        "http-goods-deactivate-ok-0001",
+        json!({
+            "name": "后续修改",
+            "spec_base": "新规格",
+            "base_unit_name": "枚",
+            "flags": { "purchase_allowed": true, "sales_allowed": true, "track_inventory": true },
+            "active": false
+        }),
+    );
+    assert!(!deactivated.active);
+    let skus: Vec<SkuDto> = decode(server.get(
+        &admin,
+        &format!("/api/v2/skus?goods_id={}", created.goods.id),
+    ));
+    assert!(
+        skus.iter().all(|sku| sku.active),
+        "停用物料不得级联停用 SKU"
+    );
+}

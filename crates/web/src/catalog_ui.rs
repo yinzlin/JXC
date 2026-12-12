@@ -334,6 +334,8 @@ pub(super) fn ConfirmDialog(
     message: String,
     confirm_label: String,
     busy: bool,
+    #[props(default)] confirm_disabled: bool,
+    #[props(default)] details: Option<Element>,
     error: Option<String>,
     on_cancel: EventHandler<()>,
     on_confirm: EventHandler<()>,
@@ -348,12 +350,13 @@ pub(super) fn ConfirmDialog(
             section { class: "panel confirm-dialog",
                 h3 { "{title}" }
                 p { "{message}" }
+                if let Some(details) = details { {details} }
                 if let Some(message) = error { div { class: "alert error", "{message}" } }
                 div { class: "form-actions",
                     button { class: "ghost", disabled: busy, onclick: move |_| on_cancel.call(()), "取消" }
                     button {
                         class: "danger",
-                        disabled: busy,
+                        disabled: busy || confirm_disabled,
                         onclick: move |_| on_confirm.call(()),
                         if busy { "处理中…" } else { "{confirm_label}" }
                     }

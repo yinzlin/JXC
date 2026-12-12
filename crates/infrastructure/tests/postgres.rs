@@ -14,9 +14,10 @@ use jxc_application::{
 use jxc_contracts::*;
 use jxc_domain::PriceStrategy as PriceStrategyEntity;
 use jxc_domain::{
-    Goods, GoodsFlags, GoodsRepository, Page, Pagination, PartnerKind, PartnerRole, Price6,
-    PriceStrategyKind, PriceStrategyRepository, Product, ProductId, ProductPartnerLink,
-    ProductScaleCode, Qty4, Rate6, Role, ScaleRepository, Sku, TenantId, UnitId,
+    DeactivationTarget, DomainError, Goods, GoodsFlags, GoodsRepository, Page, Pagination,
+    PartnerKind, PartnerRole, Price6, PriceStrategyKind, PriceStrategyRepository, Product,
+    ProductId, ProductPartnerLink, ProductScaleCode, Qty4, Rate6, Role, ScaleRepository, Sku,
+    TenantId, UnitId, WarehouseId,
 };
 use jxc_infrastructure::{
     PgCatalogWriter, PgGoodsRepository, PgInventoryWriter, PgMasterDataWriter,
@@ -286,6 +287,153 @@ async fn goods_and_sku_roundtrip_preserves_fixed_point_and_utc_micros() {
     )
     .unwrap();
     assert!(repository.create_goods(&duplicate).await.is_err());
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn goods_simple_create_idempotent_search_and_deactivation_match_sqlite() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let unit_id = UnitId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 停用检查')")
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES ($1,$2,'PCS','枚')")
+        .bind(unit_id.as_uuid())
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let repo = PgGoodsRepository::new(pool.clone());
+    let mut goods = Goods::new(
+        tenant,
+        "G-PG-SIMPLE",
+        "PG 简易物料",
+        None,
+        "枚",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    goods.base_unit_id = Some(unit_id);
+    let sku = Sku::new(
+        tenant,
+        goods.id,
+        "SKU-PG-SIMPLE",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    let saved = repo
+        .create_goods_with_default_sku_idempotent(&goods, &sku, "pg-simple-create-key-0001")
+        .await
+        .unwrap();
+    let saved_goods = saved.value.0;
+    let saved_sku = saved.value.1;
+    assert_eq!(saved_goods.id, goods.id);
+    let replayed = repo
+        .create_goods_with_default_sku_idempotent(
+            &Goods {
+                name: "不应覆盖".into(),
+                ..goods.clone()
+            },
+            &sku,
+            "pg-simple-create-key-0001",
+        )
+        .await
+        .unwrap();
+    assert_eq!(replayed.value.0.name, "PG 简易物料");
+    assert_eq!(replayed.value.1.id, saved_sku.id);
+
+    let (items, total) = repo
+        .search_goods(tenant, "simple", Some(true), 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(items[0].id, saved_goods.id);
+
+    let warehouse = WarehouseId::new();
+    sqlx::query(
+        "INSERT INTO warehouses (id,tenant_id,code,name) VALUES ($1,$2,'W-PG-BLOCK','PG 停用仓')",
+    )
+    .bind(warehouse.as_uuid())
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO stock_bills (id,tenant_id,bill_type,bill_no,bill_date,warehouse_id,status,created_at,updated_at) \
+         VALUES ($1,$2,'other_out','PG-BILL-OPEN',NOW(),$3,'draft',NOW(),NOW())",
+    )
+    .bind(Uuid::now_v7())
+    .bind(tenant.as_uuid())
+    .bind(warehouse.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let bill_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM stock_bills WHERE tenant_id=$1 AND bill_no='PG-BILL-OPEN'",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO stock_bill_details (id,tenant_id,bill_id,line_no,sku_id,qty) VALUES ($1,$2,$3,1,$4,10000)")
+        .bind(Uuid::now_v7())
+        .bind(tenant.as_uuid())
+        .bind(bill_id)
+        .bind(sku.id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let impact = repo
+        .deactivation_impact(tenant, DeactivationTarget::Goods(goods.id))
+        .await
+        .unwrap();
+    assert!(impact.blocked());
+    assert_eq!(impact.open_stock_bills, vec!["PG-BILL-OPEN"]);
+    let mut loaded = repo.find_goods(tenant, goods.id).await.unwrap().unwrap();
+    loaded.active = false;
+    assert!(matches!(
+        repo.update_goods(&loaded).await,
+        Err(DomainError::Conflict(_))
+    ));
+    sqlx::query("UPDATE stock_bills SET status='void' WHERE tenant_id=$1 AND id=$2")
+        .bind(tenant.as_uuid())
+        .bind(bill_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    repo.update_goods_idempotent(&loaded, "pg-goods-deactivate-key-0001")
+        .await
+        .unwrap();
+    assert!(
+        repo.find_goods(tenant, goods.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+            == false
+    );
+    assert!(repo.find_sku(tenant, sku.id).await.unwrap().unwrap().active);
     pool.close().await;
 }
 

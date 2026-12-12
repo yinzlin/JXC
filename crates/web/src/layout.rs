@@ -12,6 +12,7 @@ use crate::{
     },
     food_ui::FoodExtensionPage,
     foundation_ui::FoundationPage,
+    goods_ui::GoodsPage,
     inventory::InventoryPage,
     master_data::MasterDataPage,
     notifications::NotificationsPage,
@@ -431,6 +432,9 @@ pub fn AppShell(
                                 catalog_revision, on_filter_change: move |value| update_category_filter(category_filters, value),
                                 on_catalog_saved: move |_| bump_revision(catalog_revision), on_notice,
                             }
+                        },
+                        Page::GoodsSkus => rsx! {
+                            GoodsPage { key: "{page:?}", user: user.clone(), on_notice }
                         },
                         Page::Warehouses => rsx! {
                             MasterDataPage {
@@ -932,6 +936,12 @@ fn navigation_groups(user: &CurrentUser) -> Vec<NavGroup> {
                 },
                 NavItem {
                     group_id: "master-data",
+                    page: Page::GoodsSkus,
+                    label: "物料与 SKU",
+                    icon: "◇",
+                },
+                NavItem {
+                    group_id: "master-data",
                     page: Page::Warehouses,
                     label: "仓库资料",
                     icon: "▣",
@@ -1164,6 +1174,7 @@ mod tests {
             pages,
             vec![
                 Page::Products,
+                Page::GoodsSkus,
                 Page::Warehouses,
                 Page::Partners,
                 Page::ProductLinks,

@@ -9,7 +9,10 @@ use sqlx::{
 };
 use uuid::Uuid;
 
+use jxc_application::{goods_response_json, goods_with_sku_response_json, sku_response_json};
 use jxc_domain::*;
+
+use crate::{error::InfraError, write::reserve_idempotency};
 
 pub struct PgGoodsRepository {
     pool: PgPool,
@@ -25,100 +28,134 @@ impl PgGoodsRepository {
 impl GoodsRepository for PgGoodsRepository {
     async fn create_goods(&self, goods: &Goods) -> Result<(), DomainError> {
         goods.validate()?;
-        sqlx::query(
-            r#"INSERT INTO goods (
-                id, tenant_id, category_id, goods_code, name, spec_base, image_url,
-                base_unit_id, track_batch, track_expiry, track_serial, is_service,
-                is_bom_root, purchase_allowed, sales_allowed, production_consumable,
-                manufactured, track_inventory, allow_negative_stock,
-                reference_purchase_price, reference_sale_price, minimum_stock,
-                maximum_stock, tax_rate, note, active, merged_to_goods_id,
-                created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
-                      $20,$21,$22,$23,$24,$25,$26,$27,$28,$29)"#,
-        )
-        .bind(goods.id.as_uuid())
-        .bind(goods.tenant_id.as_uuid())
-        .bind(goods.category_id.map(|id| id.as_uuid()))
-        .bind(&goods.goods_code)
-        .bind(&goods.name)
-        .bind(&goods.spec_base)
-        .bind(&goods.image_url)
-        .bind(goods.base_unit_id.map(|id| id.as_uuid()))
-        .bind(goods.flags.has_batch)
-        .bind(goods.flags.has_expire)
-        .bind(goods.flags.has_serial_number)
-        .bind(goods.flags.is_service)
-        .bind(goods.flags.is_bom_root)
-        .bind(goods.flags.purchase_allowed)
-        .bind(goods.flags.sales_allowed)
-        .bind(goods.flags.production_consumable)
-        .bind(goods.flags.manufactured)
-        .bind(goods.flags.track_inventory)
-        .bind(goods.flags.allow_negative_stock)
-        .bind(goods.reference_purchase_price.map(Price6::to_decimal))
-        .bind(goods.reference_sale_price.map(Price6::to_decimal))
-        .bind(goods.minimum_stock.map(Qty4::to_decimal))
-        .bind(goods.maximum_stock.map(Qty4::to_decimal))
-        .bind(goods.tax_rate.to_decimal())
-        .bind(&goods.note)
-        .bind(goods.active)
-        .bind(goods.merged_to_goods_id.map(|id| id.as_uuid()))
-        .bind(goods.created_at)
-        .bind(goods.updated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        insert_goods_pg(&mut tx, goods).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
+    }
+
+    async fn create_goods_idempotent(
+        &self,
+        goods: &Goods,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<Goods>, DomainError> {
+        goods.validate()?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let inserted = reserve_goods_key(
+            &mut tx,
+            goods.tenant_id,
+            idempotency_key,
+            "goods.create",
+            "goods",
+            &goods.goods_code,
+        )
+        .await?;
+        if !inserted {
+            let response =
+                idempotency_response_pg(&mut tx, goods.tenant_id, idempotency_key).await?;
+            let existing = find_goods_tx(&mut tx, goods.tenant_id, &goods.goods_code).await?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            let value = existing.ok_or_else(|| {
+                DomainError::conflict("幂等键对应的首次物料已不存在，请使用新的幂等键")
+            })?;
+            return Ok(IdempotentGoodsWrite {
+                value,
+                replayed: true,
+                response_json: Some(response),
+            });
+        }
+        insert_goods_pg(&mut tx, goods).await?;
+        let response_json = goods_response_json(goods).map_err(domain_app_error)?;
+        save_idempotency_response_pg(&mut tx, goods.tenant_id, idempotency_key, &response_json)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(IdempotentGoodsWrite {
+            value: goods.clone(),
+            replayed: false,
+            response_json: None,
+        })
     }
 
     async fn update_goods(&self, goods: &Goods) -> Result<(), DomainError> {
         goods.validate()?;
-        let result = sqlx::query(
-            r#"UPDATE goods SET
-                category_id=$3, name=$4, spec_base=$5, image_url=$6, base_unit_id=$7,
-                track_batch=$8, track_expiry=$9, track_serial=$10, is_service=$11,
-                is_bom_root=$12, purchase_allowed=$13, sales_allowed=$14,
-                production_consumable=$15, manufactured=$16, track_inventory=$17,
-                allow_negative_stock=$18, reference_purchase_price=$19,
-                reference_sale_price=$20, minimum_stock=$21, maximum_stock=$22,
-                tax_rate=$23, note=$24, active=$25, merged_to_goods_id=$26, updated_at=$27
-               WHERE tenant_id=$1 AND id=$2"#,
-        )
-        .bind(goods.tenant_id.as_uuid())
-        .bind(goods.id.as_uuid())
-        .bind(goods.category_id.map(|id| id.as_uuid()))
-        .bind(&goods.name)
-        .bind(&goods.spec_base)
-        .bind(&goods.image_url)
-        .bind(goods.base_unit_id.map(|id| id.as_uuid()))
-        .bind(goods.flags.has_batch)
-        .bind(goods.flags.has_expire)
-        .bind(goods.flags.has_serial_number)
-        .bind(goods.flags.is_service)
-        .bind(goods.flags.is_bom_root)
-        .bind(goods.flags.purchase_allowed)
-        .bind(goods.flags.sales_allowed)
-        .bind(goods.flags.production_consumable)
-        .bind(goods.flags.manufactured)
-        .bind(goods.flags.track_inventory)
-        .bind(goods.flags.allow_negative_stock)
-        .bind(goods.reference_purchase_price.map(Price6::to_decimal))
-        .bind(goods.reference_sale_price.map(Price6::to_decimal))
-        .bind(goods.minimum_stock.map(Qty4::to_decimal))
-        .bind(goods.maximum_stock.map(Qty4::to_decimal))
-        .bind(goods.tax_rate.to_decimal())
-        .bind(&goods.note)
-        .bind(goods.active)
-        .bind(goods.merged_to_goods_id.map(|id| id.as_uuid()))
-        .bind(goods.updated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
-        if result.rows_affected() == 0 {
-            return Err(DomainError::not_found("物料不存在"));
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let previous_active: bool =
+            sqlx::query_scalar("SELECT active FROM goods WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
+                .bind(goods.tenant_id.as_uuid())
+                .bind(goods.id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?
+                .ok_or_else(|| DomainError::not_found("物料不存在"))?;
+        if previous_active && !goods.active {
+            let impact = deactivation_impact_tx(
+                &mut tx,
+                goods.tenant_id,
+                DeactivationTarget::Goods(goods.id),
+            )
+            .await?;
+            ensure_deactivation_allowed(&impact)?;
         }
+        update_goods_pg(&mut tx, goods).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
+    }
+
+    async fn update_goods_idempotent(
+        &self,
+        goods: &Goods,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<Goods>, DomainError> {
+        goods.validate()?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let inserted = reserve_goods_key(
+            &mut tx,
+            goods.tenant_id,
+            idempotency_key,
+            "goods.update",
+            "goods",
+            &goods.id.to_string(),
+        )
+        .await?;
+        if !inserted {
+            let response =
+                idempotency_response_pg(&mut tx, goods.tenant_id, idempotency_key).await?;
+            let existing = find_goods_by_id_tx(&mut tx, goods.tenant_id, goods.id).await?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            let value = existing.ok_or_else(|| DomainError::not_found("物料不存在"))?;
+            return Ok(IdempotentGoodsWrite {
+                value,
+                replayed: true,
+                response_json: Some(response),
+            });
+        }
+        let previous_active: bool =
+            sqlx::query_scalar("SELECT active FROM goods WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
+                .bind(goods.tenant_id.as_uuid())
+                .bind(goods.id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?
+                .ok_or_else(|| DomainError::not_found("物料不存在"))?;
+        if previous_active && !goods.active {
+            let impact = deactivation_impact_tx(
+                &mut tx,
+                goods.tenant_id,
+                DeactivationTarget::Goods(goods.id),
+            )
+            .await?;
+            ensure_deactivation_allowed(&impact)?;
+        }
+        update_goods_pg(&mut tx, goods).await?;
+        let response_json = goods_response_json(goods).map_err(domain_app_error)?;
+        save_idempotency_response_pg(&mut tx, goods.tenant_id, idempotency_key, &response_json)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(IdempotentGoodsWrite {
+            value: goods.clone(),
+            replayed: false,
+            response_json: None,
+        })
     }
 
     async fn find_goods(
@@ -161,51 +198,128 @@ impl GoodsRepository for PgGoodsRepository {
 
     async fn create_sku(&self, sku: &Sku) -> Result<(), DomainError> {
         sku.validate()?;
-        sqlx::query(
-            r#"INSERT INTO skus (
-                id, tenant_id, goods_id, sku_code, package_spec, unit_id,
-                conversion_rate, barcode, is_enabled, created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"#,
-        )
-        .bind(sku.id.as_uuid())
-        .bind(sku.tenant_id.as_uuid())
-        .bind(sku.goods_id.as_uuid())
-        .bind(&sku.sku_code)
-        .bind(&sku.package_spec)
-        .bind(sku.unit_id.map(|id| id.as_uuid()))
-        .bind(sku.conversion_rate.to_decimal())
-        .bind(&sku.barcode)
-        .bind(sku.active)
-        .bind(sku.created_at)
-        .bind(sku.updated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        insert_sku_pg(&mut tx, sku).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
+    }
+
+    async fn create_sku_idempotent(
+        &self,
+        sku: &Sku,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<Sku>, DomainError> {
+        sku.validate()?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let inserted = reserve_goods_key(
+            &mut tx,
+            sku.tenant_id,
+            idempotency_key,
+            "sku.create",
+            "sku",
+            &sku.sku_code,
+        )
+        .await?;
+        if !inserted {
+            let response = idempotency_response_pg(&mut tx, sku.tenant_id, idempotency_key).await?;
+            let existing = find_sku_by_code_tx(&mut tx, sku.tenant_id, &sku.sku_code).await?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            let value = existing.ok_or_else(|| {
+                DomainError::conflict("幂等键对应的首次 SKU 已不存在，请使用新的幂等键")
+            })?;
+            return Ok(IdempotentGoodsWrite {
+                value,
+                replayed: true,
+                response_json: Some(response),
+            });
+        }
+        insert_sku_pg(&mut tx, sku).await?;
+        let response_json = sku_response_json(sku).map_err(domain_app_error)?;
+        save_idempotency_response_pg(&mut tx, sku.tenant_id, idempotency_key, &response_json)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(IdempotentGoodsWrite {
+            value: sku.clone(),
+            replayed: false,
+            response_json: None,
+        })
     }
 
     async fn update_sku(&self, sku: &Sku) -> Result<(), DomainError> {
         sku.validate()?;
-        let result = sqlx::query(
-            r#"UPDATE skus SET package_spec=$3, unit_id=$4, conversion_rate=$5,
-                   barcode=$6, is_enabled=$7, updated_at=$8
-               WHERE tenant_id=$1 AND id=$2"#,
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let previous_active: bool = sqlx::query_scalar(
+            "SELECT is_enabled FROM skus WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
         )
         .bind(sku.tenant_id.as_uuid())
         .bind(sku.id.as_uuid())
-        .bind(&sku.package_spec)
-        .bind(sku.unit_id.map(|id| id.as_uuid()))
-        .bind(sku.conversion_rate.to_decimal())
-        .bind(&sku.barcode)
-        .bind(sku.active)
-        .bind(sku.updated_at)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(map_sqlx_error)?;
-        if result.rows_affected() == 0 {
-            return Err(DomainError::not_found("SKU 不存在"));
+        .map_err(map_sqlx_error)?
+        .ok_or_else(|| DomainError::not_found("SKU 不存在"))?;
+        if previous_active && !sku.active {
+            let impact =
+                deactivation_impact_tx(&mut tx, sku.tenant_id, DeactivationTarget::Sku(sku.id))
+                    .await?;
+            ensure_deactivation_allowed(&impact)?;
         }
+        update_sku_pg(&mut tx, sku).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
+    }
+
+    async fn update_sku_idempotent(
+        &self,
+        sku: &Sku,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<Sku>, DomainError> {
+        sku.validate()?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let inserted = reserve_goods_key(
+            &mut tx,
+            sku.tenant_id,
+            idempotency_key,
+            "sku.update",
+            "sku",
+            &sku.id.to_string(),
+        )
+        .await?;
+        if !inserted {
+            let response = idempotency_response_pg(&mut tx, sku.tenant_id, idempotency_key).await?;
+            let existing = find_sku_by_id_tx(&mut tx, sku.tenant_id, sku.id).await?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            let value = existing.ok_or_else(|| DomainError::not_found("SKU 不存在"))?;
+            return Ok(IdempotentGoodsWrite {
+                value,
+                replayed: true,
+                response_json: Some(response),
+            });
+        }
+        let previous_active: bool = sqlx::query_scalar(
+            "SELECT is_enabled FROM skus WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        )
+        .bind(sku.tenant_id.as_uuid())
+        .bind(sku.id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        .ok_or_else(|| DomainError::not_found("SKU 不存在"))?;
+        if previous_active && !sku.active {
+            let impact =
+                deactivation_impact_tx(&mut tx, sku.tenant_id, DeactivationTarget::Sku(sku.id))
+                    .await?;
+            ensure_deactivation_allowed(&impact)?;
+        }
+        update_sku_pg(&mut tx, sku).await?;
+        let response_json = sku_response_json(sku).map_err(domain_app_error)?;
+        save_idempotency_response_pg(&mut tx, sku.tenant_id, idempotency_key, &response_json)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(IdempotentGoodsWrite {
+            value: sku.clone(),
+            replayed: false,
+            response_json: None,
+        })
     }
 
     async fn find_sku(&self, tenant_id: TenantId, id: SkuId) -> Result<Option<Sku>, DomainError> {
@@ -339,6 +453,130 @@ impl GoodsRepository for PgGoodsRepository {
         .await
         .map_err(map_sqlx_error)?;
         rows.iter().map(map_goods).collect()
+    }
+
+    async fn search_goods(
+        &self,
+        tenant_id: TenantId,
+        keyword: &str,
+        active: Option<bool>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<Goods>, i64), DomainError> {
+        let keyword = keyword.trim().to_lowercase();
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM goods g WHERE g.tenant_id=$1 \
+             AND ($2='' OR position($2 in lower(g.goods_code))>0 OR position($2 in lower(g.name))>0 OR position($2 in lower(COALESCE(g.spec_base,'')))>0) \
+             AND ($3::boolean IS NULL OR g.active=$3)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(&keyword)
+        .bind(active)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        let rows = sqlx::query(
+            "SELECT g.*, u.name AS base_unit_name FROM goods g \
+             LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id \
+             WHERE g.tenant_id=$1 \
+             AND ($2='' OR position($2 in lower(g.goods_code))>0 OR position($2 in lower(g.name))>0 OR position($2 in lower(COALESCE(g.spec_base,'')))>0) \
+             AND ($3::boolean IS NULL OR g.active=$3) \
+             ORDER BY g.active DESC,g.goods_code LIMIT $4 OFFSET $5",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(&keyword)
+        .bind(active)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok((
+            rows.iter().map(map_goods).collect::<Result<Vec<_>, _>>()?,
+            total,
+        ))
+    }
+
+    async fn create_goods_with_default_sku(
+        &self,
+        goods: &Goods,
+        sku: &Sku,
+    ) -> Result<(), DomainError> {
+        goods.validate()?;
+        sku.validate()?;
+        if sku.goods_id != goods.id || sku.tenant_id != goods.tenant_id {
+            return Err(DomainError::validation("默认 SKU 必须属于同一物料和租户"));
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        insert_goods_pg(&mut tx, goods).await?;
+        insert_sku_pg(&mut tx, sku).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
+    async fn create_goods_with_default_sku_idempotent(
+        &self,
+        goods: &Goods,
+        sku: &Sku,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<(Goods, Sku)>, DomainError> {
+        goods.validate()?;
+        sku.validate()?;
+        if sku.goods_id != goods.id || sku.tenant_id != goods.tenant_id {
+            return Err(DomainError::validation("默认 SKU 必须属于同一物料和租户"));
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let inserted = reserve_goods_key(
+            &mut tx,
+            goods.tenant_id,
+            idempotency_key,
+            "goods.create_with_default_sku",
+            "goods",
+            &format!("{}|{}", goods.goods_code, sku.sku_code),
+        )
+        .await?;
+        if !inserted {
+            let response =
+                idempotency_response_pg(&mut tx, goods.tenant_id, idempotency_key).await?;
+            let existing_goods = find_goods_tx(&mut tx, goods.tenant_id, &goods.goods_code).await?;
+            let existing_sku = find_sku_by_code_tx(&mut tx, goods.tenant_id, &sku.sku_code).await?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            let value = match (existing_goods, existing_sku) {
+                (Some(goods), Some(sku)) if sku.goods_id == goods.id => (goods, sku),
+                _ => {
+                    return Err(DomainError::conflict(
+                        "幂等键对应的首次物料或默认 SKU 已不存在，请使用新的幂等键",
+                    ));
+                }
+            };
+            return Ok(IdempotentGoodsWrite {
+                value,
+                replayed: true,
+                response_json: Some(response),
+            });
+        }
+        insert_goods_pg(&mut tx, goods).await?;
+        insert_sku_pg(&mut tx, sku).await?;
+        let response_json = goods_with_sku_response_json(goods, sku).map_err(domain_app_error)?;
+        save_idempotency_response_pg(&mut tx, goods.tenant_id, idempotency_key, &response_json)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(IdempotentGoodsWrite {
+            value: (goods.clone(), sku.clone()),
+            replayed: false,
+            response_json: None,
+        })
+    }
+
+    async fn deactivation_impact(
+        &self,
+        tenant_id: TenantId,
+        target: DeactivationTarget,
+    ) -> Result<DeactivationImpact, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let impact = deactivation_impact_tx(&mut tx, tenant_id, target).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(impact)
     }
 
     async fn bind_product_sku(
@@ -568,6 +806,277 @@ impl GoodsRepository for PgGoodsRepository {
     }
 }
 
+async fn insert_goods_pg(tx: &mut sqlx::PgConnection, goods: &Goods) -> Result<(), DomainError> {
+    sqlx::query(
+        r#"INSERT INTO goods (
+            id, tenant_id, category_id, goods_code, name, spec_base, image_url,
+            base_unit_id, track_batch, track_expiry, track_serial, is_service,
+            is_bom_root, purchase_allowed, sales_allowed, production_consumable,
+            manufactured, track_inventory, allow_negative_stock,
+            reference_purchase_price, reference_sale_price, minimum_stock,
+            maximum_stock, tax_rate, note, active, merged_to_goods_id,
+            created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
+                  $20,$21,$22,$23,$24,$25,$26,$27,$28,$29)"#,
+    )
+    .bind(goods.id.as_uuid())
+    .bind(goods.tenant_id.as_uuid())
+    .bind(goods.category_id.map(|id| id.as_uuid()))
+    .bind(&goods.goods_code)
+    .bind(&goods.name)
+    .bind(&goods.spec_base)
+    .bind(&goods.image_url)
+    .bind(goods.base_unit_id.map(|id| id.as_uuid()))
+    .bind(goods.flags.has_batch)
+    .bind(goods.flags.has_expire)
+    .bind(goods.flags.has_serial_number)
+    .bind(goods.flags.is_service)
+    .bind(goods.flags.is_bom_root)
+    .bind(goods.flags.purchase_allowed)
+    .bind(goods.flags.sales_allowed)
+    .bind(goods.flags.production_consumable)
+    .bind(goods.flags.manufactured)
+    .bind(goods.flags.track_inventory)
+    .bind(goods.flags.allow_negative_stock)
+    .bind(goods.reference_purchase_price.map(Price6::to_decimal))
+    .bind(goods.reference_sale_price.map(Price6::to_decimal))
+    .bind(goods.minimum_stock.map(Qty4::to_decimal))
+    .bind(goods.maximum_stock.map(Qty4::to_decimal))
+    .bind(goods.tax_rate.to_decimal())
+    .bind(&goods.note)
+    .bind(goods.active)
+    .bind(goods.merged_to_goods_id.map(|id| id.as_uuid()))
+    .bind(goods.created_at)
+    .bind(goods.updated_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
+async fn insert_sku_pg(tx: &mut sqlx::PgConnection, sku: &Sku) -> Result<(), DomainError> {
+    sqlx::query(
+        r#"INSERT INTO skus (
+            id, tenant_id, goods_id, sku_code, package_spec, unit_id,
+            conversion_rate, barcode, is_enabled, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)"#,
+    )
+    .bind(sku.id.as_uuid())
+    .bind(sku.tenant_id.as_uuid())
+    .bind(sku.goods_id.as_uuid())
+    .bind(&sku.sku_code)
+    .bind(&sku.package_spec)
+    .bind(sku.unit_id.map(|id| id.as_uuid()))
+    .bind(sku.conversion_rate.to_decimal())
+    .bind(&sku.barcode)
+    .bind(sku.active)
+    .bind(sku.created_at)
+    .bind(sku.updated_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
+async fn update_goods_pg(tx: &mut sqlx::PgConnection, goods: &Goods) -> Result<(), DomainError> {
+    let result = sqlx::query(
+        r#"UPDATE goods SET
+            category_id=$3, name=$4, spec_base=$5, image_url=$6, base_unit_id=$7,
+            track_batch=$8, track_expiry=$9, track_serial=$10, is_service=$11,
+            is_bom_root=$12, purchase_allowed=$13, sales_allowed=$14,
+            production_consumable=$15, manufactured=$16, track_inventory=$17,
+            allow_negative_stock=$18, reference_purchase_price=$19,
+            reference_sale_price=$20, minimum_stock=$21, maximum_stock=$22,
+            tax_rate=$23, note=$24, active=$25, merged_to_goods_id=$26, updated_at=$27
+           WHERE tenant_id=$1 AND id=$2"#,
+    )
+    .bind(goods.tenant_id.as_uuid())
+    .bind(goods.id.as_uuid())
+    .bind(goods.category_id.map(|id| id.as_uuid()))
+    .bind(&goods.name)
+    .bind(&goods.spec_base)
+    .bind(&goods.image_url)
+    .bind(goods.base_unit_id.map(|id| id.as_uuid()))
+    .bind(goods.flags.has_batch)
+    .bind(goods.flags.has_expire)
+    .bind(goods.flags.has_serial_number)
+    .bind(goods.flags.is_service)
+    .bind(goods.flags.is_bom_root)
+    .bind(goods.flags.purchase_allowed)
+    .bind(goods.flags.sales_allowed)
+    .bind(goods.flags.production_consumable)
+    .bind(goods.flags.manufactured)
+    .bind(goods.flags.track_inventory)
+    .bind(goods.flags.allow_negative_stock)
+    .bind(goods.reference_purchase_price.map(Price6::to_decimal))
+    .bind(goods.reference_sale_price.map(Price6::to_decimal))
+    .bind(goods.minimum_stock.map(Qty4::to_decimal))
+    .bind(goods.maximum_stock.map(Qty4::to_decimal))
+    .bind(goods.tax_rate.to_decimal())
+    .bind(&goods.note)
+    .bind(goods.active)
+    .bind(goods.merged_to_goods_id.map(|id| id.as_uuid()))
+    .bind(goods.updated_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    if result.rows_affected() == 0 {
+        return Err(DomainError::not_found("物料不存在"));
+    }
+    Ok(())
+}
+
+async fn update_sku_pg(tx: &mut sqlx::PgConnection, sku: &Sku) -> Result<(), DomainError> {
+    let result = sqlx::query(
+        r#"UPDATE skus SET package_spec=$3, unit_id=$4, conversion_rate=$5,
+               barcode=$6, is_enabled=$7, updated_at=$8
+           WHERE tenant_id=$1 AND id=$2"#,
+    )
+    .bind(sku.tenant_id.as_uuid())
+    .bind(sku.id.as_uuid())
+    .bind(&sku.package_spec)
+    .bind(sku.unit_id.map(|id| id.as_uuid()))
+    .bind(sku.conversion_rate.to_decimal())
+    .bind(&sku.barcode)
+    .bind(sku.active)
+    .bind(sku.updated_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    if result.rows_affected() == 0 {
+        return Err(DomainError::not_found("SKU 不存在"));
+    }
+    Ok(())
+}
+
+const GOODS_BY_CODE_PG: &str = "SELECT g.*, u.name AS base_unit_name FROM goods g \
+     LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id \
+     WHERE g.tenant_id=$1 AND g.goods_code=$2";
+const GOODS_BY_ID_PG: &str = "SELECT g.*, u.name AS base_unit_name FROM goods g \
+     LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id \
+     WHERE g.tenant_id=$1 AND g.id=$2";
+const SKU_BY_CODE_PG: &str = "SELECT s.*, u.name AS unit_name FROM skus s \
+     LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id \
+     WHERE s.tenant_id=$1 AND s.sku_code=$2";
+const SKU_BY_ID_PG: &str = "SELECT s.*, u.name AS unit_name FROM skus s \
+     LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id \
+     WHERE s.tenant_id=$1 AND s.id=$2";
+
+async fn find_goods_tx(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    code: &str,
+) -> Result<Option<Goods>, DomainError> {
+    let row = sqlx::query(GOODS_BY_CODE_PG)
+        .bind(tenant_id.as_uuid())
+        .bind(code.trim().to_uppercase())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    row.as_ref().map(map_goods).transpose()
+}
+
+async fn find_goods_by_id_tx(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    id: GoodsId,
+) -> Result<Option<Goods>, DomainError> {
+    let row = sqlx::query(GOODS_BY_ID_PG)
+        .bind(tenant_id.as_uuid())
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    row.as_ref().map(map_goods).transpose()
+}
+
+async fn find_sku_by_code_tx(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    code: &str,
+) -> Result<Option<Sku>, DomainError> {
+    let row = sqlx::query(SKU_BY_CODE_PG)
+        .bind(tenant_id.as_uuid())
+        .bind(code.trim().to_uppercase())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    row.as_ref().map(map_sku).transpose()
+}
+
+async fn find_sku_by_id_tx(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    id: SkuId,
+) -> Result<Option<Sku>, DomainError> {
+    let row = sqlx::query(SKU_BY_ID_PG)
+        .bind(tenant_id.as_uuid())
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    row.as_ref().map(map_sku).transpose()
+}
+
+fn domain_app_error(error: jxc_application::AppError) -> DomainError {
+    match error {
+        jxc_application::AppError::Domain(error) => error,
+        other => DomainError::infrastructure(other.to_string()),
+    }
+}
+
+async fn save_idempotency_response_pg(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    key: &str,
+    response_json: &str,
+) -> Result<(), DomainError> {
+    sqlx::query(
+        "UPDATE idempotency_records SET response_json=$3 WHERE tenant_id=$1 AND idempotency_key=$2",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(key)
+    .bind(response_json)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
+async fn idempotency_response_pg(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    key: &str,
+) -> Result<String, DomainError> {
+    let response: Option<String> = sqlx::query_scalar(
+        "SELECT response_json FROM idempotency_records WHERE tenant_id=$1 AND idempotency_key=$2",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?
+    .ok_or_else(|| DomainError::conflict("幂等记录不存在"))?;
+    response
+        .ok_or_else(|| DomainError::conflict("首次写入响应快照缺失，请使用新的幂等键查询当前数据"))
+}
+
+async fn reserve_goods_key(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    key: &str,
+    operation: &str,
+    reference_type: &str,
+    reference_id: &str,
+) -> Result<bool, DomainError> {
+    reserve_idempotency(tx, tenant_id, key, operation, reference_type, reference_id)
+        .await
+        .map_err(|error| match error {
+            InfraError::Domain(error) => error,
+            other => DomainError::infrastructure(other.to_string()),
+        })
+}
+
 async fn load_binding(
     tx: &mut sqlx::PgConnection,
     tenant_id: TenantId,
@@ -647,6 +1156,155 @@ async fn backfill_product_links(
     .await
     .map_err(map_sqlx_error)?;
     Ok(())
+}
+
+async fn deactivation_impact_tx(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    target: DeactivationTarget,
+) -> Result<DeactivationImpact, DomainError> {
+    let (goods_id, sku_id) = match target {
+        DeactivationTarget::Goods(id) => (Some(id), None),
+        DeactivationTarget::Sku(id) => (None, Some(id)),
+    };
+    let open_stock_bill_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT b.id) FROM stock_bills b \
+         JOIN stock_bill_details d ON d.tenant_id=b.tenant_id AND d.bill_id=b.id \
+         WHERE b.tenant_id=$1 AND b.status IN ('draft','submitted') \
+           AND (($2::uuid IS NOT NULL AND d.sku_id IN (SELECT s.id FROM skus s WHERE s.tenant_id=$1 AND s.goods_id=$2)) \
+                OR ($3::uuid IS NOT NULL AND d.sku_id=$3))",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(goods_id.map(|id| id.as_uuid()))
+    .bind(sku_id.map(|id| id.as_uuid()))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let open_stock_bills = open_stock_bill_numbers_pg(tx, tenant_id, goods_id, sku_id).await?;
+    let (open_legacy_order_count, open_legacy_orders) =
+        legacy_deactivation_orders_pg(tx, tenant_id, goods_id, sku_id).await?;
+    let product_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT b.product_id FROM product_sku_bindings b \
+         JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+         WHERE b.tenant_id=$1 AND (($2::uuid IS NOT NULL AND s.goods_id=$2) OR ($3::uuid IS NOT NULL AND b.sku_id=$3)) \
+         ORDER BY b.product_id",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(goods_id.map(|id| id.as_uuid()))
+    .bind(sku_id.map(|id| id.as_uuid()))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let bound_product_ids = product_ids.into_iter().map(ProductId::from).collect();
+    Ok(DeactivationImpact {
+        open_stock_bills,
+        open_legacy_orders,
+        bound_product_ids,
+        open_stock_bill_count,
+        open_legacy_order_count,
+    })
+}
+
+async fn open_stock_bill_numbers_pg(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    goods_id: Option<GoodsId>,
+    sku_id: Option<SkuId>,
+) -> Result<Vec<String>, DomainError> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT b.bill_no FROM stock_bills b \
+         JOIN stock_bill_details d ON d.tenant_id=b.tenant_id AND d.bill_id=b.id \
+         WHERE b.tenant_id=$1 AND b.status IN ('draft','submitted') \
+           AND (($2::uuid IS NOT NULL AND d.sku_id IN (SELECT s.id FROM skus s WHERE s.tenant_id=$1 AND s.goods_id=$2)) \
+                OR ($3::uuid IS NOT NULL AND d.sku_id=$3)) \
+         ORDER BY b.bill_no LIMIT 50",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(goods_id.map(|id| id.as_uuid()))
+    .bind(sku_id.map(|id| id.as_uuid()))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)
+}
+
+async fn legacy_deactivation_orders_pg(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    goods_id: Option<GoodsId>,
+    sku_id: Option<SkuId>,
+) -> Result<(i64, Vec<String>), DomainError> {
+    let purchase_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT o.id) FROM purchase_orders o \
+         JOIN purchase_order_lines l ON l.tenant_id=o.tenant_id AND l.order_id=o.id \
+         WHERE o.tenant_id=$1 AND o.status IN ('draft','submitted') \
+           AND l.product_id IN (SELECT b.product_id FROM product_sku_bindings b \
+                JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+                WHERE b.tenant_id=$1 AND (($2::uuid IS NOT NULL AND s.goods_id=$2) OR ($3::uuid IS NOT NULL AND b.sku_id=$3)))",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(goods_id.map(|id| id.as_uuid()))
+    .bind(sku_id.map(|id| id.as_uuid()))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let sales_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT o.id) FROM sales_orders o \
+         JOIN sales_order_lines l ON l.tenant_id=o.tenant_id AND l.order_id=o.id \
+         WHERE o.tenant_id=$1 AND o.status IN ('draft','submitted') \
+           AND l.product_id IN (SELECT b.product_id FROM product_sku_bindings b \
+                JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+                WHERE b.tenant_id=$1 AND (($2::uuid IS NOT NULL AND s.goods_id=$2) OR ($3::uuid IS NOT NULL AND b.sku_id=$3)))",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(goods_id.map(|id| id.as_uuid()))
+    .bind(sku_id.map(|id| id.as_uuid()))
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let purchase_numbers: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT o.order_no FROM purchase_orders o \
+         JOIN purchase_order_lines l ON l.tenant_id=o.tenant_id AND l.order_id=o.id \
+         WHERE o.tenant_id=$1 AND o.status IN ('draft','submitted') \
+           AND l.product_id IN (SELECT b.product_id FROM product_sku_bindings b \
+                JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+                WHERE b.tenant_id=$1 AND (($2::uuid IS NOT NULL AND s.goods_id=$2) OR ($3::uuid IS NOT NULL AND b.sku_id=$3))) \
+         ORDER BY o.order_no LIMIT 50",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(goods_id.map(|id| id.as_uuid()))
+    .bind(sku_id.map(|id| id.as_uuid()))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let sales_numbers: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT o.order_no FROM sales_orders o \
+         JOIN sales_order_lines l ON l.tenant_id=o.tenant_id AND l.order_id=o.id \
+         WHERE o.tenant_id=$1 AND o.status IN ('draft','submitted') \
+           AND l.product_id IN (SELECT b.product_id FROM product_sku_bindings b \
+                JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+                WHERE b.tenant_id=$1 AND (($2::uuid IS NOT NULL AND s.goods_id=$2) OR ($3::uuid IS NOT NULL AND b.sku_id=$3))) \
+         ORDER BY o.order_no LIMIT 50",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(goods_id.map(|id| id.as_uuid()))
+    .bind(sku_id.map(|id| id.as_uuid()))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let mut numbers = purchase_numbers;
+    numbers.extend(sales_numbers);
+    numbers.sort();
+    numbers.dedup();
+    numbers.truncate(50);
+    Ok((purchase_count + sales_count, numbers))
+}
+
+fn ensure_deactivation_allowed(impact: &DeactivationImpact) -> Result<(), DomainError> {
+    if impact.blocked() {
+        Err(DomainError::conflict(impact.message()))
+    } else {
+        Ok(())
+    }
 }
 
 fn map_goods(row: &PgRow) -> Result<Goods, DomainError> {

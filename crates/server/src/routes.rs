@@ -43,8 +43,22 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/auth/permissions", get(permissions))
         .route("/auth/password", post(change_password))
         .route("/v2/goods", get(list_goods).post(create_goods))
-        .route("/v2/goods/{id}", get(get_goods))
+        .route("/v2/goods/search", get(search_goods))
+        .route(
+            "/v2/goods/with-default-sku",
+            post(create_goods_with_default_sku),
+        )
+        .route("/v2/goods/{id}", get(get_goods).put(update_goods))
+        .route(
+            "/v2/goods/{id}/deactivation-impact",
+            get(goods_deactivation_impact),
+        )
         .route("/v2/skus", get(list_skus).post(create_sku))
+        .route("/v2/skus/{id}", get(get_sku).put(update_sku))
+        .route(
+            "/v2/skus/{id}/deactivation-impact",
+            get(sku_deactivation_impact),
+        )
         .route("/v2/units", get(list_units).post(create_unit))
         .route(
             "/v2/external-mappings",

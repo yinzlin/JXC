@@ -788,6 +788,23 @@ td small { display: block; margin-top: 4px; color: var(--muted); }
   .alias-admin-row .alias-sort-pick { width: 100%; }
   .alias-admin-row .alias-toolbar { flex-basis: 100%; }
 }
+/* 物料 / SKU 管理 */
+.goods-table { min-width: 900px; }
+.master-toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 14px; }
+.master-toolbar input { min-width: 260px; flex: 1 1 320px; }
+.master-toolbar select { min-width: 120px; }
+.link-button { padding: 0; border: 0; background: transparent; color: var(--seal); text-decoration: underline; }
+.link-button:hover:not(:disabled) { color: var(--seal-deep); background: transparent; }
+.goods-editor { width: min(820px, 100%); }
+.sku-manager { width: min(900px, 100%); }
+.nested-modal { z-index: 1200; }
+.goods-flags { grid-column: 1 / -1; margin: 0; padding: 12px 14px; border: 1px solid var(--rule); border-radius: var(--radius-sm); }
+.goods-flags legend { padding: 0 6px; color: var(--muted); font-size: 12px; }
+.goods-flag-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 14px; }
+.deactivation-details { max-width: 480px; margin: -6px auto 16px; padding: 12px 14px; border-radius: 10px; background: var(--danger-soft); color: var(--danger-line); font-size: 12px; line-height: 1.7; }
+.deactivation-details.muted { background: var(--surface-2); color: var(--muted); }
+.deactivation-details p { margin: 4px 0; overflow-wrap: anywhere; }
+
 @media (max-width: 760px) {
   .app-shell, .app-shell.sidebar-collapsed { grid-template-columns: 1fr; }
   .sidebar { position: static; height: auto; padding: 12px; }

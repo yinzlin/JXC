@@ -3,6 +3,7 @@ use axum::{
     extract::{Extension, Path, Query, State},
 };
 use jxc_contracts::*;
+use jxc_domain::DeactivationTarget;
 use serde::Deserialize;
 
 use crate::{
@@ -17,13 +18,49 @@ pub struct SkuQuery {
     pub goods_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct GoodsSearchQuery {
+    pub keyword: Option<String>,
+    pub active: Option<bool>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
 pub async fn create_goods(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
-    IdempotencyKey(_key): IdempotencyKey,
+    IdempotencyKey(key): IdempotencyKey,
     Json(request): Json<CreateGoodsRequest>,
 ) -> Result<Json<ApiResponse<GoodsDto>>, ApiErrorResponse> {
-    ok(state.goods.create_goods(context.actor, request).await?)
+    ok(state
+        .goods
+        .create_goods(context.actor, request, &key)
+        .await?)
+}
+
+pub async fn create_goods_with_default_sku(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    IdempotencyKey(key): IdempotencyKey,
+    Json(request): Json<CreateGoodsWithDefaultSkuRequest>,
+) -> Result<Json<ApiResponse<GoodsWithDefaultSkuDto>>, ApiErrorResponse> {
+    ok(state
+        .goods
+        .create_goods_with_default_sku(context.actor, request, &key)
+        .await?)
+}
+
+pub async fn search_goods(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<GoodsSearchQuery>,
+) -> Result<Json<ApiResponse<Page<GoodsDto>>>, ApiErrorResponse> {
+    let limit = query.limit.unwrap_or(50);
+    let offset = query.offset.unwrap_or(0);
+    ok(state
+        .goods
+        .search_goods(context.actor, query.keyword, query.active, limit, offset)
+        .await?)
 }
 
 pub async fn list_goods(
@@ -42,13 +79,74 @@ pub async fn get_goods(
     ok(state.goods.get_goods(context.actor, id).await?)
 }
 
+pub async fn update_goods(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+    IdempotencyKey(key): IdempotencyKey,
+    Json(request): Json<UpdateGoodsRequest>,
+) -> Result<Json<ApiResponse<GoodsDto>>, ApiErrorResponse> {
+    let id = parse_uuid(&id, "物料 ID")?.into();
+    ok(state
+        .goods
+        .update_goods(context.actor, id, request, &key)
+        .await?)
+}
+
+pub async fn goods_deactivation_impact(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<DeactivationImpactDto>>, ApiErrorResponse> {
+    let id = parse_uuid(&id, "物料 ID")?.into();
+    ok(state
+        .goods
+        .deactivation_impact(context.actor, DeactivationTarget::Goods(id))
+        .await?)
+}
+
 pub async fn create_sku(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
-    IdempotencyKey(_key): IdempotencyKey,
+    IdempotencyKey(key): IdempotencyKey,
     Json(request): Json<CreateSkuRequest>,
 ) -> Result<Json<ApiResponse<SkuDto>>, ApiErrorResponse> {
-    ok(state.goods.create_sku(context.actor, request).await?)
+    ok(state.goods.create_sku(context.actor, request, &key).await?)
+}
+
+pub async fn get_sku(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<SkuDto>>, ApiErrorResponse> {
+    let id = parse_uuid(&id, "SKU ID")?.into();
+    ok(state.goods.get_sku(context.actor, id).await?)
+}
+
+pub async fn update_sku(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+    IdempotencyKey(key): IdempotencyKey,
+    Json(request): Json<UpdateSkuRequest>,
+) -> Result<Json<ApiResponse<SkuDto>>, ApiErrorResponse> {
+    let id = parse_uuid(&id, "SKU ID")?.into();
+    ok(state
+        .goods
+        .update_sku(context.actor, id, request, &key)
+        .await?)
+}
+
+pub async fn sku_deactivation_impact(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<DeactivationImpactDto>>, ApiErrorResponse> {
+    let id = parse_uuid(&id, "SKU ID")?.into();
+    ok(state
+        .goods
+        .deactivation_impact(context.actor, DeactivationTarget::Sku(id))
+        .await?)
 }
 
 pub async fn list_skus(

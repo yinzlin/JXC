@@ -295,6 +295,7 @@ fn normalize_optional(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{DeactivationImpact, Qty4};
 
     #[test]
     fn expiry_requires_batch_and_service_cannot_track_stock() {
@@ -342,6 +343,66 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn goods_edit_validation_and_deactivation_impact_use_full_counts() {
+        let mut goods = Goods::new(
+            TenantId::new(),
+            "G-EDIT",
+            "物料",
+            None,
+            "枚",
+            None,
+            GoodsFlags::default(),
+        )
+        .unwrap();
+        goods.name = "  ".into();
+        assert!(goods.validate().is_err());
+        goods.name = "已修正".into();
+        goods.flags.has_expire = true;
+        assert!(goods.validate().is_err());
+        goods.flags.has_batch = true;
+        assert!(goods.validate().is_ok());
+        goods.minimum_stock = Some(Qty4::from_raw(20_000));
+        goods.maximum_stock = Some(Qty4::from_raw(10_000));
+        assert!(goods.validate().is_err());
+
+        let impact = DeactivationImpact {
+            open_stock_bills: vec!["BILL-1".into()],
+            open_stock_bill_count: 2,
+            ..DeactivationImpact::default()
+        };
+        assert!(impact.blocked());
+        let message = impact.message();
+        assert!(message.contains("共 2 张"));
+        assert!(message.contains("BILL-1"));
+        assert!(message.contains("等"));
+        assert!(!DeactivationImpact::default().blocked());
+    }
+
+    #[test]
+    fn sku_edit_validation_and_deactivation_preserve_code_and_identity() {
+        let mut sku = Sku::new(
+            TenantId::new(),
+            GoodsId::new(),
+            "SKU-EDIT",
+            "箱",
+            Rate6::from_raw(30_000_000),
+            Some("30枚".into()),
+            Some("6900000000009".into()),
+        )
+        .unwrap();
+        sku.package_spec = Some("x".repeat(201));
+        assert!(sku.validate().is_err());
+        sku.package_spec = Some("30 枚/箱".into());
+        sku.conversion_rate = Rate6::ZERO;
+        assert!(sku.validate().is_err());
+        sku.conversion_rate = Rate6::from_raw(30_000_000);
+        sku.deactivate();
+        sku.validate().unwrap();
+        assert!(!sku.active);
+        assert_eq!(sku.sku_code, "SKU-EDIT");
     }
 
     #[test]
