@@ -18,7 +18,7 @@ use crate::{
 
 const DEVICE_COLUMNS: &str = "id, tenant_id, warehouse_id, code, name, barcode_prefix, plu_length, value_kind, value_digits, value_decimal_places, check_digit, active, created_at, updated_at";
 const SCALE_CODE_COLUMNS: &str =
-    "id, tenant_id, scale_device_id, product_id, plu, active, created_at, updated_at";
+    "id, tenant_id, scale_device_id, product_id, sku_id, plu, active, created_at, updated_at";
 
 fn map_device(row: &sqlx::sqlite::SqliteRow) -> Result<ScaleDevice, InfraError> {
     let warehouse_id = match row
@@ -58,6 +58,7 @@ fn map_scale_code(row: &sqlx::sqlite::SqliteRow) -> Result<ProductScaleCode, Inf
         tenant_id: uuid(row, "tenant_id")?.into(),
         scale_device_id: uuid(row, "scale_device_id")?.into(),
         product_id: uuid(row, "product_id")?.into(),
+        sku_id: crate::sqlite::support::optional_uuid(row, "sku_id")?.map(Into::into),
         plu: text(row, "plu")?,
         active: boolean(row, "active")?,
         created_at: datetime(row, "created_at")?,
@@ -377,7 +378,7 @@ impl ScaleWritePort for SqliteScaleStore {
             return Ok(existing);
         }
         sqlx::query(
-            "INSERT INTO product_scale_codes (id, tenant_id, scale_device_id, product_id, plu, active, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO product_scale_codes (id, tenant_id, scale_device_id, product_id, plu, active, created_at, updated_at, sku_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,(SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=?2 AND b.product_id=?4))",
         )
         .bind(code.id.to_string())
         .bind(code.tenant_id.to_string())
@@ -390,8 +391,11 @@ impl ScaleWritePort for SqliteScaleStore {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        let saved = load_scale_code(&mut *tx, code.tenant_id, code.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("电子秤 PLU 写入后无法读取"))?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(code.clone())
+        Ok(saved)
     }
 
     async fn update_product_scale_code(

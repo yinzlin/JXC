@@ -2819,6 +2819,100 @@ fn snapshot_count_allows_movements_and_recount_refreshes_traceably() {
 }
 
 #[test]
+fn product_links_http_supports_default_binding_goods_and_scale_plu() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let product: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "links-http-product-create",
+        json!({
+            "sku": "LINKS-HTTP-P1",
+            "name": "关联 HTTP 商品",
+            "unit": "件",
+            "image_url": "data:image/png;base64,T0xEEURBVEA="
+        }),
+    );
+
+    let first: jxc_contracts::ProductSkuBindingDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/product-sku-bindings/ensure-default",
+        "links-http-ensure-default",
+        json!({ "product_id": product.id }),
+    );
+    let replay: jxc_contracts::ProductSkuBindingDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/product-sku-bindings/ensure-default",
+        "links-http-ensure-default-replay",
+        json!({ "product_id": product.id }),
+    );
+    assert_eq!(first.sku_id, replay.sku_id);
+
+    let skus: Vec<jxc_contracts::SkuDto> = decode(server.get_response(&admin, "/api/v2/skus"));
+    let sku = skus.iter().find(|item| item.id == first.sku_id).unwrap();
+    assert_eq!(sku.conversion_rate, "1.000000");
+    let goods: Vec<jxc_contracts::GoodsDto> = decode(server.get_response(&admin, "/api/v2/goods"));
+    assert!(goods.iter().all(|item| item.image_url.is_none()));
+    let goods_item: jxc_contracts::GoodsDto =
+        decode(server.get_response(&admin, &format!("/api/v2/goods/{}", sku.goods_id)));
+    assert_eq!(
+        goods_item.image_url.as_deref(),
+        Some("data:image/png;base64,T0xEEURBVEA=")
+    );
+    let bindings: Vec<jxc_contracts::ProductSkuBindingDto> =
+        decode(server.get_response(&admin, "/api/v2/product-sku-bindings"));
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].product_id, product.id);
+
+    let device: jxc_contracts::ScaleDeviceDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/scale-devices",
+        "links-http-scale-device",
+        json!({
+            "code": "LINKS-SCALE", "name": "关联测试秤", "barcode_prefix": "22",
+            "plu_length": 5, "value_kind": "weight", "value_digits": 5,
+            "value_decimal_places": 3, "check_digit": false
+        }),
+    );
+    let code: jxc_contracts::ProductScaleCodeDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/products/{}/scale-codes", product.id),
+        "links-http-scale-code-create",
+        json!({ "scale_device_id": device.id, "plu": "10001" }),
+    );
+    assert_eq!(code.sku_id, Some(first.sku_id));
+    let codes: Vec<jxc_contracts::ProductScaleCodeDto> =
+        decode(server.get_response(&admin, &format!("/api/products/{}/scale-codes", product.id)));
+    assert_eq!(codes.len(), 1);
+    assert_eq!(codes[0].plu, "10001");
+    let updated: jxc_contracts::ProductScaleCodeDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/products/{}/scale-codes/{}", product.id, code.id),
+        "links-http-scale-code-update",
+        json!({ "plu": "10002", "active": false }),
+    );
+    assert_eq!(updated.plu, "10002");
+    assert!(!updated.active);
+
+    let anonymous = server.client();
+    let unauthorized = server.write_response(
+        &anonymous,
+        Method::POST,
+        "/api/v2/product-sku-bindings/ensure-default",
+        "links-http-anonymous",
+        json!({ "product_id": product.id }),
+    );
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
 fn check_gain_cost_policy_supports_specified_and_last_receipt() {
     let server = TestServer::start();
     let admin = server.client();

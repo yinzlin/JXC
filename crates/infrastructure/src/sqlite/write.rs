@@ -8,7 +8,7 @@ use jxc_application::{
     AppError, CategoryWritePort, InventoryWritePort, MasterDataWritePort, NamingWritePort,
     PriceStrategyWritePort, ProductBarcodeWritePort, ProductPartnerLinkWritePort,
     ProductUnitWritePort, PurchaseOrderWritePort, SalesOrderWritePort, category_table,
-    naming_tables,
+    naming_goods_column, naming_tables,
 };
 use jxc_domain::*;
 
@@ -16,7 +16,7 @@ use crate::{
     error::InfraError,
     mapping::{parse_purchase_status, parse_sales_status},
     sqlite::{
-        catalog::{map_alias, map_barcode, map_category},
+        catalog::{map_alias, map_barcode, map_category, map_link},
         price_strategy::map_strategy,
         support::{
             datetime, decimal, optional_datetime, optional_text, optional_uuid, text, timestamp,
@@ -1952,8 +1952,16 @@ impl ProductUnitWritePort for SqliteCatalogWriter {
 
 async fn append_rename_alias(tx: &mut SqliteConnection, alias: &Alias) -> Result<(), AppError> {
     let table = naming_tables(alias.owner_kind);
+    let (goods_column, goods_value) = if alias.owner_kind == NameOwnerKind::Product {
+        (
+            ", goods_id",
+            ", (SELECT s.goods_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=?2 AND b.product_id=?3)",
+        )
+    } else {
+        ("", "")
+    };
     sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO {table} (id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at) SELECT ?1,?2,?3,'name',?4,COALESCE(MAX(sort_order),0)+1,'rename',1,?5,?6,?7,?5,?5 FROM {table} WHERE tenant_id=?2 AND owner_id=?3 AND alias_type='name'"
+        "INSERT INTO {table} (id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at{goods_column}) SELECT ?1,?2,?3,'name',?4,COALESCE(MAX(sort_order),0)+1,'rename',1,?5,?6,?7,?5,?5{goods_value} FROM {table} WHERE tenant_id=?2 AND owner_id=?3 AND alias_type='name'"
     )))
     .bind(alias.id.to_string())
     .bind(alias.tenant_id.to_string())
@@ -1962,7 +1970,31 @@ async fn append_rename_alias(tx: &mut SqliteConnection, alias: &Alias) -> Result
     .bind(alias.historical_changed_at.map(timestamp))
     .bind(alias.changed_by.map(|id| id.to_string()))
     .bind(&alias.reason)
-    .execute(tx)
+    .execute(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    link_product_alias_goods(tx, alias).await?;
+    Ok(())
+}
+
+async fn link_product_alias_goods(
+    tx: &mut SqliteConnection,
+    alias: &Alias,
+) -> Result<(), AppError> {
+    if alias.owner_kind != NameOwnerKind::Product {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE product_aliases SET goods_id=(\
+             SELECT s.goods_id FROM product_sku_bindings b \
+             JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+             WHERE b.tenant_id=?1 AND b.product_id=?2\
+         ) WHERE tenant_id=?1 AND id=?3 AND source='manual'",
+    )
+    .bind(alias.tenant_id.to_string())
+    .bind(alias.owner_id.to_string())
+    .bind(alias.id.to_string())
+    .execute(&mut *tx)
     .await
     .map_err(InfraError::from)?;
     Ok(())
@@ -1975,8 +2007,9 @@ async fn load_alias(
     id: AliasId,
 ) -> Result<Option<Alias>, AppError> {
     let table = naming_tables(kind);
+    let goods_column = naming_goods_column(kind, "");
     let row = sqlx::query(AssertSqlSafe(format!(
-        "SELECT id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=?1 AND id=?2"
+        "SELECT id, tenant_id, owner_id, {goods_column}, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=?1 AND id=?2"
     )))
     .bind(tenant_id.to_string())
     .bind(id.to_string())
@@ -1995,7 +2028,7 @@ async fn load_barcode(
     id: ProductBarcodeId,
 ) -> Result<Option<ProductBarcode>, AppError> {
     let row = sqlx::query(
-        "SELECT id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=?1 AND id=?2",
+        "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=?1 AND id=?2",
     )
     .bind(tenant_id.to_string())
     .bind(id.to_string())
@@ -2062,7 +2095,9 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
             .map_err(InfraError::from)?;
         }
         sqlx::query(
-            "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at, sku_id) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,\
+               (SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=?2 AND b.product_id=?3))",
         )
         .bind(barcode.id.to_string())
         .bind(barcode.tenant_id.to_string())
@@ -2213,7 +2248,7 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
                 .map_err(InfraError::from)?;
             }
             sqlx::query(
-                "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT (id) DO UPDATE SET product_id=excluded.product_id, code_type=excluded.code_type, code_value=excluded.code_value, is_primary=excluded.is_primary, active=excluded.active, valid_from=excluded.valid_from, valid_to=excluded.valid_to, updated_at=excluded.updated_at",
+                "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at, sku_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11, (SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=?2 AND b.product_id=?3)) ON CONFLICT (id) DO UPDATE SET product_id=excluded.product_id, code_type=excluded.code_type, code_value=excluded.code_value, is_primary=excluded.is_primary, active=excluded.active, valid_from=excluded.valid_from, valid_to=excluded.valid_to, updated_at=excluded.updated_at, sku_id=excluded.sku_id",
             )
             .bind(barcode.id.to_string())
             .bind(tenant_id.to_string())
@@ -2285,6 +2320,7 @@ impl NamingWritePort for SqliteCatalogWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        link_product_alias_goods(&mut tx, &alias).await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(alias)
     }
@@ -2508,16 +2544,32 @@ impl ProductPartnerLinkWritePort for SqliteCatalogWriter {
         )
         .await?;
         if !inserted {
+            let (_, reference_id) = find_idempotency_reference(
+                &mut tx,
+                link.tenant_id,
+                key,
+                "product_partner_link.create",
+            )
+            .await?
+            .ok_or_else(|| AppError::conflict("幂等记录不存在"))?;
+            let id = Uuid::parse_str(&reference_id)
+                .map_err(|_| AppError::conflict("幂等记录的引用 ID 无效"))?;
+            let saved = load_product_partner_link(&mut tx, link.tenant_id, id.into())
+                .await?
+                .ok_or_else(|| AppError::conflict("幂等键已用于其他往来单位商品创建请求"))?;
             tx.commit().await.map_err(InfraError::from)?;
-            return Ok(link.clone());
+            return Ok(saved);
         }
-        sqlx::query("INSERT INTO product_partner_links (id, tenant_id, product_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")
+        sqlx::query("INSERT INTO product_partner_links (id, tenant_id, product_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at, goods_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,(SELECT s.goods_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=?2 AND b.product_id=?3))")
             .bind(link.id.to_string()).bind(link.tenant_id.to_string()).bind(link.product_id.to_string())
             .bind(link.partner_id.map(|id| id.to_string())).bind(link.partner_role.as_str()).bind(&link.product_name)
             .bind(&link.product_code).bind(i64::from(link.active)).bind(timestamp(link.created_at)).bind(timestamp(link.updated_at))
             .execute(&mut *tx).await.map_err(InfraError::from)?;
+        let saved = load_product_partner_link(&mut tx, link.tenant_id, link.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("往来单位商品写入后无法读取"))?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(link.clone())
+        Ok(saved)
     }
 
     async fn update(
@@ -2582,6 +2634,21 @@ impl ProductPartnerLinkWritePort for SqliteCatalogWriter {
         tx.commit().await.map_err(InfraError::from)?;
         Ok(())
     }
+}
+
+async fn load_product_partner_link(
+    tx: &mut SqliteConnection,
+    tenant_id: TenantId,
+    id: ProductPartnerLinkId,
+) -> Result<Option<ProductPartnerLink>, InfraError> {
+    let row = sqlx::query(
+        "SELECT id, tenant_id, product_id, goods_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=?1 AND id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(id.to_string())
+    .fetch_optional(&mut *tx)
+    .await?;
+    row.as_ref().map(map_link).transpose()
 }
 
 pub(crate) async fn reserve_idempotency(
@@ -2884,7 +2951,7 @@ async fn load_price_strategy(
     id: PriceStrategyId,
 ) -> Result<Option<PriceStrategy>, InfraError> {
     let row = sqlx::query(
-        "SELECT id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at FROM price_strategies WHERE tenant_id=?1 AND id=?2",
+        "SELECT id, tenant_id, kind, product_id, sku_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at FROM price_strategies WHERE tenant_id=?1 AND id=?2",
     )
     .bind(tenant_id.to_string())
     .bind(id.to_string())
@@ -2940,7 +3007,7 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
             return Ok(saved);
         }
         sqlx::query(
-            "INSERT INTO price_strategies (id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
+            "INSERT INTO price_strategies (id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at, sku_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=?2 AND b.product_id=?4))"
         )
         .bind(strategy.id.to_string())
         .bind(strategy.tenant_id.to_string())
@@ -2958,8 +3025,11 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        let saved = load_price_strategy(&mut *tx, strategy.tenant_id, strategy.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("价格策略写入后无法读取"))?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(strategy.clone())
+        Ok(saved)
     }
 
     async fn update_strategy(

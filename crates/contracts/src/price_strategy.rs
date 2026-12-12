@@ -5,6 +5,8 @@ pub struct PriceStrategyDto {
     pub id: String,
     pub kind: String,
     pub product_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sku_id: Option<String>,
     pub product_name: Option<String>,
     pub product_sku: Option<String>,
     pub partner_id: Option<String>,

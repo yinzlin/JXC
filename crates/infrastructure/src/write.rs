@@ -7,7 +7,8 @@ use uuid::Uuid;
 use jxc_application::{
     AppError, CategoryWritePort, InventoryWritePort, MasterDataWritePort, NamingWritePort,
     ProductBarcodeWritePort, ProductPartnerLinkWritePort, ProductUnitWritePort,
-    PurchaseOrderWritePort, SalesOrderWritePort, category_table, naming_tables,
+    PurchaseOrderWritePort, SalesOrderWritePort, category_table, naming_goods_column,
+    naming_tables,
 };
 use jxc_domain::*;
 
@@ -15,7 +16,7 @@ use crate::{
     error::InfraError,
     mapping::{parse_purchase_status, parse_sales_status},
     repositories::{
-        catalog::{AliasRow, CategoryRow, ProductBarcodeRow},
+        catalog::{AliasRow, CategoryRow, ProductBarcodeRow, load_product_partner_link},
         master_data::{PartnerRow, ProductRow, WarehouseRow},
     },
 };
@@ -1996,8 +1997,16 @@ impl ProductUnitWritePort for PgCatalogWriter {
 
 async fn append_rename_alias(tx: &mut PgConnection, alias: &Alias) -> Result<(), AppError> {
     let table = naming_tables(alias.owner_kind);
+    let (goods_column, goods_value) = if alias.owner_kind == NameOwnerKind::Product {
+        (
+            ", goods_id",
+            ", (SELECT s.goods_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=$2 AND b.product_id=$3)",
+        )
+    } else {
+        ("", "")
+    };
     sqlx::query(AssertSqlSafe(format!(
-        "INSERT INTO {table} (id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at) SELECT $1,$2,$3,'name',$4,COALESCE(MAX(sort_order),0)+1,'rename',TRUE,$5,$6,$7,$5,$5 FROM {table} WHERE tenant_id=$2 AND owner_id=$3 AND alias_type='name'"
+        "INSERT INTO {table} (id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at{goods_column}) SELECT $1,$2,$3,'name',$4,COALESCE(MAX(sort_order),0)+1,'rename',TRUE,$5,$6,$7,$5,$5{goods_value} FROM {table} WHERE tenant_id=$2 AND owner_id=$3 AND alias_type='name'"
     )))
     .bind(alias.id.as_uuid())
     .bind(alias.tenant_id.as_uuid())
@@ -2006,7 +2015,28 @@ async fn append_rename_alias(tx: &mut PgConnection, alias: &Alias) -> Result<(),
     .bind(alias.historical_changed_at)
     .bind(alias.changed_by.map(|id| id.as_uuid()))
     .bind(&alias.reason)
-    .execute(tx)
+    .execute(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    link_product_alias_goods(tx, alias).await?;
+    Ok(())
+}
+
+async fn link_product_alias_goods(tx: &mut PgConnection, alias: &Alias) -> Result<(), AppError> {
+    if alias.owner_kind != NameOwnerKind::Product {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE product_aliases SET goods_id=(\
+             SELECT s.goods_id FROM product_sku_bindings b \
+             JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+             WHERE b.tenant_id=$1 AND b.product_id=$2\
+         ) WHERE tenant_id=$1 AND id=$3 AND source='manual'",
+    )
+    .bind(alias.tenant_id.as_uuid())
+    .bind(alias.owner_id)
+    .bind(alias.id.as_uuid())
+    .execute(&mut *tx)
     .await
     .map_err(InfraError::from)?;
     Ok(())
@@ -2019,8 +2049,9 @@ async fn load_alias(
     id: AliasId,
 ) -> Result<Option<Alias>, AppError> {
     let table = naming_tables(kind);
+    let goods_column = naming_goods_column(kind, "");
     let row = sqlx::query_as::<_, AliasRow>(AssertSqlSafe(format!(
-        "SELECT id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=$1 AND id=$2"
+        "SELECT id, tenant_id, owner_id, {goods_column}, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=$1 AND id=$2"
     )))
     .bind(tenant_id.as_uuid())
     .bind(id.as_uuid())
@@ -2036,7 +2067,7 @@ async fn load_barcode(
     id: ProductBarcodeId,
 ) -> Result<Option<ProductBarcode>, AppError> {
     let row = sqlx::query_as::<_, ProductBarcodeRow>(
-        "SELECT id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND id=$2",
+        "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND id=$2",
     )
     .bind(tenant_id.as_uuid())
     .bind(id.as_uuid())
@@ -2101,7 +2132,9 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
             .map_err(InfraError::from)?;
         }
         sqlx::query(
-            "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at, sku_id) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,\
+               (SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=$2 AND b.product_id=$3))",
         )
         .bind(barcode.id.as_uuid())
         .bind(barcode.tenant_id.as_uuid())
@@ -2250,7 +2283,7 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
                 .map_err(InfraError::from)?;
             }
             sqlx::query(
-                "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (id) DO UPDATE SET product_id=EXCLUDED.product_id, code_type=EXCLUDED.code_type, code_value=EXCLUDED.code_value, is_primary=EXCLUDED.is_primary, active=EXCLUDED.active, valid_from=EXCLUDED.valid_from, valid_to=EXCLUDED.valid_to, updated_at=EXCLUDED.updated_at",
+                "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at, sku_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, (SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=$2 AND b.product_id=$3)) ON CONFLICT (id) DO UPDATE SET product_id=EXCLUDED.product_id, code_type=EXCLUDED.code_type, code_value=EXCLUDED.code_value, is_primary=EXCLUDED.is_primary, active=EXCLUDED.active, valid_from=EXCLUDED.valid_from, valid_to=EXCLUDED.valid_to, updated_at=EXCLUDED.updated_at, sku_id=EXCLUDED.sku_id",
             )
             .bind(barcode.id.as_uuid())
             .bind(tenant_id.as_uuid())
@@ -2322,6 +2355,7 @@ impl NamingWritePort for PgCatalogWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        link_product_alias_goods(&mut tx, &alias).await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(alias)
     }
@@ -2545,16 +2579,32 @@ impl ProductPartnerLinkWritePort for PgCatalogWriter {
         )
         .await?;
         if !inserted {
+            let (_, reference_id) = find_idempotency_reference(
+                &mut tx,
+                link.tenant_id,
+                key,
+                "product_partner_link.create",
+            )
+            .await?
+            .ok_or_else(|| AppError::conflict("幂等记录不存在"))?;
+            let id = Uuid::parse_str(&reference_id)
+                .map_err(|_| AppError::conflict("幂等记录的引用 ID 无效"))?;
+            let saved = load_product_partner_link(&mut tx, link.tenant_id, id.into())
+                .await?
+                .ok_or_else(|| AppError::conflict("幂等键已用于其他往来单位商品创建请求"))?;
             tx.commit().await.map_err(InfraError::from)?;
-            return Ok(link.clone());
+            return Ok(saved);
         }
-        sqlx::query("INSERT INTO product_partner_links (id, tenant_id, product_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+        sqlx::query("INSERT INTO product_partner_links (id, tenant_id, product_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at, goods_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,(SELECT s.goods_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=$2 AND b.product_id=$3))")
             .bind(link.id.as_uuid()).bind(link.tenant_id.as_uuid()).bind(link.product_id.as_uuid())
             .bind(link.partner_id.map(|id| id.as_uuid())).bind(link.partner_role.as_str()).bind(&link.product_name)
             .bind(&link.product_code).bind(link.active).bind(link.created_at).bind(link.updated_at)
             .execute(&mut *tx).await.map_err(InfraError::from)?;
+        let saved = load_product_partner_link(&mut tx, link.tenant_id, link.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("往来单位商品写入后无法读取"))?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(link.clone())
+        Ok(saved)
     }
 
     async fn update(

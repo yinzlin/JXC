@@ -15,6 +15,7 @@ use sqlx::SqlitePool;
 use jxc_application::{AdminBootstrap, AppError, DatabaseHealth, Migrator};
 use jxc_domain::{TenantId, User, default_dictionary_entries, default_system_settings};
 
+pub use catalog::SqliteCatalogRepository;
 pub use foundation_write::SqliteFoundationWriter;
 pub use opening::SqliteOpeningRepository;
 pub use opening_write::SqliteOpeningWriter;

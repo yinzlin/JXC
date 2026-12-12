@@ -19,7 +19,7 @@ use crate::{
     write::reserve_idempotency,
 };
 
-const COLUMNS: &str = "id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at";
+const COLUMNS: &str = "id, tenant_id, kind, product_id, sku_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at";
 
 #[derive(Debug, FromRow)]
 struct PriceStrategyRow {
@@ -27,6 +27,7 @@ struct PriceStrategyRow {
     tenant_id: Uuid,
     kind: String,
     product_id: Uuid,
+    sku_id: Option<Uuid>,
     partner_id: Option<Uuid>,
     partner_role: Option<String>,
     price: Decimal,
@@ -58,6 +59,7 @@ impl TryFrom<PriceStrategyRow> for PriceStrategy {
             tenant_id: row.tenant_id.into(),
             kind,
             product_id: row.product_id.into(),
+            sku_id: row.sku_id.map(Into::into),
             partner_id: row.partner_id.map(Into::into),
             partner_role,
             price: row.price,
@@ -85,7 +87,7 @@ impl PgPriceStrategyRepository {
 impl PriceStrategyRepository for PgPriceStrategyRepository {
     async fn create(&self, strategy: &PriceStrategy) -> Result<(), DomainError> {
         sqlx::query(
-            "INSERT INTO price_strategies (id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            "INSERT INTO price_strategies (id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at, sku_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,(SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=$2 AND b.product_id=$4))",
         )
         .bind(strategy.id.as_uuid())
         .bind(strategy.tenant_id.as_uuid())
@@ -289,7 +291,7 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
             return Ok(saved);
         }
         sqlx::query(
-            "INSERT INTO price_strategies (id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+            "INSERT INTO price_strategies (id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at, sku_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,(SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=$2 AND b.product_id=$4))",
         )
         .bind(strategy.id.as_uuid())
         .bind(strategy.tenant_id.as_uuid())
@@ -307,8 +309,11 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        let saved = load_strategy(&mut *tx, strategy.tenant_id, strategy.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("价格策略写入后无法读取"))?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(strategy.clone())
+        Ok(saved)
     }
 
     async fn update_strategy(

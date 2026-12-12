@@ -4,6 +4,7 @@ use rust_decimal::Decimal;
 use sqlx::{AssertSqlSafe, FromRow, Postgres, QueryBuilder};
 use uuid::Uuid;
 
+use jxc_application::naming_goods_column;
 use jxc_domain::*;
 
 use crate::{
@@ -76,6 +77,8 @@ pub(crate) struct AliasRow {
     id: Uuid,
     tenant_id: Uuid,
     owner_id: Uuid,
+    #[sqlx(default)]
+    goods_id: Option<Uuid>,
     alias_type: String,
     name: String,
     sort_order: i32,
@@ -95,6 +98,7 @@ impl AliasRow {
             tenant_id: self.tenant_id.into(),
             owner_kind: kind,
             owner_id: self.owner_id,
+            goods_id: self.goods_id.map(Into::into),
             alias_type: parse_alias_type(&self.alias_type).unwrap_or(AliasType::Name),
             name: self.name,
             sort_order: self.sort_order,
@@ -114,6 +118,8 @@ pub(crate) struct ProductBarcodeRow {
     id: Uuid,
     tenant_id: Uuid,
     product_id: Uuid,
+    #[sqlx(default)]
+    sku_id: Option<Uuid>,
     code_type: String,
     code_value: String,
     is_primary: bool,
@@ -132,6 +138,7 @@ impl TryFrom<ProductBarcodeRow> for ProductBarcode {
             id: row.id.into(),
             tenant_id: row.tenant_id.into(),
             product_id: row.product_id.into(),
+            sku_id: row.sku_id.map(Into::into),
             code_type: parse_barcode_type(&row.code_type)?,
             code_value: row.code_value,
             is_primary: row.is_primary,
@@ -149,6 +156,8 @@ pub(crate) struct ProductBarcodeSkuRow {
     id: Uuid,
     tenant_id: Uuid,
     product_id: Uuid,
+    #[sqlx(default)]
+    sku_id: Option<Uuid>,
     code_type: String,
     code_value: String,
     is_primary: bool,
@@ -177,6 +186,8 @@ struct LinkRow {
     id: Uuid,
     tenant_id: Uuid,
     product_id: Uuid,
+    #[sqlx(default)]
+    goods_id: Option<Uuid>,
     partner_id: Option<Uuid>,
     partner_role: String,
     product_name: Option<String>,
@@ -194,6 +205,7 @@ impl TryFrom<LinkRow> for ProductPartnerLink {
             id: row.id.into(),
             tenant_id: row.tenant_id.into(),
             product_id: row.product_id.into(),
+            goods_id: row.goods_id.map(Into::into),
             partner_id: row.partner_id.map(Into::into),
             partner_role: parse_partner_role(&row.partner_role)?,
             product_name: row.product_name,
@@ -203,6 +215,21 @@ impl TryFrom<LinkRow> for ProductPartnerLink {
             updated_at: row.updated_at,
         })
     }
+}
+
+pub(crate) async fn load_product_partner_link(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    id: ProductPartnerLinkId,
+) -> Result<Option<ProductPartnerLink>, InfraError> {
+    let row = sqlx::query_as::<_, LinkRow>(
+        "SELECT id, tenant_id, product_id, goods_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=$1 AND id=$2",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await?;
+    row.map(TryFrom::try_from).transpose()
 }
 
 pub struct PgCatalogRepository {
@@ -401,7 +428,7 @@ impl CatalogRepository for PgCatalogRepository {
         product_id: ProductId,
     ) -> Result<Vec<ProductBarcode>, DomainError> {
         let rows = sqlx::query_as::<_, ProductBarcodeRow>(
-            "SELECT id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND product_id=$2 ORDER BY is_primary DESC, created_at, id",
+            "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND product_id=$2 ORDER BY is_primary DESC, created_at, id",
         )
         .bind(tenant_id.as_uuid())
         .bind(product_id.as_uuid())
@@ -419,7 +446,7 @@ impl CatalogRepository for PgCatalogRepository {
         id: ProductBarcodeId,
     ) -> Result<Option<ProductBarcode>, DomainError> {
         sqlx::query_as::<_, ProductBarcodeRow>(
-            "SELECT id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND id=$2",
+            "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND id=$2",
         )
         .bind(tenant_id.as_uuid())
         .bind(id.as_uuid())
@@ -436,7 +463,7 @@ impl CatalogRepository for PgCatalogRepository {
         code_value: &str,
     ) -> Result<Option<ProductBarcode>, DomainError> {
         sqlx::query_as::<_, ProductBarcodeRow>(
-            "SELECT id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND code_value=$2 AND active AND (valid_from IS NULL OR valid_from <= CURRENT_DATE) AND (valid_to IS NULL OR valid_to >= CURRENT_DATE)",
+            "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND code_value=$2 AND active AND (valid_from IS NULL OR valid_from <= CURRENT_DATE) AND (valid_to IS NULL OR valid_to >= CURRENT_DATE)",
         )
         .bind(tenant_id.as_uuid())
         .bind(code_value)
@@ -453,7 +480,7 @@ impl CatalogRepository for PgCatalogRepository {
         code_value: &str,
     ) -> Result<Option<ProductBarcode>, DomainError> {
         sqlx::query_as::<_, ProductBarcodeRow>(
-            "SELECT id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND code_value=$2",
+            "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND code_value=$2",
         )
         .bind(tenant_id.as_uuid())
         .bind(code_value)
@@ -469,7 +496,7 @@ impl CatalogRepository for PgCatalogRepository {
         tenant_id: TenantId,
     ) -> Result<Vec<(ProductBarcode, String)>, DomainError> {
         let rows = sqlx::query_as::<_, ProductBarcodeSkuRow>(
-            "SELECT pb.id, pb.tenant_id, pb.product_id, pb.code_type, pb.code_value, pb.is_primary, pb.active, pb.valid_from, pb.valid_to, pb.created_at, pb.updated_at, p.sku FROM product_barcodes pb JOIN products p ON p.id = pb.product_id WHERE pb.tenant_id=$1 ORDER BY p.sku, pb.is_primary DESC, pb.code_type, pb.code_value",
+            "SELECT pb.id, pb.tenant_id, pb.product_id, pb.sku_id, pb.code_type, pb.code_value, pb.is_primary, pb.active, pb.valid_from, pb.valid_to, pb.created_at, pb.updated_at, p.sku FROM product_barcodes pb JOIN products p ON p.id = pb.product_id WHERE pb.tenant_id=$1 ORDER BY p.sku, pb.is_primary DESC, pb.code_type, pb.code_value",
         )
         .bind(tenant_id.as_uuid())
         .fetch_all(&self.pool)
@@ -482,6 +509,7 @@ impl CatalogRepository for PgCatalogRepository {
                     id: row.id.into(),
                     tenant_id: row.tenant_id.into(),
                     product_id: row.product_id.into(),
+                    sku_id: row.sku_id.map(Into::into),
                     code_type: parse_barcode_type(&row.code_type)?,
                     code_value: row.code_value,
                     is_primary: row.is_primary,
@@ -504,8 +532,9 @@ impl CatalogRepository for PgCatalogRepository {
             NameOwnerKind::Warehouse,
         ] {
             let table = naming_tables(kind);
+            let goods_column = naming_goods_column(kind, "");
             let sql = format!(
-                "SELECT id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=$1 AND id=$2"
+                "SELECT id, tenant_id, owner_id, {goods_column}, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=$1 AND id=$2"
             );
             if let Some(row) = sqlx::query_as::<_, AliasRow>(AssertSqlSafe(sql))
                 .bind(tenant_id.as_uuid())
@@ -528,8 +557,9 @@ impl CatalogRepository for PgCatalogRepository {
         sort_order: i32,
     ) -> Result<Option<Alias>, DomainError> {
         let table = naming_tables(owner_kind);
+        let goods_column = naming_goods_column(owner_kind, "");
         let sql = format!(
-            "SELECT id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=$1 AND owner_id=$2 AND alias_type='name' AND sort_order=$3"
+            "SELECT id, tenant_id, owner_id, {goods_column}, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=$1 AND owner_id=$2 AND alias_type='name' AND sort_order=$3"
         );
         let row = sqlx::query_as::<_, AliasRow>(AssertSqlSafe(sql))
             .bind(tenant_id.as_uuid())
@@ -548,8 +578,9 @@ impl CatalogRepository for PgCatalogRepository {
         owner_id: Uuid,
     ) -> Result<Option<Alias>, DomainError> {
         let table = naming_tables(owner_kind);
+        let goods_column = naming_goods_column(owner_kind, "a");
         let sql = format!(
-            "SELECT a.id, a.tenant_id, a.owner_id, a.alias_type, a.name, a.sort_order, a.source, a.active, a.historical_changed_at, a.changed_by, a.reason, a.created_at, a.updated_at FROM name_display_preferences p JOIN {table} a ON a.tenant_id=p.tenant_id AND a.id=p.alias_id WHERE p.tenant_id=$1 AND p.owner_kind=$2 AND p.owner_id=$3 AND a.owner_id=$3 AND a.active AND a.alias_type='name'"
+            "SELECT a.id, a.tenant_id, a.owner_id, {goods_column}, a.alias_type, a.name, a.sort_order, a.source, a.active, a.historical_changed_at, a.changed_by, a.reason, a.created_at, a.updated_at FROM name_display_preferences p JOIN {table} a ON a.tenant_id=p.tenant_id AND a.id=p.alias_id WHERE p.tenant_id=$1 AND p.owner_kind=$2 AND p.owner_id=$3 AND a.owner_id=$3 AND a.active AND a.alias_type='name'"
         );
         let row = sqlx::query_as::<_, AliasRow>(AssertSqlSafe(sql))
             .bind(tenant_id.as_uuid())
@@ -569,6 +600,7 @@ impl CatalogRepository for PgCatalogRepository {
         pagination: Pagination,
     ) -> Result<Page<Alias>, DomainError> {
         let table = naming_tables(owner_kind);
+        let goods_column = naming_goods_column(owner_kind, "");
         let count_sql = format!("SELECT COUNT(*) FROM {table} WHERE tenant_id=$1 AND owner_id=$2");
         let total: i64 = sqlx::query_scalar(AssertSqlSafe(count_sql))
             .bind(tenant_id.as_uuid())
@@ -577,7 +609,7 @@ impl CatalogRepository for PgCatalogRepository {
             .await
             .map_err(database_to_domain)?;
         let sql = format!(
-            "SELECT id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=$1 AND owner_id=$2 ORDER BY alias_type, sort_order, id LIMIT $3 OFFSET $4"
+            "SELECT id, tenant_id, owner_id, {goods_column}, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=$1 AND owner_id=$2 ORDER BY alias_type, sort_order, id LIMIT $3 OFFSET $4"
         );
         let rows = sqlx::query_as::<_, AliasRow>(AssertSqlSafe(sql))
             .bind(tenant_id.as_uuid())
@@ -602,7 +634,7 @@ impl CatalogRepository for PgCatalogRepository {
         id: ProductPartnerLinkId,
     ) -> Result<Option<ProductPartnerLink>, DomainError> {
         let row = sqlx::query_as::<_, LinkRow>(
-            "SELECT id, tenant_id, product_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=$1 AND id=$2",
+            "SELECT id, tenant_id, product_id, goods_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=$1 AND id=$2",
         )
         .bind(tenant_id.as_uuid())
         .bind(id.as_uuid())
@@ -627,7 +659,8 @@ impl CatalogRepository for PgCatalogRepository {
         );
         count.push_bind(tenant_id.as_uuid());
         if let Some(id) = product_id {
-            count.push(" AND product_id=").push_bind(id.as_uuid());
+            count.push(" AND (product_id=").push_bind(id.as_uuid());
+            count.push(" OR (goods_id IS NOT NULL AND goods_id=(SELECT s.goods_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=product_partner_links.tenant_id AND b.product_id=").push_bind(id.as_uuid()).push(")))");
         }
         if let Some(id) = partner_id {
             count.push(" AND partner_id=").push_bind(id.as_uuid());
@@ -641,11 +674,12 @@ impl CatalogRepository for PgCatalogRepository {
             .await
             .map_err(database_to_domain)?;
         let mut query = QueryBuilder::<Postgres>::new(
-            "SELECT id, tenant_id, product_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=",
+            "SELECT id, tenant_id, product_id, goods_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=",
         );
         query.push_bind(tenant_id.as_uuid());
         if let Some(id) = product_id {
-            query.push(" AND product_id=").push_bind(id.as_uuid());
+            query.push(" AND (product_id=").push_bind(id.as_uuid());
+            query.push(" OR (goods_id IS NOT NULL AND goods_id=(SELECT s.goods_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=product_partner_links.tenant_id AND b.product_id=").push_bind(id.as_uuid()).push(")))");
         }
         if let Some(id) = partner_id {
             query.push(" AND partner_id=").push_bind(id.as_uuid());
@@ -679,7 +713,7 @@ impl CatalogRepository for PgCatalogRepository {
         role: PartnerRole,
     ) -> Result<Option<ProductPartnerLink>, DomainError> {
         let row = sqlx::query_as::<_, LinkRow>(
-            "SELECT id, tenant_id, product_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=$1 AND product_id=$2 AND partner_role=$4 AND active AND (partner_id=$3 OR partner_id IS NULL) ORDER BY (partner_id IS NULL) ASC, created_at ASC LIMIT 1",
+            "SELECT l.id, l.tenant_id, l.product_id, l.goods_id, l.partner_id, l.partner_role, l.product_name, l.product_code, l.active, l.created_at, l.updated_at FROM product_partner_links l WHERE l.tenant_id=$1 AND l.partner_role=$4 AND l.active AND (l.partner_id=$3 OR l.partner_id IS NULL) AND (l.product_id=$2 OR (l.goods_id IS NOT NULL AND l.goods_id=(SELECT s.goods_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=$1 AND b.product_id=$2))) ORDER BY CASE WHEN l.product_id=$2 THEN 0 ELSE 1 END, (l.partner_id IS NULL) ASC, l.created_at ASC LIMIT 1",
         )
         .bind(tenant_id.as_uuid()).bind(product_id.as_uuid()).bind(partner_id.as_uuid()).bind(role.as_str())
         .fetch_optional(&self.pool).await.map_err(database_to_domain)?;

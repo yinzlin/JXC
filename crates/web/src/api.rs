@@ -883,8 +883,125 @@ impl ApiClient {
             .await
     }
 
+    pub async fn goods(&self) -> Result<Vec<GoodsDto>, String> {
+        self.send(Method::GET, "/api/v2/goods", None, true).await
+    }
+
     pub async fn skus(&self) -> Result<Vec<SkuDto>, String> {
         self.send(Method::GET, "/api/v2/skus", None, true).await
+    }
+
+    pub async fn product_sku_bindings(&self) -> Result<Vec<ProductSkuBindingDto>, String> {
+        self.send(Method::GET, "/api/v2/product-sku-bindings", None, true)
+            .await
+    }
+
+    pub async fn bind_product_sku(
+        &self,
+        request: BindProductSkuRequest,
+    ) -> Result<ProductSkuBindingDto, String> {
+        self.write(Method::POST, "/api/v2/product-sku-bindings", request)
+            .await
+    }
+
+    pub async fn ensure_default_product_sku(
+        &self,
+        product_id: Uuid,
+    ) -> Result<ProductSkuBindingDto, String> {
+        self.write(
+            Method::POST,
+            "/api/v2/product-sku-bindings/ensure-default",
+            EnsureDefaultProductSkuRequest { product_id },
+        )
+        .await
+    }
+
+    pub async fn scale_devices(&self) -> Result<Vec<ScaleDeviceDto>, String> {
+        self.send(Method::GET, "/api/scale-devices", None, true)
+            .await
+    }
+
+    pub async fn create_scale_device(
+        &self,
+        request: CreateScaleDeviceRequest,
+    ) -> Result<ScaleDeviceDto, String> {
+        self.write(Method::POST, "/api/scale-devices", request)
+            .await
+    }
+
+    pub async fn update_scale_device(
+        &self,
+        id: Uuid,
+        request: UpdateScaleDeviceRequest,
+    ) -> Result<ScaleDeviceDto, String> {
+        self.write(Method::PUT, &format!("/api/scale-devices/{id}"), request)
+            .await
+    }
+
+    pub async fn delete_scale_device(&self, id: Uuid) -> Result<(), String> {
+        self.send::<Value>(
+            Method::DELETE,
+            &format!("/api/scale-devices/{id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn product_scale_codes(
+        &self,
+        product_id: Uuid,
+    ) -> Result<Vec<ProductScaleCodeDto>, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/products/{product_id}/scale-codes"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn create_product_scale_code(
+        &self,
+        product_id: Uuid,
+        request: CreateProductScaleCodeRequest,
+    ) -> Result<ProductScaleCodeDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/products/{product_id}/scale-codes"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn update_product_scale_code(
+        &self,
+        product_id: Uuid,
+        code_id: Uuid,
+        request: UpdateProductScaleCodeRequest,
+    ) -> Result<ProductScaleCodeDto, String> {
+        self.write(
+            Method::PUT,
+            &format!("/api/products/{product_id}/scale-codes/{code_id}"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn delete_product_scale_code(
+        &self,
+        product_id: Uuid,
+        code_id: Uuid,
+    ) -> Result<(), String> {
+        self.send::<Value>(
+            Method::DELETE,
+            &format!("/api/products/{product_id}/scale-codes/{code_id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn reconcile_stocks(

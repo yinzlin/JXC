@@ -1023,16 +1023,17 @@ pub(super) fn ProductDetail(
                 button { class: if relation_tab() == "customer" { "active" } else { "" }, onclick: move |_| relation_tab.set("customer".into()), "客户关系" }
             }
             div { class: "table-wrap", table {
-                thead { tr { th { "往来单位" } th { "专属名称" } th { "专属编码" } th { "状态" } th { "操作" } } }
+                thead { tr { th { "往来单位" } th { "专属名称" } th { "专属编码" } th { "物料关联" } th { "状态" } th { "操作" } } }
                 tbody {
                     if links_loading() {
-                        tr { td { colspan: "5", class: "muted", "正在加载商品关系…" } }
+                        tr { td { colspan: "6", class: "muted", "正在加载商品关系…" } }
                     } else {
                         for link in links().into_iter().filter(|link| link.partner_role == relation_tab()) {
                             tr { key: "{link.id}",
                                 td { { if partners_loading() { "正在加载往来单位…".to_string() } else { link_partner_label(&partners(), link.partner_id, &link.partner_role) } } }
                                 td { {link.product_name.clone().unwrap_or_else(|| "—".into())} }
                                 td { {link.product_code.clone().unwrap_or_else(|| "—".into())} }
+                                td { class: "muted", {link.goods_id.map(|id| id.to_string()[..8].to_string()).unwrap_or_else(|| "未绑定".into())} }
                                 td { span { class: if link.active { "tag green" } else { "tag" }, if link.active { "启用" } else { "停用" } } }
                                 td { if user.is_admin() { div { class: "actions",
                                     button { class: "ghost", onclick: {
@@ -1472,6 +1473,11 @@ fn LinkEditor(
     on_clear_notice: EventHandler<()>,
 ) -> Element {
     let link_id = value.as_ref().map(|item| item.id);
+    // 同物料共享关系可能来自另一旧商品；编辑时保留记录原有的 product_id。
+    let linked_product_id = value
+        .as_ref()
+        .map(|item| item.product_id)
+        .unwrap_or(product_id);
     let mut partner_id = use_signal(|| {
         value
             .as_ref()
@@ -1516,7 +1522,7 @@ fn LinkEditor(
                 on_clear_notice.call(());
                 let partner_id = optional_uuid(&partner_id());
                 let request = UpdateProductPartnerLinkRequest {
-                    product_id, partner_id, partner_role: role(),
+                    product_id: linked_product_id, partner_id, partner_role: role(),
                     product_name: optional(product_name()), product_code: optional(product_code()), active: active(),
                 };
                 spawn(async move {

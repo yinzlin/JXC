@@ -42,7 +42,7 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/auth/me", get(me))
         .route("/auth/permissions", get(permissions))
         .route("/auth/password", post(change_password))
-        .route("/v2/goods", post(create_goods))
+        .route("/v2/goods", get(list_goods).post(create_goods))
         .route("/v2/goods/{id}", get(get_goods))
         .route("/v2/skus", get(list_skus).post(create_sku))
         .route("/v2/units", get(list_units).post(create_unit))
@@ -61,6 +61,10 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route(
             "/v2/product-sku-bindings",
             get(list_product_sku_bindings).post(bind_product_sku),
+        )
+        .route(
+            "/v2/product-sku-bindings/ensure-default",
+            post(ensure_default_product_sku),
         )
         .route("/products", get(list_products).post(create_product))
         .route(

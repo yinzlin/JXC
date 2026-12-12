@@ -293,6 +293,7 @@ impl ScaleService {
             plu: parsed.plu,
             value_kind: parsed.value_kind.as_str().into(),
             value: parsed.value,
+            sku_id: code.sku_id.map(|id| id.as_uuid()),
             product: product_dto(product, display),
         })
     }
@@ -329,6 +330,7 @@ fn scale_code_dto(code: ProductScaleCode, device: &ScaleDevice) -> ProductScaleC
     ProductScaleCodeDto {
         id: code.id.as_uuid(),
         product_id: code.product_id.as_uuid(),
+        sku_id: code.sku_id.map(|id| id.as_uuid()),
         scale_device_id: code.scale_device_id.as_uuid(),
         device_code: device.code.clone(),
         device_name: device.name.clone(),

@@ -4,19 +4,24 @@ mod support;
 
 use std::sync::Arc;
 
+use jxc_application::MasterDataWritePort;
 use jxc_application::{
     ActorContext, CatalogService, DefaultDocumentNumberGenerator, DefaultPriceStrategy,
-    DocumentNumberGenerator, InventoryService, MasterDataService, PriceStrategy, PurchaseService,
-    SalesService,
+    DocumentNumberGenerator, InventoryService, MasterDataService, PriceStrategy,
+    PriceStrategyWritePort, ProductPartnerLinkWritePort, PurchaseService, SalesService,
+    ScaleWritePort,
 };
 use jxc_contracts::*;
+use jxc_domain::PriceStrategy as PriceStrategyEntity;
 use jxc_domain::{
-    Goods, GoodsFlags, GoodsRepository, Page, Pagination, PartnerKind, Price6, Product, ProductId,
-    Qty4, Rate6, Role, Sku, TenantId, UnitId,
+    Goods, GoodsFlags, GoodsRepository, Page, Pagination, PartnerKind, PartnerRole, Price6,
+    PriceStrategyKind, PriceStrategyRepository, Product, ProductId, ProductPartnerLink,
+    ProductScaleCode, Qty4, Rate6, Role, ScaleRepository, Sku, TenantId, UnitId,
 };
 use jxc_infrastructure::{
     PgCatalogWriter, PgGoodsRepository, PgInventoryWriter, PgMasterDataWriter,
-    PgPurchaseOrderWriter, PgRepositories, PgSalesOrderWriter,
+    PgPriceStrategyRepository, PgPriceStrategyWriter, PgPurchaseOrderWriter, PgRepositories,
+    PgSalesOrderWriter, PgScaleStore,
 };
 use rust_decimal::Decimal;
 use sqlx::PgPool;
@@ -281,6 +286,521 @@ async fn goods_and_sku_roundtrip_preserves_fixed_point_and_utc_micros() {
     )
     .unwrap();
     assert!(repository.create_goods(&duplicate).await.is_err());
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn alias_and_barcode_links_backfill_and_enforce_tenant_fk() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let other = TenantId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 关联'),($2,'PG 其他')")
+        .bind(tenant.as_uuid())
+        .bind(other.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let product_entity = Product::new(
+        tenant,
+        "OLD-PG-LINK".into(),
+        "旧商品".into(),
+        None,
+        "件".into(),
+    )
+    .unwrap();
+    PgMasterDataWriter::new(pool.clone())
+        .create_product(&product_entity, "pg-product-for-alias-links")
+        .await
+        .unwrap();
+    let product = product_entity.id;
+
+    let goods = Goods::new(
+        tenant,
+        "G-PG-LINK",
+        "PG 关联物料",
+        None,
+        "件",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    let sku = Sku::new(
+        tenant,
+        goods.id,
+        "SKU-PG-LINK",
+        "件",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    let goods_repo = PgGoodsRepository::new(pool.clone());
+    goods_repo.create_goods(&goods).await.unwrap();
+    goods_repo.create_sku(&sku).await.unwrap();
+
+    let alias_id = Uuid::now_v7();
+    let barcode_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO product_aliases \
+         (id,tenant_id,owner_id,alias_type,name,sort_order,source,active) \
+         VALUES ($1,$2,$3,'name','PG 旧别名',1,'manual',TRUE)",
+    )
+    .bind(alias_id)
+    .bind(tenant.as_uuid())
+    .bind(product.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO product_barcodes \
+         (id,tenant_id,product_id,code_type,code_value,is_primary,active) \
+         VALUES ($1,$2,$3,'supplier','PG-LINK-001',FALSE,TRUE)",
+    )
+    .bind(barcode_id)
+    .bind(tenant.as_uuid())
+    .bind(product.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    goods_repo
+        .bind_product_sku(tenant, product, sku.id, chrono::Utc::now())
+        .await
+        .unwrap();
+    let linked_goods: Option<Uuid> =
+        sqlx::query_scalar("SELECT goods_id FROM product_aliases WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant.as_uuid())
+            .bind(alias_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let linked_sku: Option<Uuid> =
+        sqlx::query_scalar("SELECT sku_id FROM product_barcodes WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant.as_uuid())
+            .bind(barcode_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(linked_goods, Some(goods.id.as_uuid()));
+    assert_eq!(linked_sku, Some(sku.id.as_uuid()));
+
+    let other_goods = Goods::new(
+        other,
+        "G-PG-OTHER",
+        "其他租户物料",
+        None,
+        "件",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO goods (id,tenant_id,goods_code,name) VALUES ($1,$2,$3,$4)")
+        .bind(other_goods.id.as_uuid())
+        .bind(other.as_uuid())
+        .bind(&other_goods.goods_code)
+        .bind(&other_goods.name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let invalid = sqlx::query(
+        "INSERT INTO product_aliases \
+         (id,tenant_id,owner_id,alias_type,name,sort_order,source,active,goods_id) \
+         VALUES ($1,$2,$3,'name','跨租户',2,'manual',TRUE,$4)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(tenant.as_uuid())
+    .bind(product.as_uuid())
+    .bind(other_goods.id.as_uuid())
+    .execute(&pool)
+    .await;
+    assert!(invalid.is_err(), "PG 复合外键必须拒绝跨租户 goods_id");
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn partner_scale_price_links_backfill_and_enforce_tenant_fk() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let other = TenantId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 三类关联'),($2,'PG 其他')")
+        .bind(tenant.as_uuid())
+        .bind(other.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let product_entity = Product::new(
+        tenant,
+        "OLD-PG-THREE-LINK".into(),
+        "旧商品".into(),
+        None,
+        "件".into(),
+    )
+    .unwrap();
+    PgMasterDataWriter::new(pool.clone())
+        .create_product(&product_entity, "pg-product-for-three-links")
+        .await
+        .unwrap();
+    let product = product_entity.id;
+    let partner_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO partners (id,tenant_id,kind,is_supplier,is_customer,code,name) \
+         VALUES ($1,$2,'supplier',TRUE,FALSE,'SUP-PG-THREE','PG 供应商')",
+    )
+    .bind(partner_id)
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let device_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO scale_devices \
+         (id,tenant_id,code,name,barcode_prefix,plu_length,value_kind,value_digits,value_decimal_places,check_digit) \
+         VALUES ($1,$2,'SCALE-PG-THREE','PG 关联秤','25',5,'weight',5,3,FALSE)",
+    )
+    .bind(device_id)
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let goods = Goods::new(
+        tenant,
+        "G-PG-THREE-LINK",
+        "PG 三类关联物料",
+        None,
+        "件",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    let sku = Sku::new(
+        tenant,
+        goods.id,
+        "SKU-PG-THREE-LINK",
+        "件",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    let goods_repo = PgGoodsRepository::new(pool.clone());
+    goods_repo.create_goods(&goods).await.unwrap();
+    goods_repo.create_sku(&sku).await.unwrap();
+
+    let link_id = Uuid::now_v7();
+    let scale_code_id = Uuid::now_v7();
+    let strategy_id = Uuid::now_v7();
+    let now = chrono::Utc::now();
+    sqlx::query(
+        "INSERT INTO product_partner_links \
+         (id,tenant_id,product_id,partner_id,partner_role,product_name,product_code,active) \
+         VALUES ($1,$2,$3,$4,'supplier','PG 供应商商品','PG-THREE-001',TRUE)",
+    )
+    .bind(link_id)
+    .bind(tenant.as_uuid())
+    .bind(product.as_uuid())
+    .bind(partner_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO product_scale_codes \
+         (id,tenant_id,scale_device_id,product_id,plu,active) \
+         VALUES ($1,$2,$3,$4,'40001',TRUE)",
+    )
+    .bind(scale_code_id)
+    .bind(tenant.as_uuid())
+    .bind(device_id)
+    .bind(product.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO price_strategies \
+         (id,tenant_id,kind,product_id,partner_id,partner_role,price,effective_from,active) \
+         VALUES ($1,$2,'purchase',$3,$4,'supplier','12.50',$5,TRUE)",
+    )
+    .bind(strategy_id)
+    .bind(tenant.as_uuid())
+    .bind(product.as_uuid())
+    .bind(partner_id)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    goods_repo
+        .bind_product_sku(tenant, product, sku.id, now)
+        .await
+        .unwrap();
+    let linked_goods: Option<Uuid> = sqlx::query_scalar(
+        "SELECT goods_id FROM product_partner_links WHERE tenant_id=$1 AND id=$2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(link_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let linked_plu_sku: Option<Uuid> =
+        sqlx::query_scalar("SELECT sku_id FROM product_scale_codes WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant.as_uuid())
+            .bind(scale_code_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let linked_price_sku: Option<Uuid> =
+        sqlx::query_scalar("SELECT sku_id FROM price_strategies WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant.as_uuid())
+            .bind(strategy_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(linked_goods, Some(goods.id.as_uuid()));
+    assert_eq!(linked_plu_sku, Some(sku.id.as_uuid()));
+    assert_eq!(linked_price_sku, Some(sku.id.as_uuid()));
+
+    let second_device_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO scale_devices \
+         (id,tenant_id,code,name,barcode_prefix,plu_length,value_kind,value_digits,value_decimal_places,check_digit) \
+         VALUES ($1,$2,'SCALE-PG-THREE-2','PG 第二台关联秤','26',5,'weight',5,3,FALSE)",
+    )
+    .bind(second_device_id)
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let new_link = ProductPartnerLink::new(
+        tenant,
+        product,
+        Some(partner_id.into()),
+        PartnerRole::Supplier,
+        Some("PG 新供应商商品".into()),
+        Some("PG-THREE-NEW".into()),
+    )
+    .unwrap();
+    let saved_link = PgCatalogWriter::new(pool.clone())
+        .create(&new_link, "pg-partner-link-after-binding")
+        .await
+        .unwrap();
+    assert_eq!(saved_link.goods_id, Some(goods.id));
+    let catalog = PgRepositories::new(pool.clone()).catalog_repository();
+    let read_link = catalog
+        .product_partner_link(tenant, new_link.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_link.goods_id, Some(goods.id));
+
+    let new_code =
+        ProductScaleCode::new(tenant, second_device_id.into(), product, "40002".into()).unwrap();
+    let scale = PgScaleStore::new(pool.clone());
+    let saved_code = scale
+        .create_product_scale_code(&new_code, "pg-scale-code-after-binding")
+        .await
+        .unwrap();
+    assert_eq!(saved_code.sku_id, Some(sku.id));
+    let read_code = scale
+        .product_scale_code(tenant, new_code.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_code.sku_id, Some(sku.id));
+
+    let new_strategy = PriceStrategyEntity::new(
+        tenant,
+        PriceStrategyKind::Purchase,
+        product,
+        Some(partner_id.into()),
+        Some(PartnerRole::Supplier),
+        Decimal::new(12500, 4),
+        now,
+        None,
+        Some("PG 新价格".into()),
+    )
+    .unwrap();
+    let saved_strategy = PgPriceStrategyWriter::new(pool.clone())
+        .create_strategy(&new_strategy, "pg-price-strategy-after-binding")
+        .await
+        .unwrap();
+    assert_eq!(saved_strategy.sku_id, Some(sku.id));
+    let read_strategy = PgPriceStrategyRepository::new(pool.clone())
+        .find(tenant, new_strategy.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_strategy.sku_id, Some(sku.id));
+
+    let other_goods = Goods::new(
+        other,
+        "G-PG-OTHER-THREE",
+        "其他租户物料",
+        None,
+        "件",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO goods (id,tenant_id,goods_code,name) VALUES ($1,$2,$3,$4)")
+        .bind(other_goods.id.as_uuid())
+        .bind(other.as_uuid())
+        .bind(&other_goods.goods_code)
+        .bind(&other_goods.name)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let other_sku = Sku::new(
+        other,
+        other_goods.id,
+        "SKU-PG-OTHER-THREE",
+        "件",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO skus (id,tenant_id,goods_id,sku_code,conversion_rate) \
+         VALUES ($1,$2,$3,$4,1000000)",
+    )
+    .bind(other_sku.id.as_uuid())
+    .bind(other.as_uuid())
+    .bind(other_goods.id.as_uuid())
+    .bind(&other_sku.sku_code)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let invalid_link =
+        sqlx::query("UPDATE product_partner_links SET goods_id=$3 WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant.as_uuid())
+            .bind(link_id)
+            .bind(other_goods.id.as_uuid())
+            .execute(&pool)
+            .await;
+    assert!(
+        invalid_link.is_err(),
+        "PG 必须拒绝跨租户往来单位商品 goods_id"
+    );
+    let invalid_scale =
+        sqlx::query("UPDATE product_scale_codes SET sku_id=$3 WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant.as_uuid())
+            .bind(scale_code_id)
+            .bind(other_sku.id.as_uuid())
+            .execute(&pool)
+            .await;
+    assert!(invalid_scale.is_err(), "PG 必须拒绝跨租户 PLU sku_id");
+    let invalid_price =
+        sqlx::query("UPDATE price_strategies SET sku_id=$3 WHERE tenant_id=$1 AND id=$2")
+            .bind(tenant.as_uuid())
+            .bind(strategy_id)
+            .bind(other_sku.id.as_uuid())
+            .execute(&pool)
+            .await;
+    assert!(invalid_price.is_err(), "PG 必须拒绝跨租户价格策略 sku_id");
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn default_product_sku_is_idempotent_and_backfills_goods_image() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+    let tenant = TenantId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 默认关联')")
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let product = Product::new(
+        tenant,
+        "OLD-PG-DEFAULT".into(),
+        "PG 默认关联商品".into(),
+        Some("规格".into()),
+        "件".into(),
+    )
+    .unwrap();
+    PgMasterDataWriter::new(pool.clone())
+        .create_product(&product, "pg-product-for-default-sku")
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE products SET image_url='data:image/png;base64,PG-OLD' WHERE tenant_id=$1 AND id=$2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(product.id.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let repo = PgGoodsRepository::new(pool.clone());
+    let first = repo
+        .ensure_default_product_sku(tenant, product.id, chrono::Utc::now())
+        .await
+        .unwrap();
+    let second = repo
+        .ensure_default_product_sku(tenant, product.id, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(first.sku_id, second.sku_id);
+    let sku = repo.find_sku(tenant, first.sku_id).await.unwrap().unwrap();
+    let goods = repo
+        .find_goods(tenant, sku.goods_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        goods.image_url.as_deref(),
+        Some("data:image/png;base64,PG-OLD")
+    );
+    assert_eq!(goods.base_unit_name, "件");
+    assert_eq!(goods.spec_base.as_deref(), Some("规格"));
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM goods WHERE tenant_id=$1), (SELECT COUNT(*) FROM skus WHERE tenant_id=$1), (SELECT COUNT(*) FROM product_sku_bindings WHERE tenant_id=$1)",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1, 1));
     pool.close().await;
 }
 

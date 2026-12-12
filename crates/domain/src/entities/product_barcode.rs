@@ -46,6 +46,8 @@ pub struct ProductBarcode {
     pub id: ProductBarcodeId,
     pub tenant_id: TenantId,
     pub product_id: ProductId,
+    /// 旧商品绑定的默认 SKU；未建立绑定时为 None。
+    pub sku_id: Option<crate::SkuId>,
     pub code_type: BarcodeType,
     pub code_value: String,
     pub is_primary: bool,
@@ -69,6 +71,7 @@ impl ProductBarcode {
             id: ProductBarcodeId::new(),
             tenant_id,
             product_id,
+            sku_id: None,
             code_type,
             code_value,
             is_primary: false,

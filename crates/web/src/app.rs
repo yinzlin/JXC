@@ -10,6 +10,7 @@ pub enum Page {
     Products,
     Warehouses,
     Partners,
+    ProductLinks,
     PriceStrategies,
     PurchaseOrders,
     SalesOrders,

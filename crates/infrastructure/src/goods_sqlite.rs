@@ -314,6 +314,19 @@ impl GoodsRepository for SqliteGoodsRepository {
             .collect()
     }
 
+    async fn list_goods(&self, tenant_id: TenantId) -> Result<Vec<Goods>, DomainError> {
+        let rows = sqlx::query(
+            "SELECT g.*, u.name AS base_unit_name FROM goods g \
+             LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id \
+             WHERE g.tenant_id=?1 ORDER BY g.goods_code, g.id",
+        )
+        .bind(tenant_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| DomainError::from(InfraError::from(error)))?;
+        rows.iter().map(map_goods).collect()
+    }
+
     async fn bind_product_sku(
         &self,
         tenant_id: TenantId,
@@ -321,12 +334,17 @@ impl GoodsRepository for SqliteGoodsRepository {
         sku_id: SkuId,
         created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<ProductSkuBinding, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| DomainError::from(InfraError::from(error)))?;
         let product_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM products WHERE tenant_id=?1 AND id=?2)",
         )
         .bind(tenant_id.to_string())
         .bind(product_id.to_string())
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|error| DomainError::from(InfraError::from(error)))?;
         if !product_exists {
@@ -336,7 +354,7 @@ impl GoodsRepository for SqliteGoodsRepository {
             sqlx::query_scalar("SELECT goods_id FROM skus WHERE tenant_id=?1 AND id=?2")
                 .bind(tenant_id.to_string())
                 .bind(sku_id.to_string())
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await
                 .map_err(|error| DomainError::from(InfraError::from(error)))?;
         let Some(_) = sku_goods else {
@@ -354,13 +372,176 @@ impl GoodsRepository for SqliteGoodsRepository {
         .bind(product_id.to_string())
         .bind(sku_id.to_string())
         .bind(support::timestamp(created_at))
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_write_error)?;
+        backfill_product_links(&mut tx, tenant_id, product_id, sku_id).await?;
+        tx.commit()
+            .await
+            .map_err(|error| DomainError::from(InfraError::from(error)))?;
         Ok(ProductSkuBinding {
             tenant_id,
             product_id,
             sku_id,
+            created_at,
+        })
+    }
+
+    async fn ensure_default_product_sku(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ProductSkuBinding, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| DomainError::from(InfraError::from(error)))?;
+        if let Some(existing) = load_binding(&mut tx, tenant_id, product_id).await? {
+            tx.commit()
+                .await
+                .map_err(|error| DomainError::from(InfraError::from(error)))?;
+            return Ok(existing);
+        }
+        let product = sqlx::query(
+            "SELECT sku,name,specification,unit,category_id,image_url,purchase_allowed,sales_allowed,production_consumable,manufactured,track_inventory,allow_negative_stock FROM products WHERE tenant_id=?1 AND id=?2",
+        )
+        .bind(tenant_id.to_string())
+        .bind(product_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| DomainError::from(InfraError::from(error)))?
+        .ok_or_else(|| DomainError::not_found("旧商品不存在"))?;
+        let code = support::text(&product, "sku")?;
+        let name = support::text(&product, "name")?;
+        let spec = support::optional_text(&product, "specification")?;
+        let unit_name = support::text(&product, "unit")?;
+        let category_id = optional_id(&product, "category_id")?;
+        let image_url = support::optional_text(&product, "image_url")?
+            .filter(|url| url.trim().len() <= 4_000_000);
+        let flags = GoodsFlags {
+            purchase_allowed: support::boolean(&product, "purchase_allowed")?,
+            sales_allowed: support::boolean(&product, "sales_allowed")?,
+            production_consumable: support::boolean(&product, "production_consumable")?,
+            manufactured: support::boolean(&product, "manufactured")?,
+            track_inventory: support::boolean(&product, "track_inventory")?,
+            allow_negative_stock: support::boolean(&product, "allow_negative_stock")?,
+            ..GoodsFlags::default()
+        };
+        let goods = Goods::new(
+            tenant_id,
+            code.clone(),
+            name,
+            spec,
+            unit_name.clone(),
+            category_id,
+            flags,
+        )?;
+        let sku = Sku::new(
+            tenant_id,
+            goods.id,
+            code,
+            unit_name.clone(),
+            Rate6::from_raw(1_000_000),
+            None,
+            None,
+        )?;
+        let unit_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM units WHERE tenant_id=?1 AND name=?2 ORDER BY CASE WHEN code IS NULL THEN 1 ELSE 0 END, id LIMIT 1",
+        )
+        .bind(tenant_id.to_string())
+        .bind(&unit_name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| DomainError::from(InfraError::from(error)))?;
+        let unit_id = match unit_id {
+            Some(value) => parse_id::<UnitId>(&value)?,
+            None => {
+                let unit = Unit {
+                    id: UnitId::new(),
+                    tenant_id,
+                    code: None,
+                    name: unit_name,
+                    active: true,
+                };
+                sqlx::query(
+                    "INSERT INTO units (id,tenant_id,code,name,active) VALUES (?1,?2,NULL,?3,1)",
+                )
+                .bind(unit.id.to_string())
+                .bind(tenant_id.to_string())
+                .bind(&unit.name)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_write_error)?;
+                unit.id
+            }
+        };
+        sqlx::query(
+            "INSERT INTO goods (id,tenant_id,category_id,goods_code,name,spec_base,image_url,base_unit_id,purchase_allowed,sales_allowed,production_consumable,manufactured,track_inventory,allow_negative_stock,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        )
+        .bind(goods.id.to_string())
+        .bind(tenant_id.to_string())
+        .bind(goods.category_id.map(|id| id.to_string()))
+        .bind(&goods.goods_code)
+        .bind(&goods.name)
+        .bind(&goods.spec_base)
+        .bind(image_url)
+        .bind(unit_id.to_string())
+        .bind(i64::from(goods.flags.purchase_allowed))
+        .bind(i64::from(goods.flags.sales_allowed))
+        .bind(i64::from(goods.flags.production_consumable))
+        .bind(i64::from(goods.flags.manufactured))
+        .bind(i64::from(goods.flags.track_inventory))
+        .bind(i64::from(goods.flags.allow_negative_stock))
+        .bind(support::timestamp(created_at))
+        .bind(support::timestamp(created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        sqlx::query(
+            "INSERT INTO skus (id,tenant_id,goods_id,sku_code,unit_id,conversion_rate,is_enabled,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,1000000,1,?6,?7)",
+        )
+        .bind(sku.id.to_string())
+        .bind(tenant_id.to_string())
+        .bind(goods.id.to_string())
+        .bind(&sku.sku_code)
+        .bind(unit_id.to_string())
+        .bind(support::timestamp(created_at))
+        .bind(support::timestamp(created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        sqlx::query(
+            "INSERT INTO sku_units (id,tenant_id,sku_id,name,factor_to_base,is_base,active,created_at,updated_at) VALUES (?1,?2,?3,?4,1000000,1,1,?5,?6)",
+        )
+        .bind(SkuUnitId::new().to_string())
+        .bind(tenant_id.to_string())
+        .bind(sku.id.to_string())
+        .bind(&sku.unit_name)
+        .bind(support::timestamp(created_at))
+        .bind(support::timestamp(created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        sqlx::query(
+            "INSERT INTO product_sku_bindings (tenant_id,product_id,sku_id,created_at) VALUES (?1,?2,?3,?4)",
+        )
+        .bind(tenant_id.to_string())
+        .bind(product_id.to_string())
+        .bind(sku.id.to_string())
+        .bind(support::timestamp(created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        backfill_product_links(&mut tx, tenant_id, product_id, sku.id).await?;
+        tx.commit()
+            .await
+            .map_err(|error| DomainError::from(InfraError::from(error)))?;
+        Ok(ProductSkuBinding {
+            tenant_id,
+            product_id,
+            sku_id: sku.id,
             created_at,
         })
     }
@@ -388,6 +569,55 @@ impl GoodsRepository for SqliteGoodsRepository {
             })
             .collect()
     }
+}
+
+async fn load_binding(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    product_id: ProductId,
+) -> Result<Option<ProductSkuBinding>, DomainError> {
+    let row = sqlx::query(
+        "SELECT sku_id,created_at FROM product_sku_bindings WHERE tenant_id=?1 AND product_id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(product_id.to_string())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| DomainError::from(InfraError::from(error)))?;
+    row.map(|row| {
+        Ok(ProductSkuBinding {
+            tenant_id,
+            product_id,
+            sku_id: parse_id(&support::text(&row, "sku_id")?)?,
+            created_at: support::datetime(&row, "created_at")?,
+        })
+    })
+    .transpose()
+}
+
+async fn backfill_product_links(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    product_id: ProductId,
+    sku_id: SkuId,
+) -> Result<(), DomainError> {
+    for sql in [
+        "UPDATE product_aliases SET goods_id=(SELECT s.goods_id FROM skus s WHERE s.tenant_id=product_aliases.tenant_id AND s.id=?3) WHERE tenant_id=?1 AND owner_id=?2 AND source='manual'",
+        "UPDATE product_barcodes SET sku_id=?3 WHERE tenant_id=?1 AND product_id=?2",
+        "UPDATE product_partner_links SET goods_id=(SELECT s.goods_id FROM skus s WHERE s.tenant_id=product_partner_links.tenant_id AND s.id=?3) WHERE tenant_id=?1 AND product_id=?2",
+        "UPDATE product_scale_codes SET sku_id=?3 WHERE tenant_id=?1 AND product_id=?2",
+        "UPDATE price_strategies SET sku_id=?3 WHERE tenant_id=?1 AND product_id=?2",
+        "UPDATE goods SET image_url=(SELECT p.image_url FROM product_sku_bindings b JOIN products p ON p.tenant_id=b.tenant_id AND p.id=b.product_id WHERE b.tenant_id=goods.tenant_id AND b.sku_id=?3 AND p.image_url IS NOT NULL AND length(trim(p.image_url)) BETWEEN 1 AND 4000000 ORDER BY b.created_at,b.product_id LIMIT 1) WHERE tenant_id=?1 AND id=(SELECT goods_id FROM skus WHERE tenant_id=?1 AND id=?3) AND (image_url IS NULL OR length(trim(image_url))=0)",
+    ] {
+        sqlx::query(sql)
+            .bind(tenant_id.to_string())
+            .bind(product_id.to_string())
+            .bind(sku_id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_write_error)?;
+    }
+    Ok(())
 }
 
 fn map_goods(row: &sqlx::sqlite::SqliteRow) -> Result<Goods, DomainError> {

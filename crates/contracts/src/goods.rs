@@ -52,6 +52,8 @@ pub struct GoodsDto {
     pub goods_code: String,
     pub name: String,
     pub spec_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
     pub base_unit_id: Option<Uuid>,
     pub base_unit_name: String,
     pub category_id: Option<Uuid>,

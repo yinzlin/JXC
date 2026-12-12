@@ -1439,6 +1439,7 @@ fn product_barcode_dto(barcode: ProductBarcode) -> ProductBarcodeDto {
     ProductBarcodeDto {
         id: barcode.id.as_uuid(),
         product_id: barcode.product_id.as_uuid(),
+        sku_id: barcode.sku_id.map(|id| id.as_uuid()),
         code_type: barcode.code_type.as_str().into(),
         code_value: barcode.code_value,
         is_primary: barcode.is_primary,
@@ -1485,6 +1486,7 @@ fn alias_dto(alias: Alias) -> AliasDto {
         id: alias.id.as_uuid(),
         owner_kind: alias.owner_kind.as_str().into(),
         owner_id: alias.owner_id,
+        goods_id: alias.goods_id.map(|id| id.as_uuid()),
         alias_type: alias.alias_type.as_str().into(),
         name: alias.name,
         sort_order: alias.sort_order,
@@ -1502,6 +1504,7 @@ fn product_partner_link_dto(link: ProductPartnerLink) -> ProductPartnerLinkDto {
     ProductPartnerLinkDto {
         id: link.id.as_uuid(),
         product_id: link.product_id.as_uuid(),
+        goods_id: link.goods_id.map(|id| id.as_uuid()),
         partner_id: link.partner_id.map(|id| id.as_uuid()),
         partner_role: link.partner_role.as_str().into(),
         product_name: link.product_name,

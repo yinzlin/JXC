@@ -38,6 +38,8 @@ pub struct PriceStrategy {
     pub tenant_id: TenantId,
     pub kind: PriceStrategyKind,
     pub product_id: ProductId,
+    /// 旧商品已绑定默认 SKU 时指向新 SKU；未绑定前为空，继续使用 product_id。
+    pub sku_id: Option<crate::SkuId>,
     /// 具体往来单位（None 表示对该角色下所有往来单位生效）
     pub partner_id: Option<PartnerId>,
     /// 往来单位角色（如供应商/客户）
@@ -83,12 +85,15 @@ impl PriceStrategy {
             tenant_id,
             kind,
             product_id,
+            sku_id: None,
             partner_id,
             partner_role,
             price,
             effective_from,
             effective_to,
-            remark: remark.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
+            remark: remark
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty()),
             active: true,
             created_at: now,
             updated_at: now,
@@ -114,7 +119,9 @@ impl PriceStrategy {
         self.price = price;
         self.effective_from = effective_from;
         self.effective_to = effective_to;
-        self.remark = remark.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+        self.remark = remark
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
         self.active = active;
         self.updated_at = Utc::now();
         Ok(())

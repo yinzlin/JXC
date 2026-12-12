@@ -222,6 +222,7 @@ impl PriceStrategyService {
             id: strategy.id.to_string(),
             kind: strategy.kind.as_str().to_string(),
             product_id: strategy.product_id.to_string(),
+            sku_id: strategy.sku_id.map(|id| id.to_string()),
             product_name,
             product_sku,
             partner_id: strategy.partner_id.map(|p| p.to_string()),

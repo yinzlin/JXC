@@ -328,6 +328,19 @@ impl GoodsRepository for PgGoodsRepository {
             .collect()
     }
 
+    async fn list_goods(&self, tenant_id: TenantId) -> Result<Vec<Goods>, DomainError> {
+        let rows = sqlx::query(
+            "SELECT g.*, u.name AS base_unit_name FROM goods g \
+             LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id \
+             WHERE g.tenant_id=$1 ORDER BY g.goods_code, g.id",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        rows.iter().map(map_goods).collect()
+    }
+
     async fn bind_product_sku(
         &self,
         tenant_id: TenantId,
@@ -335,12 +348,13 @@ impl GoodsRepository for PgGoodsRepository {
         sku_id: SkuId,
         created_at: DateTime<Utc>,
     ) -> Result<ProductSkuBinding, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
         let product_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM products WHERE tenant_id=$1 AND id=$2)",
         )
         .bind(tenant_id.as_uuid())
         .bind(product_id.as_uuid())
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
         if !product_exists {
@@ -350,7 +364,7 @@ impl GoodsRepository for PgGoodsRepository {
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM skus WHERE tenant_id=$1 AND id=$2)")
                 .bind(tenant_id.as_uuid())
                 .bind(sku_id.as_uuid())
-                .fetch_one(&self.pool)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(map_sqlx_error)?;
         if !sku_exists {
@@ -366,13 +380,165 @@ impl GoodsRepository for PgGoodsRepository {
         .bind(product_id.as_uuid())
         .bind(sku_id.as_uuid())
         .bind(created_at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        backfill_product_links(&mut tx, tenant_id, product_id, sku_id).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
         Ok(ProductSkuBinding {
             tenant_id,
             product_id,
             sku_id,
+            created_at,
+        })
+    }
+
+    async fn ensure_default_product_sku(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        created_at: DateTime<Utc>,
+    ) -> Result<ProductSkuBinding, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        if let Some(existing) = load_binding(&mut tx, tenant_id, product_id).await? {
+            tx.commit().await.map_err(map_sqlx_error)?;
+            return Ok(existing);
+        }
+        let row = sqlx::query(
+            "SELECT sku,name,specification,unit,category_id,image_url,purchase_allowed,sales_allowed,production_consumable,manufactured,track_inventory,allow_negative_stock FROM products WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(product_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        .ok_or_else(|| DomainError::not_found("旧商品不存在"))?;
+        // 商品行锁等待期间可能已有其他请求完成初始化，锁后必须再次检查。
+        if let Some(existing) = load_binding(&mut tx, tenant_id, product_id).await? {
+            tx.commit().await.map_err(map_sqlx_error)?;
+            return Ok(existing);
+        }
+        let code = read_string(&row, "sku")?;
+        let name = read_string(&row, "name")?;
+        let spec = read_optional_string(&row, "specification")?;
+        let unit_name = read_string(&row, "unit")?;
+        let category_id = read_optional_uuid(&row, "category_id")?.map(Into::into);
+        let image_url =
+            read_optional_string(&row, "image_url")?.filter(|url| url.trim().len() <= 4_000_000);
+        let flags = GoodsFlags {
+            purchase_allowed: read_bool(&row, "purchase_allowed")?,
+            sales_allowed: read_bool(&row, "sales_allowed")?,
+            production_consumable: read_bool(&row, "production_consumable")?,
+            manufactured: read_bool(&row, "manufactured")?,
+            track_inventory: read_bool(&row, "track_inventory")?,
+            allow_negative_stock: read_bool(&row, "allow_negative_stock")?,
+            ..GoodsFlags::default()
+        };
+        let goods = Goods::new(
+            tenant_id,
+            code.clone(),
+            name,
+            spec,
+            unit_name.clone(),
+            category_id,
+            flags,
+        )?;
+        let sku = Sku::new(
+            tenant_id,
+            goods.id,
+            code,
+            unit_name.clone(),
+            Rate6::from_raw(1_000_000),
+            None,
+            None,
+        )?;
+        let unit_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM units WHERE tenant_id=$1 AND name=$2 ORDER BY CASE WHEN code IS NULL THEN 1 ELSE 0 END, id LIMIT 1",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(&unit_name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        let unit_id = match unit_id {
+            Some(id) => id,
+            None => {
+                let id = UnitId::new();
+                sqlx::query(
+                    "INSERT INTO units (id,tenant_id,code,name,active) VALUES ($1,$2,NULL,$3,TRUE)",
+                )
+                .bind(id.as_uuid())
+                .bind(tenant_id.as_uuid())
+                .bind(&unit_name)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+                id.as_uuid()
+            }
+        };
+        sqlx::query(
+            "INSERT INTO goods (id,tenant_id,category_id,goods_code,name,spec_base,image_url,base_unit_id,purchase_allowed,sales_allowed,production_consumable,manufactured,track_inventory,allow_negative_stock,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
+        )
+        .bind(goods.id.as_uuid())
+        .bind(tenant_id.as_uuid())
+        .bind(goods.category_id.map(|id| id.as_uuid()))
+        .bind(&goods.goods_code)
+        .bind(&goods.name)
+        .bind(&goods.spec_base)
+        .bind(image_url)
+        .bind(unit_id)
+        .bind(goods.flags.purchase_allowed)
+        .bind(goods.flags.sales_allowed)
+        .bind(goods.flags.production_consumable)
+        .bind(goods.flags.manufactured)
+        .bind(goods.flags.track_inventory)
+        .bind(goods.flags.allow_negative_stock)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        sqlx::query(
+            "INSERT INTO skus (id,tenant_id,goods_id,sku_code,unit_id,conversion_rate,is_enabled,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,1,TRUE,$6,$7)",
+        )
+        .bind(sku.id.as_uuid())
+        .bind(tenant_id.as_uuid())
+        .bind(goods.id.as_uuid())
+        .bind(&sku.sku_code)
+        .bind(unit_id)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        sqlx::query(
+            "INSERT INTO sku_units (id,tenant_id,sku_id,name,factor_to_base,is_base,active,created_at,updated_at) VALUES ($1,$2,$3,$4,1,TRUE,TRUE,$5,$6)",
+        )
+        .bind(SkuUnitId::new().as_uuid())
+        .bind(tenant_id.as_uuid())
+        .bind(sku.id.as_uuid())
+        .bind(&sku.unit_name)
+        .bind(created_at)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        sqlx::query(
+            "INSERT INTO product_sku_bindings (tenant_id,product_id,sku_id,created_at) VALUES ($1,$2,$3,$4)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(product_id.as_uuid())
+        .bind(sku.id.as_uuid())
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        backfill_product_links(&mut tx, tenant_id, product_id, sku.id).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(ProductSkuBinding {
+            tenant_id,
+            product_id,
+            sku_id: sku.id,
             created_at,
         })
     }
@@ -400,6 +566,87 @@ impl GoodsRepository for PgGoodsRepository {
             })
             .collect()
     }
+}
+
+async fn load_binding(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    product_id: ProductId,
+) -> Result<Option<ProductSkuBinding>, DomainError> {
+    let row = sqlx::query(
+        "SELECT sku_id,created_at FROM product_sku_bindings WHERE tenant_id=$1 AND product_id=$2",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(product_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    row.map(|row| {
+        Ok(ProductSkuBinding {
+            tenant_id,
+            product_id,
+            sku_id: read_uuid(&row, "sku_id")?.into(),
+            created_at: read_datetime(&row, "created_at")?,
+        })
+    })
+    .transpose()
+}
+
+async fn backfill_product_links(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    product_id: ProductId,
+    sku_id: SkuId,
+) -> Result<(), DomainError> {
+    sqlx::query(
+        "UPDATE product_aliases SET goods_id=s.goods_id FROM skus s WHERE product_aliases.tenant_id=$1 AND product_aliases.owner_id=$2 AND product_aliases.source='manual' AND s.tenant_id=$1 AND s.id=$3",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(product_id.as_uuid())
+    .bind(sku_id.as_uuid())
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    sqlx::query("UPDATE product_barcodes SET sku_id=$3 WHERE tenant_id=$1 AND product_id=$2")
+        .bind(tenant_id.as_uuid())
+        .bind(product_id.as_uuid())
+        .bind(sku_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    sqlx::query(
+        "UPDATE product_partner_links SET goods_id=s.goods_id FROM skus s WHERE product_partner_links.tenant_id=$1 AND product_partner_links.product_id=$2 AND s.tenant_id=$1 AND s.id=$3",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(product_id.as_uuid())
+    .bind(sku_id.as_uuid())
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    sqlx::query("UPDATE product_scale_codes SET sku_id=$3 WHERE tenant_id=$1 AND product_id=$2")
+        .bind(tenant_id.as_uuid())
+        .bind(product_id.as_uuid())
+        .bind(sku_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    sqlx::query("UPDATE price_strategies SET sku_id=$3 WHERE tenant_id=$1 AND product_id=$2")
+        .bind(tenant_id.as_uuid())
+        .bind(product_id.as_uuid())
+        .bind(sku_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    sqlx::query(
+        "UPDATE goods g SET image_url=linked.image_url FROM (SELECT p.image_url FROM product_sku_bindings b JOIN products p ON p.tenant_id=b.tenant_id AND p.id=b.product_id WHERE b.tenant_id=$1 AND b.sku_id=$3 AND p.image_url IS NOT NULL AND length(btrim(p.image_url)) BETWEEN 1 AND 4000000 ORDER BY b.created_at,b.product_id LIMIT 1) linked WHERE g.tenant_id=$1 AND g.id=(SELECT goods_id FROM skus WHERE tenant_id=$1 AND id=$3) AND (g.image_url IS NULL OR length(btrim(g.image_url))=0)",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(product_id.as_uuid())
+    .bind(sku_id.as_uuid())
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
 }
 
 fn map_goods(row: &PgRow) -> Result<Goods, DomainError> {

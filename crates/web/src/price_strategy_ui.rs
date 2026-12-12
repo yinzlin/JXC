@@ -262,7 +262,15 @@ fn StrategyPanel(
                         for s in strategies().iter() {
                             tr {
                                 td { "{s.product_name.clone().unwrap_or_default()}" }
-                                td { class: "muted", "{s.product_sku.clone().unwrap_or_default()}" }
+                                td {
+                                    class: "muted",
+                                    "{s.product_sku.clone().unwrap_or_default()}"
+                                    if let Some(sku_id) = &s.sku_id {
+                                        div { class: "muted", title: "{sku_id}", "新 SKU：{&sku_id[..8]}" }
+                                    } else {
+                                        div { class: "muted", "未绑定新 SKU" }
+                                    }
+                                }
                                 td { "{s.partner_name.clone().unwrap_or_else(|| \"全部\".into())}" }
                                 td { "{s.price}" }
                                 td { "{s.effective_from}" }

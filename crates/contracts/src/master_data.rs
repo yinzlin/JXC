@@ -188,6 +188,8 @@ pub struct AliasDto {
     pub id: Uuid,
     pub owner_kind: String,
     pub owner_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goods_id: Option<Uuid>,
     #[serde(default = "default_alias_type")]
     pub alias_type: String,
     pub name: String,
@@ -228,6 +230,8 @@ pub struct DisplayAliasRequest {
 pub struct ProductBarcodeDto {
     pub id: Uuid,
     pub product_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sku_id: Option<Uuid>,
     pub code_type: String,
     pub code_value: String,
     pub is_primary: bool,
@@ -369,6 +373,8 @@ pub struct UpdateScaleDeviceRequest {
 pub struct ProductScaleCodeDto {
     pub id: Uuid,
     pub product_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sku_id: Option<Uuid>,
     pub scale_device_id: Uuid,
     pub device_code: String,
     pub device_name: String,
@@ -408,6 +414,8 @@ pub struct ScaleBarcodeParseResultDto {
     pub plu: String,
     pub value_kind: String,
     pub value: Decimal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sku_id: Option<Uuid>,
     pub product: ProductDto,
 }
 
@@ -415,6 +423,8 @@ pub struct ScaleBarcodeParseResultDto {
 pub struct ProductPartnerLinkDto {
     pub id: Uuid,
     pub product_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goods_id: Option<Uuid>,
     pub partner_id: Option<Uuid>,
     pub partner_role: String,
     pub product_name: Option<String>,

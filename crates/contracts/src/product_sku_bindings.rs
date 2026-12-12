@@ -8,6 +8,11 @@ pub struct BindProductSkuRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnsureDefaultProductSkuRequest {
+    pub product_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProductSkuBindingDto {
     pub product_id: Uuid,
     pub sku_id: Uuid,

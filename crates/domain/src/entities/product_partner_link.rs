@@ -1,13 +1,17 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{DomainError, PartnerId, PartnerRole, ProductId, ProductPartnerLinkId, TenantId};
+use crate::{
+    DomainError, GoodsId, PartnerId, PartnerRole, ProductId, ProductPartnerLinkId, TenantId,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProductPartnerLink {
     pub id: ProductPartnerLinkId,
     pub tenant_id: TenantId,
     pub product_id: ProductId,
+    /// 旧商品已绑定物料时指向新物料；未绑定前为空，继续使用 product_id。
+    pub goods_id: Option<GoodsId>,
     /// 为空表示该别名对整个角色生效（不限具体往来单位）。
     pub partner_id: Option<PartnerId>,
     pub partner_role: PartnerRole,
@@ -34,6 +38,7 @@ impl ProductPartnerLink {
             id: ProductPartnerLinkId::new(),
             tenant_id,
             product_id,
+            goods_id: None,
             partner_id,
             partner_role,
             product_name,

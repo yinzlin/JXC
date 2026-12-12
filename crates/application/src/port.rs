@@ -608,3 +608,13 @@ pub fn naming_tables(kind: NameOwnerKind) -> &'static str {
         NameOwnerKind::Warehouse => "warehouse_aliases",
     }
 }
+
+/// 只有商品别名表关联 goods；其他所有者以 NULL 保持统一读取结构。
+/// `qualifier` 只能是调用方写死的表名或短别名，不接受终端用户输入。
+pub fn naming_goods_column(kind: NameOwnerKind, qualifier: &str) -> String {
+    match kind {
+        NameOwnerKind::Product if qualifier.is_empty() => "goods_id".into(),
+        NameOwnerKind::Product => format!("{qualifier}.goods_id"),
+        NameOwnerKind::Partner | NameOwnerKind::Warehouse => "NULL AS goods_id".into(),
+    }
+}

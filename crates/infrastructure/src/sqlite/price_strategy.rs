@@ -11,7 +11,7 @@ use crate::{
     },
 };
 
-const COLUMNS: &str = "id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at";
+const COLUMNS: &str = "id, tenant_id, kind, product_id, sku_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at";
 
 pub(super) fn map_strategy(row: &sqlx::sqlite::SqliteRow) -> Result<PriceStrategy, InfraError> {
     let kind_str = text(row, "kind")?;
@@ -29,6 +29,7 @@ pub(super) fn map_strategy(row: &sqlx::sqlite::SqliteRow) -> Result<PriceStrateg
         tenant_id: uuid(row, "tenant_id")?.into(),
         kind,
         product_id: uuid(row, "product_id")?.into(),
+        sku_id: optional_uuid(row, "sku_id")?.map(Into::into),
         partner_id: optional_uuid(row, "partner_id")?.map(Into::into),
         partner_role,
         price: decimal(row, "price")?,
@@ -55,7 +56,7 @@ impl SqlitePriceStrategyRepository {
 impl PriceStrategyRepository for SqlitePriceStrategyRepository {
     async fn create(&self, strategy: &PriceStrategy) -> Result<(), DomainError> {
         sqlx::query(
-            "INSERT INTO price_strategies (id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)"
+            "INSERT INTO price_strategies (id, tenant_id, kind, product_id, partner_id, partner_role, price, effective_from, effective_to, remark, active, created_at, updated_at, sku_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,(SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=?2 AND b.product_id=?4))"
         )
         .bind(strategy.id.to_string())
         .bind(strategy.tenant_id.to_string())

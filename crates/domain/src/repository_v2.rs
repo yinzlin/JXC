@@ -32,6 +32,7 @@ pub trait GoodsRepository: Send + Sync {
         tenant_id: TenantId,
         code: &str,
     ) -> Result<Option<Goods>, crate::DomainError>;
+    async fn list_goods(&self, tenant_id: TenantId) -> Result<Vec<Goods>, crate::DomainError>;
 
     async fn create_sku(&self, sku: &Sku) -> Result<(), crate::DomainError>;
     async fn update_sku(&self, sku: &Sku) -> Result<(), crate::DomainError>;
@@ -69,6 +70,14 @@ pub trait GoodsRepository: Send + Sync {
         &self,
         tenant_id: TenantId,
     ) -> Result<Vec<ProductSkuBinding>, crate::DomainError>;
+    /// 为旧商品事务化生成默认物料、rate=1 SKU 和基础单位并建立绑定。
+    /// 已存在绑定时直接返回原绑定；编码与现有物料/SKU 冲突时不得隐式合并。
+    async fn ensure_default_product_sku(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ProductSkuBinding, crate::DomainError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -67,6 +67,7 @@ struct ProductScaleCodeRow {
     tenant_id: Uuid,
     scale_device_id: Uuid,
     product_id: Uuid,
+    sku_id: Option<Uuid>,
     plu: String,
     active: bool,
     created_at: DateTime<Utc>,
@@ -80,6 +81,7 @@ impl From<ProductScaleCodeRow> for ProductScaleCode {
             tenant_id: row.tenant_id.into(),
             scale_device_id: row.scale_device_id.into(),
             product_id: row.product_id.into(),
+            sku_id: row.sku_id.map(Into::into),
             plu: row.plu,
             active: row.active,
             created_at: row.created_at,
@@ -100,7 +102,7 @@ impl PgScaleStore {
 
 const DEVICE_COLUMNS: &str = "id, tenant_id, warehouse_id, code, name, barcode_prefix, plu_length, value_kind, value_digits, value_decimal_places, check_digit, active, created_at, updated_at";
 const SCALE_CODE_COLUMNS: &str =
-    "id, tenant_id, scale_device_id, product_id, plu, active, created_at, updated_at";
+    "id, tenant_id, scale_device_id, product_id, sku_id, plu, active, created_at, updated_at";
 
 async fn load_device(
     tx: &mut sqlx::PgConnection,
@@ -387,7 +389,7 @@ impl ScaleWritePort for PgScaleStore {
             return Ok(existing);
         }
         sqlx::query(
-            "INSERT INTO product_scale_codes (id, tenant_id, scale_device_id, product_id, plu, active, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            "INSERT INTO product_scale_codes (id, tenant_id, scale_device_id, product_id, plu, active, created_at, updated_at, sku_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,(SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=$2 AND b.product_id=$4))",
         )
         .bind(code.id.as_uuid())
         .bind(code.tenant_id.as_uuid())
@@ -400,8 +402,11 @@ impl ScaleWritePort for PgScaleStore {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        let saved = load_scale_code(&mut *tx, code.tenant_id, code.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("电子秤 PLU 写入后无法读取"))?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(code.clone())
+        Ok(saved)
     }
 
     async fn update_product_scale_code(

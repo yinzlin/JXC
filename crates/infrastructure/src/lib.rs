@@ -115,11 +115,11 @@ pub use sku::PgSkuGenerator;
 pub use sku::SqliteSkuGenerator;
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
-    SqliteAdminBootstrap, SqliteCatalogWriter, SqliteDatabase, SqliteFoundationWriter,
-    SqliteInventoryWriter, SqliteMasterDataWriter, SqliteMigrator, SqliteOpeningRepository,
-    SqliteOpeningWriter, SqliteOutboxRepository, SqlitePriceStrategyRepository,
-    SqlitePriceStrategyWriter, SqlitePurchaseOrderWriter, SqliteRepositories,
-    SqliteSalesOrderWriter,
+    SqliteAdminBootstrap, SqliteCatalogRepository, SqliteCatalogWriter, SqliteDatabase,
+    SqliteFoundationWriter, SqliteInventoryWriter, SqliteMasterDataWriter, SqliteMigrator,
+    SqliteOpeningRepository, SqliteOpeningWriter, SqliteOutboxRepository,
+    SqlitePriceStrategyRepository, SqlitePriceStrategyWriter, SqlitePurchaseOrderWriter,
+    SqliteRepositories, SqliteSalesOrderWriter,
 };
 #[cfg(feature = "postgres")]
 pub use stock_bill_pg::PgStockBillRepository;

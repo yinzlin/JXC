@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use jxc_contracts::{
-    BindProductSkuRequest, CreateGoodsRequest, CreateSkuRequest, CreateUnitRequest, GoodsDto,
-    GoodsFlagsDto, ProductSkuBindingDto, SkuDto, UnitDto,
+    BindProductSkuRequest, CreateGoodsRequest, CreateSkuRequest, CreateUnitRequest,
+    EnsureDefaultProductSkuRequest, GoodsDto, GoodsFlagsDto, ProductSkuBindingDto, SkuDto, UnitDto,
 };
 use jxc_domain::{GoodsRepository, UnitRepository, *};
 
@@ -99,6 +99,21 @@ impl GoodsService {
             .collect())
     }
 
+    pub async fn list_goods(&self, actor: ActorContext) -> Result<Vec<GoodsDto>, AppError> {
+        Ok(self
+            .goods
+            .list_goods(actor.tenant_id)
+            .await?
+            .iter()
+            .map(|goods| {
+                let mut dto = goods_dto(goods);
+                // 列表不返回可能为数 MB 的 data URL；详情接口保留图片。
+                dto.image_url = None;
+                dto
+            })
+            .collect())
+    }
+
     pub async fn create_unit(
         &self,
         actor: ActorContext,
@@ -144,6 +159,23 @@ impl GoodsService {
         Ok(binding_dto(binding))
     }
 
+    pub async fn ensure_default_product_sku(
+        &self,
+        actor: ActorContext,
+        request: EnsureDefaultProductSkuRequest,
+    ) -> Result<ProductSkuBindingDto, AppError> {
+        require_master_data_write(actor.role)?;
+        let binding = self
+            .goods
+            .ensure_default_product_sku(
+                actor.tenant_id,
+                request.product_id.into(),
+                chrono::Utc::now(),
+            )
+            .await?;
+        Ok(binding_dto(binding))
+    }
+
     pub async fn list_product_sku_bindings(
         &self,
         actor: ActorContext,
@@ -172,6 +204,7 @@ fn goods_dto(goods: &Goods) -> GoodsDto {
         goods_code: goods.goods_code.clone(),
         name: goods.name.clone(),
         spec_base: goods.spec_base.clone(),
+        image_url: goods.image_url.clone(),
         base_unit_id: goods.base_unit_id.map(|id| id.as_uuid()),
         base_unit_name: goods.base_unit_name.clone(),
         category_id: goods.category_id.map(|id| id.as_uuid()),

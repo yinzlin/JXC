@@ -1,7 +1,8 @@
 use async_trait::async_trait;
-use sqlx::{AssertSqlSafe, QueryBuilder, Row, Sqlite, SqlitePool};
+use sqlx::{AssertSqlSafe, Column, QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
+use jxc_application::naming_goods_column;
 use jxc_domain::*;
 
 use crate::{
@@ -80,6 +81,7 @@ pub(crate) fn map_barcode(row: &sqlx::sqlite::SqliteRow) -> Result<ProductBarcod
         id: uuid(row, "id")?.into(),
         tenant_id: uuid(row, "tenant_id")?.into(),
         product_id: uuid(row, "product_id")?.into(),
+        sku_id: optional_uuid(row, "sku_id")?.map(Into::into),
         code_type,
         code_value: text(row, "code_value")?,
         is_primary: boolean(row, "is_primary")?,
@@ -100,6 +102,15 @@ pub(crate) fn map_alias(
         tenant_id: uuid(row, "tenant_id")?.into(),
         owner_kind: kind,
         owner_id: uuid(row, "owner_id")?,
+        goods_id: if row
+            .columns()
+            .iter()
+            .any(|column| column.name() == "goods_id")
+        {
+            optional_uuid(row, "goods_id")?.map(Into::into)
+        } else {
+            None
+        },
         alias_type: parse_alias_type(&text(row, "alias_type")?)?,
         name: text(row, "name")?,
         sort_order: integer(row, "sort_order")?
@@ -115,11 +126,12 @@ pub(crate) fn map_alias(
     })
 }
 
-fn map_link(row: &sqlx::sqlite::SqliteRow) -> Result<ProductPartnerLink, InfraError> {
+pub(crate) fn map_link(row: &sqlx::sqlite::SqliteRow) -> Result<ProductPartnerLink, InfraError> {
     Ok(ProductPartnerLink {
         id: uuid(row, "id")?.into(),
         tenant_id: uuid(row, "tenant_id")?.into(),
         product_id: uuid(row, "product_id")?.into(),
+        goods_id: optional_uuid(row, "goods_id")?.map(Into::into),
         partner_id: optional_uuid(row, "partner_id")?.map(Into::into),
         partner_role: parse_partner_role(&text(row, "partner_role")?)?,
         product_name: optional_text(row, "product_name")?,
@@ -303,7 +315,7 @@ impl CatalogRepository for SqliteCatalogRepository {
         product_id: ProductId,
     ) -> Result<Vec<ProductBarcode>, DomainError> {
         let rows = sqlx::query(
-            "SELECT id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=?1 AND product_id=?2 ORDER BY is_primary DESC, created_at, id",
+            "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=?1 AND product_id=?2 ORDER BY is_primary DESC, created_at, id",
         )
         .bind(tenant_id.to_string())
         .bind(product_id.to_string())
@@ -321,7 +333,7 @@ impl CatalogRepository for SqliteCatalogRepository {
         id: ProductBarcodeId,
     ) -> Result<Option<ProductBarcode>, DomainError> {
         let row = sqlx::query(
-            "SELECT id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=?1 AND id=?2",
+            "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=?1 AND id=?2",
         )
         .bind(tenant_id.to_string())
         .bind(id.to_string())
@@ -339,7 +351,7 @@ impl CatalogRepository for SqliteCatalogRepository {
         code_value: &str,
     ) -> Result<Option<ProductBarcode>, DomainError> {
         let row = sqlx::query(
-            "SELECT id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=?1 AND code_value=?2 AND active=1 AND (valid_from IS NULL OR valid_from <= DATE('now')) AND (valid_to IS NULL OR valid_to >= DATE('now'))",
+            "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=?1 AND code_value=?2 AND active=1 AND (valid_from IS NULL OR valid_from <= DATE('now')) AND (valid_to IS NULL OR valid_to >= DATE('now'))",
         )
         .bind(tenant_id.to_string())
         .bind(code_value)
@@ -357,7 +369,7 @@ impl CatalogRepository for SqliteCatalogRepository {
         code_value: &str,
     ) -> Result<Option<ProductBarcode>, DomainError> {
         let row = sqlx::query(
-            "SELECT id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=?1 AND code_value=?2",
+            "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=?1 AND code_value=?2",
         )
         .bind(tenant_id.to_string())
         .bind(code_value)
@@ -374,7 +386,7 @@ impl CatalogRepository for SqliteCatalogRepository {
         tenant_id: TenantId,
     ) -> Result<Vec<(ProductBarcode, String)>, DomainError> {
         let rows = sqlx::query(
-            "SELECT pb.id, pb.tenant_id, pb.product_id, pb.code_type, pb.code_value, pb.is_primary, pb.active, pb.valid_from, pb.valid_to, pb.created_at, pb.updated_at, p.sku FROM product_barcodes pb JOIN products p ON p.id = pb.product_id WHERE pb.tenant_id=?1 ORDER BY p.sku, pb.is_primary DESC, pb.code_type, pb.code_value",
+            "SELECT pb.id, pb.tenant_id, pb.product_id, pb.sku_id, pb.code_type, pb.code_value, pb.is_primary, pb.active, pb.valid_from, pb.valid_to, pb.created_at, pb.updated_at, p.sku FROM product_barcodes pb JOIN products p ON p.id = pb.product_id WHERE pb.tenant_id=?1 ORDER BY p.sku, pb.is_primary DESC, pb.code_type, pb.code_value",
         )
         .bind(tenant_id.to_string())
         .fetch_all(&self.pool)
@@ -396,8 +408,9 @@ impl CatalogRepository for SqliteCatalogRepository {
             NameOwnerKind::Warehouse,
         ] {
             let table = naming_tables(kind);
+            let goods_column = naming_goods_column(kind, "");
             let row = sqlx::query(AssertSqlSafe(format!(
-                "SELECT id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=?1 AND id=?2"
+                "SELECT id, tenant_id, owner_id, {goods_column}, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=?1 AND id=?2"
             )))
             .bind(tenant_id.to_string())
             .bind(id.to_string())
@@ -419,8 +432,9 @@ impl CatalogRepository for SqliteCatalogRepository {
         sort_order: i32,
     ) -> Result<Option<Alias>, DomainError> {
         let table = naming_tables(owner_kind);
+        let goods_column = naming_goods_column(owner_kind, "");
         let row = sqlx::query(AssertSqlSafe(format!(
-            "SELECT id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=?1 AND owner_id=?2 AND alias_type='name' AND sort_order=?3"
+            "SELECT id, tenant_id, owner_id, {goods_column}, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=?1 AND owner_id=?2 AND alias_type='name' AND sort_order=?3"
         )))
         .bind(tenant_id.to_string())
         .bind(owner_id.to_string())
@@ -440,8 +454,9 @@ impl CatalogRepository for SqliteCatalogRepository {
         owner_id: Uuid,
     ) -> Result<Option<Alias>, DomainError> {
         let table = naming_tables(owner_kind);
+        let goods_column = naming_goods_column(owner_kind, "a");
         let row = sqlx::query(AssertSqlSafe(format!(
-            "SELECT a.id, a.tenant_id, a.owner_id, a.alias_type, a.name, a.sort_order, a.source, a.active, a.historical_changed_at, a.changed_by, a.reason, a.created_at, a.updated_at FROM name_display_preferences p JOIN {table} a ON a.tenant_id=p.tenant_id AND a.id=p.alias_id WHERE p.tenant_id=?1 AND p.owner_kind=?2 AND p.owner_id=?3 AND a.owner_id=?3 AND a.active AND a.alias_type='name'"
+            "SELECT a.id, a.tenant_id, a.owner_id, {goods_column}, a.alias_type, a.name, a.sort_order, a.source, a.active, a.historical_changed_at, a.changed_by, a.reason, a.created_at, a.updated_at FROM name_display_preferences p JOIN {table} a ON a.tenant_id=p.tenant_id AND a.id=p.alias_id WHERE p.tenant_id=?1 AND p.owner_kind=?2 AND p.owner_id=?3 AND a.owner_id=?3 AND a.active AND a.alias_type='name'"
         )))
         .bind(tenant_id.to_string())
         .bind(owner_kind.as_str())
@@ -462,6 +477,7 @@ impl CatalogRepository for SqliteCatalogRepository {
         pagination: Pagination,
     ) -> Result<Page<Alias>, DomainError> {
         let table = naming_tables(owner_kind);
+        let goods_column = naming_goods_column(owner_kind, "");
         let total: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {table} WHERE tenant_id=?1 AND owner_id=?2"
         )))
@@ -470,7 +486,7 @@ impl CatalogRepository for SqliteCatalogRepository {
         .fetch_one(&self.pool)
         .await
         .map_err(database_to_domain)?;
-        let rows = sqlx::query(AssertSqlSafe(format!("SELECT id, tenant_id, owner_id, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=?1 AND owner_id=?2 ORDER BY alias_type, sort_order, id LIMIT ?3 OFFSET ?4")))
+        let rows = sqlx::query(AssertSqlSafe(format!("SELECT id, tenant_id, owner_id, {goods_column}, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=?1 AND owner_id=?2 ORDER BY alias_type, sort_order, id LIMIT ?3 OFFSET ?4")))
             .bind(tenant_id.to_string()).bind(owner_id.to_string()).bind(pagination.limit).bind(pagination.offset).fetch_all(&self.pool).await.map_err(database_to_domain)?;
         let items = rows
             .iter()
@@ -485,7 +501,7 @@ impl CatalogRepository for SqliteCatalogRepository {
         tenant_id: TenantId,
         id: ProductPartnerLinkId,
     ) -> Result<Option<ProductPartnerLink>, DomainError> {
-        let row = sqlx::query("SELECT id, tenant_id, product_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=?1 AND id=?2")
+        let row = sqlx::query("SELECT id, tenant_id, product_id, goods_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=?1 AND id=?2")
             .bind(tenant_id.to_string())
             .bind(id.to_string())
             .fetch_optional(&self.pool)
@@ -510,7 +526,8 @@ impl CatalogRepository for SqliteCatalogRepository {
         );
         count.push_bind(tenant_id.to_string());
         if let Some(id) = product_id {
-            count.push(" AND product_id=").push_bind(id.to_string());
+            count.push(" AND (product_id=").push_bind(id.to_string());
+            count.push(" OR (goods_id IS NOT NULL AND goods_id=(SELECT s.goods_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=product_partner_links.tenant_id AND b.product_id=").push_bind(id.to_string()).push(")))");
         }
         if let Some(id) = partner_id {
             count.push(" AND partner_id=").push_bind(id.to_string());
@@ -524,11 +541,12 @@ impl CatalogRepository for SqliteCatalogRepository {
             .await
             .map_err(database_to_domain)?;
         let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT id, tenant_id, product_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=",
+            "SELECT id, tenant_id, product_id, goods_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=",
         );
         query.push_bind(tenant_id.to_string());
         if let Some(id) = product_id {
-            query.push(" AND product_id=").push_bind(id.to_string());
+            query.push(" AND (product_id=").push_bind(id.to_string());
+            query.push(" OR (goods_id IS NOT NULL AND goods_id=(SELECT s.goods_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=product_partner_links.tenant_id AND b.product_id=").push_bind(id.to_string()).push(")))");
         }
         if let Some(id) = partner_id {
             query.push(" AND partner_id=").push_bind(id.to_string());
@@ -561,7 +579,7 @@ impl CatalogRepository for SqliteCatalogRepository {
         partner_id: PartnerId,
         role: PartnerRole,
     ) -> Result<Option<ProductPartnerLink>, DomainError> {
-        let row = sqlx::query("SELECT id, tenant_id, product_id, partner_id, partner_role, product_name, product_code, active, created_at, updated_at FROM product_partner_links WHERE tenant_id=?1 AND product_id=?2 AND partner_role=?4 AND active=1 AND (partner_id=?3 OR partner_id IS NULL) ORDER BY CASE WHEN partner_id IS NULL THEN 1 ELSE 0 END, created_at ASC LIMIT 1")
+        let row = sqlx::query("SELECT l.id, l.tenant_id, l.product_id, l.goods_id, l.partner_id, l.partner_role, l.product_name, l.product_code, l.active, l.created_at, l.updated_at FROM product_partner_links l WHERE l.tenant_id=?1 AND l.partner_role=?4 AND l.active=1 AND (l.partner_id=?3 OR l.partner_id IS NULL) AND (l.product_id=?2 OR (l.goods_id IS NOT NULL AND l.goods_id=(SELECT s.goods_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=?1 AND b.product_id=?2))) ORDER BY CASE WHEN l.product_id=?2 THEN 0 ELSE 1 END, CASE WHEN l.partner_id IS NULL THEN 1 ELSE 0 END, l.created_at ASC LIMIT 1")
             .bind(tenant_id.to_string()).bind(product_id.to_string()).bind(partner_id.to_string()).bind(role.as_str()).fetch_optional(&self.pool).await.map_err(database_to_domain)?;
         row.as_ref()
             .map(map_link)

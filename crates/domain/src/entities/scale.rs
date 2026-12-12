@@ -134,9 +134,7 @@ impl ScaleDevice {
             return Err(DomainError::validation("电子秤设备已停用"));
         }
         let raw: String = barcode.chars().filter(|ch| !ch.is_whitespace()).collect();
-        if raw.len() != self.rule.total_length()
-            || !raw.chars().all(|ch| ch.is_ascii_digit())
-        {
+        if raw.len() != self.rule.total_length() || !raw.chars().all(|ch| ch.is_ascii_digit()) {
             return Err(DomainError::validation(format!(
                 "条码长度或格式不正确，预期 {} 位数字",
                 self.rule.total_length()
@@ -177,6 +175,8 @@ pub struct ProductScaleCode {
     pub tenant_id: TenantId,
     pub scale_device_id: ScaleDeviceId,
     pub product_id: ProductId,
+    /// 旧商品已绑定默认 SKU 时指向新 SKU；未绑定前为空，继续使用 product_id。
+    pub sku_id: Option<crate::SkuId>,
     pub plu: String,
     pub active: bool,
     pub created_at: DateTime<Utc>,
@@ -196,6 +196,7 @@ impl ProductScaleCode {
             tenant_id,
             scale_device_id,
             product_id,
+            sku_id: None,
             plu: normalize_plu(&plu)?,
             active: true,
             created_at: now,
@@ -219,7 +220,9 @@ fn normalize_device_code(value: &str) -> Result<String, DomainError> {
         .collect();
     if code.is_empty()
         || code.len() > 32
-        || !code.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        || !code
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
     {
         return Err(DomainError::validation(
             "设备编码必须是 1-32 位字母、数字、- 或 _",
@@ -231,16 +234,15 @@ fn normalize_device_code(value: &str) -> Result<String, DomainError> {
 fn normalize_device_name(value: &str) -> Result<String, DomainError> {
     let name = value.trim();
     if name.is_empty() || name.chars().count() > 64 {
-        return Err(DomainError::validation("设备名称不能为空且不超过 64 个字符"));
+        return Err(DomainError::validation(
+            "设备名称不能为空且不超过 64 个字符",
+        ));
     }
     Ok(name.into())
 }
 
 fn normalize_plu(value: &str) -> Result<String, DomainError> {
-    let plu: String = value
-        .chars()
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
+    let plu: String = value.chars().filter(|ch| !ch.is_whitespace()).collect();
     if plu.is_empty() || plu.len() > 8 || !plu.chars().all(|ch| ch.is_ascii_digit()) {
         return Err(DomainError::validation("PLU 必须是 1-8 位数字"));
     }

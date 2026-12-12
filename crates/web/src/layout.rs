@@ -18,6 +18,7 @@ use crate::{
     opening_ui::OpeningPage,
     orders::OrdersPage,
     price_strategy_ui::PriceStrategyPage,
+    product_links_ui::ProductLinksPage,
     stock_bills_ui::StockBillsPage,
 };
 
@@ -450,6 +451,9 @@ pub fn AppShell(
                                 catalog_revision, on_filter_change: move |value| update_category_filter(category_filters, value),
                                 on_catalog_saved: move |_| bump_revision(catalog_revision), on_notice,
                             }
+                        },
+                        Page::ProductLinks => rsx! {
+                            ProductLinksPage { key: "{page:?}", user: user.clone(), on_notice }
                         },
                         Page::PriceStrategies => rsx! {
                             PriceStrategyPage { key: "{page:?}", user: user.clone(), on_notice }
@@ -940,6 +944,12 @@ fn navigation_groups(user: &CurrentUser) -> Vec<NavGroup> {
                 },
                 NavItem {
                     group_id: "master-data",
+                    page: Page::ProductLinks,
+                    label: "商品关联",
+                    icon: "⇄",
+                },
+                NavItem {
+                    group_id: "master-data",
                     page: Page::PriceStrategies,
                     label: "价格策略",
                     icon: "¥",
@@ -1156,6 +1166,7 @@ mod tests {
                 Page::Products,
                 Page::Warehouses,
                 Page::Partners,
+                Page::ProductLinks,
                 Page::PriceStrategies,
                 Page::Opening,
             ]

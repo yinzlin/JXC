@@ -91,7 +91,7 @@ impl Goods {
             tenant_id,
             goods_code: normalize_code(goods_code, "物料编码", 64)?,
             name: normalize_name(name, "物料名称", 200)?,
-            spec_base: normalize_optional(spec_base, "基本规格", 500)?,
+            spec_base: normalize_optional(spec_base, "基本规格", 1000)?,
             base_unit_name: normalize_name(base_unit_name, "基准单位", 20)?,
             category_id,
             flags,
@@ -104,7 +104,7 @@ impl Goods {
     pub fn validate(&self) -> Result<(), DomainError> {
         normalize_code(&self.goods_code, "物料编码", 64)?;
         normalize_name(&self.name, "物料名称", 200)?;
-        normalize_optional(self.spec_base.clone(), "基本规格", 500)?;
+        normalize_optional(self.spec_base.clone(), "基本规格", 1000)?;
         normalize_name(&self.base_unit_name, "基准单位", 20)?;
         if self.flags.has_expire && !self.flags.has_batch {
             return Err(DomainError::validation("启用效期管理前必须启用批次管理"));

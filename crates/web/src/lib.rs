@@ -10,6 +10,7 @@ mod notifications;
 mod opening_ui;
 mod orders;
 mod price_strategy_ui;
+mod product_links_ui;
 mod settings_ui;
 mod stock_bills_ui;
 
