@@ -43,6 +43,13 @@ async fn fixture() -> (sqlx::SqlitePool, TenantId, UnitId) {
     (pool, tenant, unit_id)
 }
 
+fn parse_test_id<T: std::str::FromStr>(value: &str) -> T
+where
+    T::Err: std::fmt::Debug,
+{
+    value.parse().unwrap()
+}
+
 fn goods(tenant: TenantId, unit_id: UnitId) -> Goods {
     let mut goods = Goods::new(
         tenant,
@@ -571,6 +578,360 @@ async fn open_legacy_purchase_and_sales_orders_block_only_bound_sku() {
         .unwrap();
     assert!(!after_close.blocked());
     assert!(after_close.bound_product_ids.is_empty() == false);
+}
+
+#[tokio::test]
+async fn goods_merge_preview_execute_replay_and_history_preservation() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let actor: String =
+        sqlx::query_scalar("SELECT id FROM users WHERE tenant_id=?1 AND username='admin'")
+            .bind(tenant.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let actor = parse_test_id::<UserId>(&actor);
+    let mut source = goods(tenant, unit_id);
+    source.goods_code = "G-MERGE-SRC".into();
+    let mut target = goods(tenant, unit_id);
+    target.goods_code = "G-MERGE-DST".into();
+    target.name = "目标物料".into();
+    repository.create_goods(&source).await.unwrap();
+    repository.create_goods(&target).await.unwrap();
+    let source_sku = Sku::new(
+        tenant,
+        source.id,
+        "SKU-MERGE-SRC",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        Some("30枚/箱".into()),
+        Some("6900000000018".into()),
+    )
+    .unwrap();
+    let other_sku = Sku::new(
+        tenant,
+        target.id,
+        "SKU-MERGE-DST",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    repository.create_sku(&source_sku).await.unwrap();
+    repository.create_sku(&other_sku).await.unwrap();
+
+    let mapping = ExternalMapping::new(
+        tenant,
+        ExternalEntityType::Goods,
+        "shopify",
+        "SRC-EXTERNAL-1",
+        source.id.to_string().parse().unwrap(),
+        MappingMatchType::Manual,
+        10_000,
+    )
+    .unwrap();
+    let mapping_repo = jxc_infrastructure::SqliteExternalMappingRepository::new(pool.clone());
+    mapping_repo
+        .bind(&mapping, "mapping-before-goods-merge")
+        .await
+        .unwrap();
+
+    let warehouse = WarehouseId::new();
+    sqlx::query(
+        "INSERT INTO warehouses (id,tenant_id,code,name) VALUES (?1,?2,'W-MERGE','合并测试仓')",
+    )
+    .bind(warehouse.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let bill_id = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO stock_bills (id,tenant_id,bill_type,bill_no,bill_date,warehouse_id,status,created_at,updated_at) \
+         VALUES (?1,?2,'other_out','BILL-MERGE-HISTORY',?3,?4,'approved',?3,?3)",
+    )
+    .bind(&bill_id)
+    .bind(tenant.to_string())
+    .bind(&now)
+    .bind(warehouse.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let detail_id = uuid::Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO stock_bill_details (id,tenant_id,bill_id,line_no,sku_id,qty,executed_qty) \
+         VALUES (?1,?2,?3,1,?4,10000,10000)",
+    )
+    .bind(&detail_id)
+    .bind(tenant.to_string())
+    .bind(&bill_id)
+    .bind(source_sku.id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO stocks (id,tenant_id,warehouse_id,sku_id,batch_no,qty,reserved_qty,avg_cost,total_amount,version,created_at,updated_at) \
+         VALUES (?1,?2,?3,?4,'',25000,0,1000000,250000,1,?5,?5)",
+    )
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(tenant.to_string())
+    .bind(warehouse.to_string())
+    .bind(source_sku.id.to_string())
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let preview = repository
+        .goods_merge_impact(tenant, source.id, target.id)
+        .await
+        .unwrap();
+    assert!(preview.allowed(), "{:?}", preview.blockers());
+    assert_eq!(preview.source_sku_count, 1);
+    assert_eq!(preview.stock_row_count, 1);
+    assert_eq!(preview.stock_warehouse_count, 1);
+    assert_eq!(preview.external_mapping_count, 1);
+
+    let first = repository
+        .merge_goods(
+            tenant,
+            source.id,
+            target.id,
+            actor,
+            "goods-merge-idempotent-0001",
+        )
+        .await
+        .unwrap();
+    assert!(!first.replayed);
+    assert_eq!(first.value.moved_sku_count, 1);
+    assert_eq!(first.value.moved_external_mapping_count, 1);
+    assert!(!first.value.source.active);
+    assert_eq!(first.value.source.merged_to_goods_id, Some(target.id));
+    assert_eq!(
+        repository
+            .find_sku(tenant, source_sku.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .goods_id,
+        target.id
+    );
+    let rejected_new_sku = Sku::new(
+        tenant,
+        source.id,
+        "SKU-UNDER-MERGED-SOURCE",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        repository.create_sku(&rejected_new_sku).await.is_err(),
+        "数据库必须拒绝向已合并源物料新增 SKU"
+    );
+    let history_sku: String =
+        sqlx::query_scalar("SELECT sku_id FROM stock_bill_details WHERE tenant_id=?1 AND id=?2")
+            .bind(tenant.to_string())
+            .bind(&detail_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(history_sku, source_sku.id.to_string());
+    let mapped_target: String = sqlx::query_scalar(
+        "SELECT target_id FROM external_entity_mapping WHERE tenant_id=?1 AND id=?2",
+    )
+    .bind(tenant.to_string())
+    .bind(mapping.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(mapped_target, target.id.to_string());
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE tenant_id=?1 AND action='goods.merged' AND object_id=?2",
+    )
+    .bind(tenant.to_string())
+    .bind(source.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1);
+
+    let replay = repository
+        .merge_goods(
+            tenant,
+            source.id,
+            target.id,
+            actor,
+            "goods-merge-idempotent-0001",
+        )
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert!(replay.response_json.is_some());
+    let audit_after_replay: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE tenant_id=?1 AND action='goods.merged'",
+    )
+    .bind(tenant.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_after_replay, 1);
+    let repeat_new_key = repository
+        .merge_goods(
+            tenant,
+            source.id,
+            target.id,
+            actor,
+            "goods-merge-idempotent-0002",
+        )
+        .await;
+    assert!(matches!(
+        repeat_new_key,
+        Err(DomainError::Conflict(_) | DomainError::Validation(_))
+    ));
+}
+
+#[tokio::test]
+async fn goods_merge_blocks_open_bills_and_incompatible_base_units() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let mut source = goods(tenant, unit_id);
+    source.goods_code = "G-MERGE-BLOCK".into();
+    let box_unit = UnitId::new();
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES (?1,?2,'BOX','箱')")
+        .bind(box_unit.to_string())
+        .bind(tenant.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut target = goods(tenant, box_unit);
+    target.goods_code = "G-MERGE-UNIT".into();
+    target.base_unit_name = "箱".into();
+    repository.create_goods(&source).await.unwrap();
+    repository.create_goods(&target).await.unwrap();
+    let sku = Sku::new(
+        tenant,
+        source.id,
+        "SKU-MERGE-BLOCK",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    repository.create_sku(&sku).await.unwrap();
+    let preview = repository
+        .goods_merge_impact(tenant, source.id, target.id)
+        .await
+        .unwrap();
+    assert!(!preview.base_unit_compatible);
+    assert!(!preview.allowed());
+    let error = repository
+        .merge_goods(
+            tenant,
+            source.id,
+            target.id,
+            UserId::new(),
+            "goods-merge-unit-block-0001",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DomainError::Conflict(_)));
+    assert_eq!(
+        repository
+            .find_sku(tenant, sku.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .goods_id,
+        source.id
+    );
+}
+
+#[tokio::test]
+async fn sku_scan_distinguishes_unique_ambiguous_and_unbound_legacy_products() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let mut first = goods(tenant, unit_id);
+    first.goods_code = "G-SCAN-1".into();
+    let mut second = goods(tenant, unit_id);
+    second.goods_code = "G-SCAN-2".into();
+    repository.create_goods(&first).await.unwrap();
+    repository.create_goods(&second).await.unwrap();
+    let first_sku = Sku::new(
+        tenant,
+        first.id,
+        "SKU-SCAN-1",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        Some("6900000000025".into()),
+    )
+    .unwrap();
+    let second_sku = Sku::new(
+        tenant,
+        second.id,
+        "SKU-SCAN-2",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        Some("6900000000032".into()),
+    )
+    .unwrap();
+    repository.create_sku(&first_sku).await.unwrap();
+    repository.create_sku(&second_sku).await.unwrap();
+
+    let unique = repository.scan_sku(tenant, "6900000000025").await.unwrap();
+    assert_eq!(unique.matches.len(), 1);
+    assert_eq!(unique.matches[0].sku.id, first_sku.id);
+    assert!(unique.unbound_products.is_empty());
+    let by_code = repository.scan_sku(tenant, "SKU-SCAN-2").await.unwrap();
+    assert_eq!(by_code.matches[0].sku.id, second_sku.id);
+
+    sqlx::query("UPDATE skus SET barcode='SHARED-CODE' WHERE tenant_id=?1 AND (id=?2 OR id=?3)")
+        .bind(tenant.to_string())
+        .bind(first_sku.id.to_string())
+        .bind(second_sku.id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ambiguous = repository.scan_sku(tenant, "SHARED-CODE").await.unwrap();
+    assert_eq!(ambiguous.matches.len(), 2);
+
+    let writer = jxc_infrastructure::SqliteMasterDataWriter::new(pool.clone());
+    let product = Product::new(
+        tenant,
+        "OLD-UNBOUND-SCAN".into(),
+        "未绑定扫码商品".into(),
+        None,
+        "枚".into(),
+    )
+    .unwrap();
+    writer
+        .create_product(&product, "scan-unbound-product-create")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO product_barcodes (id,tenant_id,product_id,code_type,code_value,active,created_at,updated_at,sku_id) \
+         VALUES (?1,?2,?3,'supplier','OLD-UNBOUND-CODE',1,?4,?4,NULL)",
+    )
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(tenant.to_string())
+    .bind(product.id.to_string())
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unbound = repository
+        .scan_sku(tenant, "OLD-UNBOUND-CODE")
+        .await
+        .unwrap();
+    assert!(unbound.matches.is_empty());
+    assert_eq!(unbound.unbound_products.len(), 1);
+    assert_eq!(unbound.unbound_products[0].0, product.id);
 }
 
 #[tokio::test]

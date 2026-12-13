@@ -36,8 +36,34 @@ struct DeactivationTarget {
     active: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GoodsWorkspaceTab {
+    Catalog,
+    Scan,
+    ExternalMappings,
+}
+
 #[component]
 pub fn GoodsPage(user: CurrentUser, on_notice: EventHandler<String>) -> Element {
+    let mut tab = use_signal(|| GoodsWorkspaceTab::Catalog);
+    rsx! {
+        div { class: "goods-workspace",
+            div { class: "tabs",
+                button { class: if tab() == GoodsWorkspaceTab::Catalog { "active" } else { "" }, onclick: move |_| tab.set(GoodsWorkspaceTab::Catalog), "物料目录" }
+                button { class: if tab() == GoodsWorkspaceTab::Scan { "active" } else { "" }, onclick: move |_| tab.set(GoodsWorkspaceTab::Scan), "扫码解析" }
+                button { class: if tab() == GoodsWorkspaceTab::ExternalMappings { "active" } else { "" }, onclick: move |_| tab.set(GoodsWorkspaceTab::ExternalMappings), "外部编码" }
+            }
+            match tab() {
+                GoodsWorkspaceTab::Catalog => rsx! { GoodsCatalog { user, on_notice } },
+                GoodsWorkspaceTab::Scan => rsx! { crate::goods_tools_ui::ScanPanel { user } },
+                GoodsWorkspaceTab::ExternalMappings => rsx! { crate::goods_tools_ui::ExternalMappingsPanel { user, on_notice } },
+            }
+        }
+    }
+}
+
+#[component]
+fn GoodsCatalog(user: CurrentUser, on_notice: EventHandler<String>) -> Element {
     let can_write =
         user.can_manage_purchase() || user.can_manage_sales() || user.can_manage_inventory();
     let mut keyword = use_signal(String::new);
@@ -54,6 +80,7 @@ pub fn GoodsPage(user: CurrentUser, on_notice: EventHandler<String>) -> Element 
     let mut editor = use_signal(|| None::<EditorTarget>);
     let mut sku_editor = use_signal(|| None::<SkuEditorTarget>);
     let mut deactivation = use_signal(|| None::<DeactivationTarget>);
+    let mut merge_source = use_signal(|| None::<GoodsDto>);
 
     use_effect(move || {
         let _ = revision();
@@ -179,6 +206,7 @@ pub fn GoodsPage(user: CurrentUser, on_notice: EventHandler<String>) -> Element 
                                 sku_editor.set(Some(SkuEditorTarget { goods_id, sku: None }));
                             },
                             on_deactivate: move |target| deactivation.set(Some(target)),
+                            on_merge: move |value| merge_source.set(Some(value)),
                         }
                     }
                 }
@@ -217,6 +245,19 @@ pub fn GoodsPage(user: CurrentUser, on_notice: EventHandler<String>) -> Element 
             }
         }
 
+        if let Some(source) = merge_source() {
+            MergeGoodsDialog {
+                source,
+                on_close: move |_| merge_source.set(None),
+                on_done: move |message| {
+                    merge_source.set(None);
+                    refresh();
+                    sku_revision.set(sku_revision() + 1);
+                    on_notice.call(message);
+                },
+            }
+        }
+
         if let Some(target) = deactivation() {
             DeactivationDialog {
                 target,
@@ -240,9 +281,17 @@ fn GoodsRow(
     on_edit: EventHandler<GoodsDto>,
     on_manage_skus: EventHandler<Uuid>,
     on_deactivate: EventHandler<DeactivationTarget>,
+    on_merge: EventHandler<GoodsDto>,
 ) -> Element {
     let goods_id = goods.id;
+    let goods_code = goods.goods_code.clone();
+    let goods_name = goods.name.clone();
+    let goods_spec = goods.spec_base.clone().unwrap_or_default();
+    let goods_unit = goods.base_unit_name.clone();
+    let goods_for_edit = goods.clone();
+    let goods_for_merge = goods.clone();
     let goods_active = goods.active;
+    let merged = goods.merged_to_goods_id.is_some();
     let category = goods
         .category_id
         .and_then(|id| categories.iter().find(|item| item.id == id))
@@ -251,25 +300,36 @@ fn GoodsRow(
     let target = DeactivationTarget {
         kind: "goods",
         id: goods.id,
-        label: format!("{} {}", goods.goods_code, goods.name),
+        label: format!("{} {}", goods_code, goods_name),
         active: goods.active,
     };
     rsx! {
         tr {
-            td { strong { "{goods.goods_code}" } div { class: "muted", "{goods.name}" } }
-            td { "{goods.spec_base.clone().unwrap_or_default()}" }
-            td { "{goods.base_unit_name}" }
+            td { strong { "{goods_code}" } div { class: "muted", "{goods_name}" } }
+            td { "{goods_spec}" }
+            td { "{goods_unit}" }
             td { "{category}" }
-            td { if goods_active { span { class: "tag green", "启用" } } else { span { class: "tag", "停用" } } }
+            td {
+                if merged { span { class: "tag amber", "已合并" } }
+                else if goods_active { span { class: "tag green", "启用" } }
+                else { span { class: "tag", "停用" } }
+            }
             td { button { class: "link-button", onclick: move |_| on_manage_skus.call(goods_id), "管理 SKU" } }
             td { div { class: "actions",
-                if can_write {
-                    button { class: "ghost", onclick: move |_| on_edit.call(goods.clone()), "编辑" }
+                if can_write && !merged {
+                    button { class: "ghost", onclick: move |_| on_edit.call(goods_for_edit.clone()), "编辑" }
                     button {
                         class: if goods_active { "danger" } else { "secondary" },
                         onclick: move |_| on_deactivate.call(target.clone()),
                         if goods_active { "停用" } else { "重新启用" }
                     }
+                    button {
+                        class: "link-button",
+                        onclick: move |_| on_merge.call(goods_for_merge.clone()),
+                        "合并"
+                    }
+                } else if merged {
+                    span { class: "muted", "仅保留审计记录" }
                 }
             } }
         }
@@ -751,6 +811,141 @@ fn DeactivationDialog(
             error: dialog_error,
             on_cancel: move |_| on_close.call(()),
             on_confirm: confirm,
+        }
+    }
+}
+
+#[component]
+fn MergeGoodsDialog(
+    source: GoodsDto,
+    on_close: EventHandler<()>,
+    on_done: EventHandler<String>,
+) -> Element {
+    let mut targets = use_signal(Vec::<GoodsDto>::new);
+    let mut target_id = use_signal(String::new);
+    let mut impact = use_signal(|| None::<GoodsMergeImpactDto>);
+    let mut loading = use_signal(|| false);
+    let mut request_generation = use_signal(|| 0_u64);
+    let mut busy = use_signal(|| false);
+    let mut acknowledged = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    let source_id = source.id;
+
+    use_effect(move || {
+        spawn(async move {
+            match ApiClient::new().goods().await {
+                Ok(items) => targets.set(
+                    items
+                        .into_iter()
+                        .filter(|item| item.id != source_id && item.active)
+                        .collect(),
+                ),
+                Err(message) => error.set(Some(message)),
+            }
+        });
+    });
+
+    let mut load_impact = move |_: ()| {
+        let Some(target) = optional_uuid(&target_id()) else {
+            impact.set(None);
+            return;
+        };
+        loading.set(true);
+        error.set(None);
+        impact.set(None);
+        acknowledged.set(false);
+        let generation = *request_generation.peek() + 1;
+        request_generation.set(generation);
+        spawn(async move {
+            let result = ApiClient::new().goods_merge_impact(source_id, target).await;
+            if *request_generation.peek() != generation {
+                return;
+            }
+            match result {
+                Ok(value) => impact.set(Some(value)),
+                Err(message) => error.set(Some(message)),
+            }
+            loading.set(false);
+        });
+    };
+
+    let confirm = move |_| {
+        let Some(target) = optional_uuid(&target_id()) else {
+            error.set(Some("请选择目标物料".into()));
+            return;
+        };
+        if busy() || !impact().is_some_and(|value| value.allowed) || !acknowledged() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        spawn(async move {
+            match ApiClient::new().merge_goods(source_id, target).await {
+                Ok(result) => on_done.call(format!(
+                    "合并完成：迁移 {} 个 SKU、{} 条物料外部编码",
+                    result.moved_sku_count, result.moved_external_mapping_count
+                )),
+                Err(message) => error.set(Some(message)),
+            }
+            busy.set(false);
+        });
+    };
+
+    rsx! {
+        div { class: "modal-backdrop", role: "dialog", aria_modal: "true", aria_label: "物料合并",
+            section { class: "panel category-editor merge-dialog",
+                div { class: "form-header",
+                    h3 { "合并物料：{source.goods_code} {source.name}" }
+                    button { class: "close-btn", onclick: move |_| on_close.call(()), "关闭" }
+                }
+                p { class: "muted", "把源物料的全部 SKU 当前归属迁移到目标物料；不合并 SKU，也不改写任何历史单据明细。" }
+                label { class: "form-field", span { "目标物料 *" }
+                    select {
+                        value: "{target_id}",
+                        onchange: move |event| {
+                            target_id.set(event.value());
+                            load_impact(());
+                        },
+                        option { value: "", "请选择启用且未合并的目标物料" }
+                        for item in targets() {
+                            option { value: "{item.id}", "{item.goods_code} · {item.name}（{item.base_unit_name}）" }
+                        }
+                    }
+                }
+                if loading() { p { class: "muted", "正在检查 SKU、库存、外部编码和未审核单据…" } }
+                if let Some(value) = impact() {
+                    div { class: "merge-impact",
+                        div { class: "merge-stats",
+                            span { "SKU：{value.source_sku_count}（启用 {value.active_sku_count}）" }
+                            span { "库存记录：{value.stock_row_count} 行 / {value.stock_warehouse_count} 仓" }
+                            span { "物料外部编码：{value.external_mapping_count} 条" }
+                        }
+                        p { class: "history-warning", "{value.history_warning}" }
+                        if value.external_mapping_conflict_count > 0 {
+                            p { class: "merge-blocker", "外部编码冲突：{value.external_mapping_conflicts.join(\"、\")}" }
+                        }
+                        for blocker in value.blockers {
+                            p { class: "merge-blocker", "{blocker}" }
+                        }
+                        if value.allowed {
+                            label { class: "check-line merge-ack",
+                                input { r#type: "checkbox", checked: acknowledged(), onchange: move |event| acknowledged.set(event.checked()) }
+                                "我已知晓历史报表按物料汇总的口径会随 SKU 当前归属变化"
+                            }
+                        }
+                    }
+                }
+                if let Some(message) = error() { div { class: "alert error", "{message}" } }
+                div { class: "form-actions",
+                    button { class: "secondary", onclick: move |_| on_close.call(()), "取消" }
+                    button {
+                        class: "primary",
+                        disabled: busy() || loading() || !impact().is_some_and(|value| value.allowed) || !acknowledged(),
+                        onclick: confirm,
+                        if busy() { "合并中…" } else { "确认合并" }
+                    }
+                }
+            }
         }
     }
 }

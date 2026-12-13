@@ -439,6 +439,131 @@ async fn goods_simple_create_idempotent_search_and_deactivation_match_sqlite() {
 
 #[tokio::test]
 #[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn goods_merge_and_scan_match_sqlite_transaction_semantics() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+    let tenant = TenantId::new();
+    let unit_id = UnitId::new();
+    let actor = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 合并扫码')")
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES ($1,$2,'admin','unused','管理员','admin',TRUE)",
+    )
+    .bind(actor)
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES ($1,$2,'PCS','枚')")
+        .bind(unit_id.as_uuid())
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let repo = PgGoodsRepository::new(pool.clone());
+    let mut source = Goods::new(
+        tenant,
+        "G-PG-MERGE-SRC",
+        "PG 源物料",
+        None,
+        "枚",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    source.base_unit_id = Some(unit_id);
+    let mut target = Goods::new(
+        tenant,
+        "G-PG-MERGE-DST",
+        "PG 目标物料",
+        None,
+        "枚",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    target.base_unit_id = Some(unit_id);
+    repo.create_goods(&source).await.unwrap();
+    repo.create_goods(&target).await.unwrap();
+    let sku = Sku::new(
+        tenant,
+        source.id,
+        "SKU-PG-MERGE",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        Some("PG-SCAN-CODE".into()),
+    )
+    .unwrap();
+    repo.create_sku(&sku).await.unwrap();
+    let lookup = repo.scan_sku(tenant, "PG-SCAN-CODE").await.unwrap();
+    assert_eq!(lookup.matches[0].sku.id, sku.id);
+    let preview = repo
+        .goods_merge_impact(tenant, source.id, target.id)
+        .await
+        .unwrap();
+    assert!(preview.allowed(), "{:?}", preview.blockers());
+    let result = repo
+        .merge_goods(
+            tenant,
+            source.id,
+            target.id,
+            jxc_domain::UserId::from(actor),
+            "pg-goods-merge-key-0001",
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.value.moved_sku_count, 1);
+    assert!(result.value.source.merged_to_goods_id == Some(target.id));
+    assert_eq!(
+        repo.find_sku(tenant, sku.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .goods_id,
+        target.id
+    );
+    let audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE tenant_id=$1 AND action='goods.merged'",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, 1);
+    let replay = repo
+        .merge_goods(
+            tenant,
+            source.id,
+            target.id,
+            jxc_domain::UserId::from(actor),
+            "pg-goods-merge-key-0001",
+        )
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+    assert!(replay.response_json.is_some());
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
 async fn alias_and_barcode_links_backfill_and_enforce_tenant_fk() {
     let pool = PgPool::connect(&database_url()).await.unwrap();
     sqlx::query("DROP SCHEMA public CASCADE")

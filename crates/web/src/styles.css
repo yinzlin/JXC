@@ -804,8 +804,23 @@ td small { display: block; margin-top: 4px; color: var(--muted); }
 .deactivation-details { max-width: 480px; margin: -6px auto 16px; padding: 12px 14px; border-radius: 10px; background: var(--danger-soft); color: var(--danger-line); font-size: 12px; line-height: 1.7; }
 .deactivation-details.muted { background: var(--surface-2); color: var(--muted); }
 .deactivation-details p { margin: 4px 0; overflow-wrap: anywhere; }
+.merge-dialog { width: min(720px, 100%); }
+.merge-impact { display: grid; gap: 10px; margin: 14px 0; }
+.merge-stats { display: flex; flex-wrap: wrap; gap: 8px 16px; padding: 12px 14px; border: 1px solid var(--rule); border-radius: var(--radius-sm); background: var(--surface-2); font-size: 13px; }
+.history-warning { margin: 0; padding: 10px 12px; border-left: 3px solid var(--amber); background: var(--amber-soft); color: var(--ink-soft); font-size: 12px; line-height: 1.7; }
+.merge-blocker { margin: 0; padding: 8px 12px; border-radius: 8px; background: var(--danger-soft); color: var(--danger-line); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.merge-ack { padding: 10px 12px; background: var(--surface-2); border-radius: 8px; line-height: 1.6; }
+.scan-card { max-width: 1080px; }
+.scan-input-row { display: grid; grid-template-columns: minmax(260px, 2fr) minmax(180px, 1fr) auto; gap: 10px; align-items: center; }
+.scan-result { margin-top: 18px; }
+.scan-result > p { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.alert.warning { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-line); }
+.danger-text { color: var(--danger); }
+.mapping-editor { width: min(720px, 100%); }
+.mapping-editor code, .data-table code { font-size: 11px; overflow-wrap: anywhere; }
 
 @media (max-width: 760px) {
+    .scan-input-row { grid-template-columns: 1fr; }
   .app-shell, .app-shell.sidebar-collapsed { grid-template-columns: 1fr; }
   .sidebar { position: static; height: auto; padding: 12px; }
   .sidebar-header { min-height: auto; padding-bottom: 10px; }

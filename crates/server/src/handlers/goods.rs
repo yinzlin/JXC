@@ -26,6 +26,11 @@ pub struct GoodsSearchQuery {
     pub offset: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct GoodsMergeImpactQuery {
+    pub target_id: String,
+}
+
 pub async fn create_goods(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -103,6 +108,42 @@ pub async fn goods_deactivation_impact(
         .goods
         .deactivation_impact(context.actor, DeactivationTarget::Goods(id))
         .await?)
+}
+
+pub async fn goods_merge_impact(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+    Query(query): Query<GoodsMergeImpactQuery>,
+) -> Result<Json<ApiResponse<GoodsMergeImpactDto>>, ApiErrorResponse> {
+    let source = parse_uuid(&id, "源物料 ID")?.into();
+    let target = parse_uuid(&query.target_id, "目标物料 ID")?.into();
+    ok(state
+        .goods
+        .goods_merge_impact(context.actor, source, target)
+        .await?)
+}
+
+pub async fn merge_goods(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+    IdempotencyKey(key): IdempotencyKey,
+    Json(request): Json<GoodsMergeRequest>,
+) -> Result<Json<ApiResponse<GoodsMergeResultDto>>, ApiErrorResponse> {
+    let source = parse_uuid(&id, "源物料 ID")?.into();
+    ok(state
+        .goods
+        .merge_goods(context.actor, source, request, &key)
+        .await?)
+}
+
+pub async fn scan_sku(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Json(request): Json<SkuScanRequest>,
+) -> Result<Json<ApiResponse<SkuScanResultDto>>, ApiErrorResponse> {
+    ok(state.goods.scan_sku(context.actor, request).await?)
 }
 
 pub async fn create_sku(

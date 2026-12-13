@@ -2,7 +2,7 @@ use async_trait::async_trait;
 
 use crate::{
     ExternalMappingId, Goods, GoodsId, Page, ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId,
-    WarehouseId, WarehouseScopeId,
+    UserId, WarehouseId, WarehouseScopeId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +67,25 @@ pub trait GoodsRepository: Send + Sync {
         tenant_id: TenantId,
         target: DeactivationTarget,
     ) -> Result<DeactivationImpact, crate::DomainError>;
+    async fn goods_merge_impact(
+        &self,
+        tenant_id: TenantId,
+        source: GoodsId,
+        target: GoodsId,
+    ) -> Result<GoodsMergeImpact, crate::DomainError>;
+    async fn merge_goods(
+        &self,
+        tenant_id: TenantId,
+        source: GoodsId,
+        target: GoodsId,
+        actor: UserId,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<GoodsMergeResult>, crate::DomainError>;
+    async fn scan_sku(
+        &self,
+        tenant_id: TenantId,
+        code: &str,
+    ) -> Result<SkuScanLookup, crate::DomainError>;
 
     async fn create_sku(&self, sku: &Sku) -> Result<(), crate::DomainError>;
     async fn create_sku_idempotent(
@@ -129,6 +148,77 @@ pub struct IdempotentGoodsWrite<T> {
     pub value: T,
     pub replayed: bool,
     pub response_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SkuScanLookup {
+    pub matches: Vec<SkuScanMatch>,
+    pub unbound_products: Vec<(ProductId, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkuScanMatch {
+    pub sku: Sku,
+    pub goods: Goods,
+    pub matched_by: Vec<String>,
+    pub product_id: Option<ProductId>,
+    pub product_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoodsMergeImpact {
+    pub source: Goods,
+    pub target: Goods,
+    pub source_sku_count: i64,
+    pub active_sku_count: i64,
+    pub stock_row_count: i64,
+    pub stock_warehouse_count: i64,
+    pub external_mapping_count: i64,
+    pub external_mapping_conflict_count: i64,
+    pub external_mapping_conflicts: Vec<String>,
+    pub deactivation: DeactivationImpact,
+    pub base_unit_compatible: bool,
+}
+
+impl GoodsMergeImpact {
+    pub fn blockers(&self) -> Vec<String> {
+        let mut blockers = Vec::new();
+        if self.source.id == self.target.id {
+            blockers.push("源物料和目标物料不能相同".to_string());
+        }
+        if self.source.merged_to_goods_id.is_some() {
+            blockers.push("源物料已合并，不能重复合并".to_string());
+        }
+        if !self.target.active || self.target.merged_to_goods_id.is_some() {
+            blockers.push("目标物料必须处于启用且未合并状态".to_string());
+        }
+        if !self.base_unit_compatible {
+            blockers
+                .push("源物料与目标物料的基准单位不一致，不能合并；请先统一基准单位".to_string());
+        }
+        if self.deactivation.blocked() {
+            blockers.push(self.deactivation.message());
+        }
+        if self.external_mapping_conflict_count > 0 {
+            blockers.push(format!(
+                "有 {} 个外部来源编码在源/目标物料间冲突，请先解绑或改绑",
+                self.external_mapping_conflict_count
+            ));
+        }
+        blockers
+    }
+
+    pub fn allowed(&self) -> bool {
+        self.blockers().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoodsMergeResult {
+    pub source: Goods,
+    pub target: Goods,
+    pub moved_sku_count: i64,
+    pub moved_external_mapping_count: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

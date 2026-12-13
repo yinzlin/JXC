@@ -9,7 +9,9 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-use jxc_application::{goods_response_json, goods_with_sku_response_json, sku_response_json};
+use jxc_application::{
+    goods_merge_response_json, goods_response_json, goods_with_sku_response_json, sku_response_json,
+};
 use jxc_domain::*;
 
 use crate::{error::InfraError, write::reserve_idempotency};
@@ -579,6 +581,262 @@ impl GoodsRepository for PgGoodsRepository {
         Ok(impact)
     }
 
+    async fn goods_merge_impact(
+        &self,
+        tenant_id: TenantId,
+        source: GoodsId,
+        target: GoodsId,
+    ) -> Result<GoodsMergeImpact, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+            .map_err(map_sqlx_error)?;
+        let impact = goods_merge_impact_tx(&mut tx, tenant_id, source, target).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(impact)
+    }
+
+    async fn merge_goods(
+        &self,
+        tenant_id: TenantId,
+        source: GoodsId,
+        target: GoodsId,
+        actor: UserId,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<GoodsMergeResult>, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
+            .await
+            .map_err(map_sqlx_error)?;
+        lock_goods_for_merge_pg(&mut tx, tenant_id, source, "源物料不存在").await?;
+        lock_goods_for_merge_pg(&mut tx, tenant_id, target, "目标物料不存在").await?;
+
+        let reference = format!("{source}|{target}");
+        let inserted = reserve_goods_key(
+            &mut tx,
+            tenant_id,
+            idempotency_key,
+            "goods.merge",
+            "goods_merge",
+            &reference,
+        )
+        .await?;
+        if !inserted {
+            let response = idempotency_response_pg(&mut tx, tenant_id, idempotency_key).await?;
+            let value = serde_json::from_str::<jxc_contracts::GoodsMergeResultDto>(&response)
+                .map_err(|error| {
+                    DomainError::infrastructure(format!("幂等响应快照损坏: {error}"))
+                })?;
+            let source_goods = find_goods_by_id_tx(&mut tx, tenant_id, source)
+                .await?
+                .ok_or_else(|| DomainError::not_found("源物料不存在"))?;
+            let target_goods = find_goods_by_id_tx(&mut tx, tenant_id, target)
+                .await?
+                .ok_or_else(|| DomainError::not_found("目标物料不存在"))?;
+            tx.commit().await.map_err(map_sqlx_error)?;
+            return Ok(IdempotentGoodsWrite {
+                value: GoodsMergeResult {
+                    source: source_goods,
+                    target: target_goods,
+                    moved_sku_count: value.moved_sku_count,
+                    moved_external_mapping_count: value.moved_external_mapping_count,
+                },
+                replayed: true,
+                response_json: Some(response),
+            });
+        }
+
+        lock_merge_references_pg(&mut tx, tenant_id, source).await?;
+        let impact = goods_merge_impact_tx(&mut tx, tenant_id, source, target).await?;
+        if !impact.allowed() {
+            return Err(DomainError::conflict(impact.blockers().join("；")));
+        }
+        let now = chrono::Utc::now();
+        let moved_sku_count = sqlx::query(
+            "UPDATE skus SET goods_id=$3,updated_at=$4 \
+             WHERE tenant_id=$1 AND goods_id=$2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(source.as_uuid())
+        .bind(target.as_uuid())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        .rows_affected() as i64;
+        let moved_external_mapping_count = sqlx::query(
+            "UPDATE external_entity_mapping src SET target_id=$3 \
+             WHERE src.tenant_id=$1 AND src.entity_type='goods' AND src.target_id=$2 \
+               AND NOT EXISTS (SELECT 1 FROM external_entity_mapping dst \
+                    WHERE dst.tenant_id=src.tenant_id \
+                      AND dst.entity_type=src.entity_type \
+                      AND dst.source_system=src.source_system \
+                      AND dst.source_code=src.source_code \
+                      AND dst.target_id=$3)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(source.as_uuid())
+        .bind(target.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        .rows_affected() as i64;
+
+        let mut source_goods = impact.source;
+        source_goods.merge_into(target)?;
+        update_goods_pg(&mut tx, &source_goods).await?;
+        let target_goods = impact.target;
+        let detail = serde_json::json!({
+            "source_goods_code": source_goods.goods_code,
+            "target_goods_code": target_goods.goods_code,
+            "target_goods_id": target.to_string(),
+            "moved_sku_count": moved_sku_count,
+            "moved_external_mapping_count": moved_external_mapping_count,
+            "history_sku_ids_rewritten": false,
+        });
+        sqlx::query(
+            "INSERT INTO audit_logs \
+               (id,tenant_id,user_id,action,object_type,object_id,detail,created_at) \
+             VALUES ($1,$2,$3,'goods.merged','goods',$4,$5::jsonb,$6)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(tenant_id.as_uuid())
+        .bind(actor.as_uuid())
+        .bind(source.to_string())
+        .bind(detail.to_string())
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        let result = GoodsMergeResult {
+            source: source_goods,
+            target: target_goods,
+            moved_sku_count,
+            moved_external_mapping_count,
+        };
+        let response_json = goods_merge_response_json(&result).map_err(domain_app_error)?;
+        save_idempotency_response_pg(&mut tx, tenant_id, idempotency_key, &response_json).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(IdempotentGoodsWrite {
+            value: result,
+            replayed: false,
+            response_json: None,
+        })
+    }
+
+    async fn scan_sku(
+        &self,
+        tenant_id: TenantId,
+        code: &str,
+    ) -> Result<SkuScanLookup, DomainError> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT s.id AS sku_id FROM skus s \
+             JOIN goods g ON g.tenant_id=s.tenant_id AND g.id=s.goods_id AND g.active=TRUE \
+             LEFT JOIN product_barcodes pb ON pb.tenant_id=s.tenant_id AND pb.sku_id=s.id \
+                AND pb.active=TRUE \
+                AND (pb.valid_from IS NULL OR pb.valid_from <= CURRENT_DATE) \
+                AND (pb.valid_to IS NULL OR pb.valid_to >= CURRENT_DATE) \
+             WHERE s.tenant_id=$1 AND s.is_enabled=TRUE \
+               AND (s.barcode=$2 OR s.sku_code=$2 OR pb.code_value=$2 \
+                    OR EXISTS (SELECT 1 FROM product_sku_bindings b \
+                               JOIN products p ON p.tenant_id=b.tenant_id AND p.id=b.product_id \
+                               WHERE b.tenant_id=s.tenant_id AND b.sku_id=s.id AND p.sku=$2)) \
+             ORDER BY s.id LIMIT 100",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(code)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        let mut matches = Vec::new();
+        for row in rows {
+            let sku_id: Uuid = row.try_get("sku_id").map_err(map_sqlx_error)?;
+            let Some(sku) =
+                find_sku_by_id_pool_pg(&self.pool, tenant_id, SkuId::from(sku_id)).await?
+            else {
+                continue;
+            };
+            let Some(goods) = find_goods_by_id_pool_pg(&self.pool, tenant_id, sku.goods_id).await?
+            else {
+                continue;
+            };
+            if !goods.active {
+                continue;
+            }
+            let product = sqlx::query(
+                "SELECT p.id,p.sku FROM product_sku_bindings b \
+                 JOIN products p ON p.tenant_id=b.tenant_id AND p.id=b.product_id \
+                 WHERE b.tenant_id=$1 AND b.sku_id=$2 ORDER BY p.sku LIMIT 1",
+            )
+            .bind(tenant_id.as_uuid())
+            .bind(sku.id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+            let (product_id, product_code) = product
+                .map(|row| {
+                    Ok::<_, DomainError>((
+                        Some(ProductId::from(read_uuid(&row, "id")?)),
+                        Some(read_string(&row, "sku")?),
+                    ))
+                })
+                .transpose()?
+                .unwrap_or((None, None));
+            let mut matched_by = Vec::new();
+            if sku.sku_code == code {
+                matched_by.push("sku_code".to_string());
+            }
+            if sku.barcode.as_deref() == Some(code) {
+                matched_by.push("sku_barcode".to_string());
+            }
+            if product_id.is_some() {
+                matched_by.push("legacy_product_or_barcode".to_string());
+            }
+            if matched_by.is_empty() {
+                matched_by.push("legacy_barcode".to_string());
+            }
+            matches.push(SkuScanMatch {
+                sku,
+                goods,
+                matched_by,
+                product_id,
+                product_code,
+            });
+        }
+        let unbound_rows = sqlx::query(
+            "SELECT p.id,p.sku FROM products p WHERE p.tenant_id=$1 AND p.active=TRUE \
+               AND (p.sku=$2 OR EXISTS (SELECT 1 FROM product_barcodes pb \
+                    WHERE pb.tenant_id=p.tenant_id AND pb.product_id=p.id AND pb.code_value=$2 \
+                      AND pb.active=TRUE \
+                      AND (pb.valid_from IS NULL OR pb.valid_from <= CURRENT_DATE) \
+                      AND (pb.valid_to IS NULL OR pb.valid_to >= CURRENT_DATE))) \
+               AND NOT EXISTS (SELECT 1 FROM product_sku_bindings b \
+                    WHERE b.tenant_id=p.tenant_id AND b.product_id=p.id) \
+             ORDER BY p.sku LIMIT 20",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(code)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        let unbound_products = unbound_rows
+            .iter()
+            .map(|row| {
+                Ok((
+                    ProductId::from(read_uuid(row, "id")?),
+                    read_string(row, "sku")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, DomainError>>()?;
+        Ok(SkuScanLookup {
+            matches,
+            unbound_products,
+        })
+    }
+
     async fn bind_product_sku(
         &self,
         tenant_id: TenantId,
@@ -955,6 +1213,8 @@ const GOODS_BY_CODE_PG: &str = "SELECT g.*, u.name AS base_unit_name FROM goods 
 const GOODS_BY_ID_PG: &str = "SELECT g.*, u.name AS base_unit_name FROM goods g \
      LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id \
      WHERE g.tenant_id=$1 AND g.id=$2";
+const GOODS_FOR_MERGE_LOCK_PG: &str =
+    "SELECT id FROM goods WHERE tenant_id=$1 AND id=$2 FOR UPDATE";
 const SKU_BY_CODE_PG: &str = "SELECT s.*, u.name AS unit_name FROM skus s \
      LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id \
      WHERE s.tenant_id=$1 AND s.sku_code=$2";
@@ -990,6 +1250,64 @@ async fn find_goods_by_id_tx(
     row.as_ref().map(map_goods).transpose()
 }
 
+async fn find_goods_by_id_pool_pg(
+    pool: &PgPool,
+    tenant_id: TenantId,
+    id: GoodsId,
+) -> Result<Option<Goods>, DomainError> {
+    let row = sqlx::query(GOODS_BY_ID_PG)
+        .bind(tenant_id.as_uuid())
+        .bind(id.as_uuid())
+        .fetch_optional(pool)
+        .await
+        .map_err(map_sqlx_error)?;
+    row.as_ref().map(map_goods).transpose()
+}
+
+async fn lock_goods_for_merge_pg(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    id: GoodsId,
+    not_found_message: &'static str,
+) -> Result<(), DomainError> {
+    let found: Option<Uuid> = sqlx::query_scalar(GOODS_FOR_MERGE_LOCK_PG)
+        .bind(tenant_id.as_uuid())
+        .bind(id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    if found.is_none() {
+        return Err(DomainError::not_found(not_found_message));
+    }
+    Ok(())
+}
+
+async fn lock_merge_references_pg(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    source: GoodsId,
+) -> Result<(), DomainError> {
+    // 固定锁顺序：先源 SKU，再绑定旧商品，最后单据行引用的 SKU 已在上方锁定。
+    // 与 SERIALIZABLE 一起，在影响复查后若有并发单据提交，本事务提交会失败并要求重试。
+    sqlx::query("SELECT id FROM skus WHERE tenant_id=$1 AND goods_id=$2 ORDER BY id FOR UPDATE")
+        .bind(tenant_id.as_uuid())
+        .bind(source.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    sqlx::query(
+        "SELECT b.product_id FROM product_sku_bindings b \
+         JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+         WHERE b.tenant_id=$1 AND s.goods_id=$2 ORDER BY b.product_id FOR UPDATE",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(source.as_uuid())
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
 async fn find_sku_by_code_tx(
     tx: &mut sqlx::PgConnection,
     tenant_id: TenantId,
@@ -1013,6 +1331,20 @@ async fn find_sku_by_id_tx(
         .bind(tenant_id.as_uuid())
         .bind(id.as_uuid())
         .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    row.as_ref().map(map_sku).transpose()
+}
+
+async fn find_sku_by_id_pool_pg(
+    pool: &PgPool,
+    tenant_id: TenantId,
+    id: SkuId,
+) -> Result<Option<Sku>, DomainError> {
+    let row = sqlx::query(SKU_BY_ID_PG)
+        .bind(tenant_id.as_uuid())
+        .bind(id.as_uuid())
+        .fetch_optional(pool)
         .await
         .map_err(map_sqlx_error)?;
     row.as_ref().map(map_sku).transpose()
@@ -1299,6 +1631,120 @@ async fn legacy_deactivation_orders_pg(
     Ok((purchase_count + sales_count, numbers))
 }
 
+async fn goods_merge_impact_tx(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    source: GoodsId,
+    target: GoodsId,
+) -> Result<GoodsMergeImpact, DomainError> {
+    let source_goods = find_goods_by_id_tx(tx, tenant_id, source)
+        .await?
+        .ok_or_else(|| DomainError::not_found("源物料不存在"))?;
+    let target_goods = find_goods_by_id_tx(tx, tenant_id, target)
+        .await?
+        .ok_or_else(|| DomainError::not_found("目标物料不存在"))?;
+    let source_sku_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM skus WHERE tenant_id=$1 AND goods_id=$2")
+            .bind(tenant_id.as_uuid())
+            .bind(source.as_uuid())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+    let active_sku_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM skus \
+         WHERE tenant_id=$1 AND goods_id=$2 AND is_enabled=TRUE",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(source.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let stock_row_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stocks st \
+         JOIN skus s ON s.tenant_id=st.tenant_id AND s.id=st.sku_id \
+         WHERE st.tenant_id=$1 AND s.goods_id=$2 \
+           AND (st.qty<>0 OR st.reserved_qty<>0)",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(source.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let stock_warehouse_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT st.warehouse_id) FROM stocks st \
+         JOIN skus s ON s.tenant_id=st.tenant_id AND s.id=st.sku_id \
+         WHERE st.tenant_id=$1 AND s.goods_id=$2 \
+           AND (st.qty<>0 OR st.reserved_qty<>0)",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(source.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let external_mapping_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM external_entity_mapping \
+         WHERE tenant_id=$1 AND entity_type='goods' AND target_id=$2",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(source.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let external_mapping_conflict_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM external_entity_mapping src \
+         WHERE src.tenant_id=$1 AND src.entity_type='goods' AND src.target_id=$2 \
+           AND EXISTS (SELECT 1 FROM external_entity_mapping dst \
+                       WHERE dst.tenant_id=src.tenant_id \
+                         AND dst.entity_type=src.entity_type \
+                         AND dst.source_system=src.source_system \
+                         AND dst.source_code=src.source_code \
+                         AND dst.target_id=$3)",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(source.as_uuid())
+    .bind(target.as_uuid())
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let external_mapping_conflicts: Vec<String> = sqlx::query_scalar(
+        "SELECT src.source_system || ':' || src.source_code \
+         FROM external_entity_mapping src \
+         WHERE src.tenant_id=$1 AND src.entity_type='goods' AND src.target_id=$2 \
+           AND EXISTS (SELECT 1 FROM external_entity_mapping dst \
+                       WHERE dst.tenant_id=src.tenant_id \
+                         AND dst.entity_type=src.entity_type \
+                         AND dst.source_system=src.source_system \
+                         AND dst.source_code=src.source_code \
+                         AND dst.target_id=$3) \
+         ORDER BY src.source_system,src.source_code LIMIT 50",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(source.as_uuid())
+    .bind(target.as_uuid())
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let deactivation =
+        deactivation_impact_tx(tx, tenant_id, DeactivationTarget::Goods(source)).await?;
+    let base_unit_compatible = source_goods.base_unit_id == target_goods.base_unit_id
+        || (!source_goods.base_unit_name.trim().is_empty()
+            && source_goods.base_unit_name.trim().to_lowercase()
+                == target_goods.base_unit_name.trim().to_lowercase());
+    Ok(GoodsMergeImpact {
+        source: source_goods,
+        target: target_goods,
+        source_sku_count,
+        active_sku_count,
+        stock_row_count,
+        stock_warehouse_count,
+        external_mapping_count,
+        external_mapping_conflict_count,
+        external_mapping_conflicts,
+        deactivation,
+        base_unit_compatible,
+    })
+}
+
 fn ensure_deactivation_allowed(impact: &DeactivationImpact) -> Result<(), DomainError> {
     if impact.blocked() {
         Err(DomainError::conflict(impact.message()))
@@ -1412,6 +1858,9 @@ fn read_datetime(row: &PgRow, column: &str) -> Result<DateTime<Utc>, DomainError
 
 fn map_sqlx_error(error: sqlx::Error) -> DomainError {
     if let Some(database_error) = error.as_database_error() {
+        if database_error.code().as_deref() == Some("40001") {
+            return DomainError::conflict("并发单据或主数据操作导致合并条件变化，请重新预览后重试");
+        }
         if database_error.is_unique_violation() {
             return DomainError::conflict("编码或唯一约束冲突");
         }

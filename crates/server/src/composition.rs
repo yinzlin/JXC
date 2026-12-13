@@ -388,7 +388,12 @@ async fn assemble_state(
         numbers.clone(),
         repositories.audit_logs.clone(),
     ));
-    let goods = Arc::new(GoodsService::new(repositories.goods, repositories.units));
+    let goods = Arc::new(GoodsService::new(
+        repositories.goods,
+        repositories.units,
+        repositories.scale.clone(),
+        repositories.products.clone(),
+    ));
     let external_mappings = Arc::new(ExternalMappingService::new(repositories.external_mappings));
     let stock_query = Arc::new(StockQueryService::new(
         repositories.stock_query,

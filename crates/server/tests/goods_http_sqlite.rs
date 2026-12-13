@@ -379,3 +379,97 @@ fn goods_and_sku_http_workflow_idempotency_search_permissions_and_deactivation()
         "停用物料不得级联停用 SKU"
     );
 }
+
+#[test]
+fn scan_merge_and_external_mapping_http_workflow() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+
+    let source = create_simple(&server, &admin, "HTTP-MERGE-SRC", "http-merge-src-0001");
+    let target = create_simple(&server, &admin, "HTTP-MERGE-DST", "http-merge-dst-0001");
+    let scan: jxc_contracts::SkuScanResultDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/skus/scan",
+        "http-scan-is-read-only-0001",
+        json!({ "code": source.sku.sku_code }),
+    );
+    assert_eq!(scan.status, "resolved");
+    assert_eq!(scan.candidates[0].sku.id, source.sku.id);
+    assert_eq!(scan.candidates[0].goods.id, source.goods.id);
+
+    let binding: jxc_contracts::ExternalMappingDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/external-mappings",
+        "http-mapping-bind-merge-0001",
+        json!({
+            "entity_type": "goods",
+            "source_system": "shopify",
+            "source_code": "HTTP-SRC-EXT-1",
+            "target_id": source.goods.id
+        }),
+    );
+    assert_eq!(binding.match_type, "manual");
+    assert_eq!(binding.confidence, "1.0000");
+    let page: Page<jxc_contracts::ExternalMappingDto> = decode(server.get(
+        &admin,
+        &format!(
+            "/api/v2/external-mappings?entity_type=goods&source_system=shopify&target_id={}",
+            source.goods.id
+        ),
+    ));
+    assert_eq!(page.total, 1);
+    let unbound = server.write_response(
+        &admin,
+        Method::DELETE,
+        &format!("/api/v2/external-mappings/{}", binding.id),
+        "http-mapping-unbind-before-merge-0001",
+        json!({}),
+    );
+    assert!(unbound.status().is_success());
+
+    let impact: jxc_contracts::GoodsMergeImpactDto = decode(server.get(
+        &admin,
+        &format!(
+            "/api/v2/goods/{}/merge-impact?target_id={}",
+            source.goods.id, target.goods.id
+        ),
+    ));
+    assert!(impact.allowed, "{:?}", impact.blockers);
+    assert_eq!(impact.source_sku_count, 1);
+    let merged: jxc_contracts::GoodsMergeResultDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/v2/goods/{}/merge", source.goods.id),
+        "http-goods-merge-0001",
+        json!({ "target_goods_id": target.goods.id }),
+    );
+    assert_eq!(merged.moved_sku_count, 1);
+    assert!(!merged.source.active);
+    let sku: SkuDto = decode(server.get(&admin, &format!("/api/v2/skus/{}", source.sku.id)));
+    assert_eq!(sku.goods_id, target.goods.id);
+
+    let replay: jxc_contracts::GoodsMergeResultDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/v2/goods/{}/merge", source.goods.id),
+        "http-goods-merge-0001",
+        json!({ "target_goods_id": target.goods.id }),
+    );
+    assert_eq!(replay.moved_sku_count, 1);
+    let anonymous = server.client();
+    assert_eq!(
+        server
+            .write_response(
+                &anonymous,
+                Method::POST,
+                "/api/v2/skus/scan",
+                "http-scan-anonymous-0001",
+                json!({ "code": "ANY" }),
+            )
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}

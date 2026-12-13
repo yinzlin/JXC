@@ -3,6 +3,7 @@ mod app;
 mod catalog_ui;
 mod food_ui;
 mod foundation_ui;
+mod goods_tools_ui;
 mod goods_ui;
 mod inventory;
 mod layout;

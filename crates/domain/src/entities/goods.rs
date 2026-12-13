@@ -131,8 +131,8 @@ impl Goods {
         if target == self.id {
             return Err(DomainError::validation("物料不能合并到自身"));
         }
-        if !self.active {
-            return Err(DomainError::validation("源物料已经停用或合并"));
+        if self.merged_to_goods_id.is_some() {
+            return Err(DomainError::validation("源物料已经合并，不能重复合并"));
         }
         self.active = false;
         self.merged_to_goods_id = Some(target);

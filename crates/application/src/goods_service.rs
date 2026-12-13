@@ -3,8 +3,10 @@ use std::sync::Arc;
 use jxc_contracts::{
     BindProductSkuRequest, CreateGoodsRequest, CreateGoodsWithDefaultSkuRequest, CreateSkuRequest,
     CreateUnitRequest, DeactivationImpactDto, EnsureDefaultProductSkuRequest, GoodsDto,
-    GoodsFlagsDto, GoodsWithDefaultSkuDto, Page as ContractPage, ProductSkuBindingDto, SkuDto,
-    UnitDto, UpdateGoodsRequest, UpdateSkuRequest,
+    GoodsFlagsDto, GoodsMergeImpactDto, GoodsMergeRequest, GoodsMergeResultDto,
+    GoodsWithDefaultSkuDto, Page as ContractPage, ProductSkuBindingDto, SkuDto,
+    SkuScanCandidateDto, SkuScanRequest, SkuScanResultDto, UnitDto, UpdateGoodsRequest,
+    UpdateSkuRequest,
 };
 use jxc_domain::{GoodsRepository, UnitRepository, *};
 
@@ -13,11 +15,23 @@ use crate::{ActorContext, AppError};
 pub struct GoodsService {
     goods: Arc<dyn GoodsRepository>,
     units: Arc<dyn UnitRepository>,
+    scale: Arc<dyn ScaleRepository>,
+    products: Arc<dyn ProductRepository>,
 }
 
 impl GoodsService {
-    pub fn new(goods: Arc<dyn GoodsRepository>, units: Arc<dyn UnitRepository>) -> Self {
-        Self { goods, units }
+    pub fn new(
+        goods: Arc<dyn GoodsRepository>,
+        units: Arc<dyn UnitRepository>,
+        scale: Arc<dyn ScaleRepository>,
+        products: Arc<dyn ProductRepository>,
+    ) -> Self {
+        Self {
+            goods,
+            units,
+            scale,
+            products,
+        }
     }
 
     pub async fn create_goods(
@@ -171,6 +185,9 @@ impl GoodsService {
     ) -> Result<GoodsDto, AppError> {
         require_master_data_write(actor.role)?;
         let mut goods = self.require_goods(actor.tenant_id, id).await?;
+        if goods.merged_to_goods_id.is_some() && request.active {
+            return Err(AppError::validation("已合并物料不能重新启用"));
+        }
         let requested_unit_name = if request.base_unit_name.trim().is_empty() {
             goods.base_unit_name.clone()
         } else {
@@ -240,6 +257,101 @@ impl GoodsService {
             .ok_or_else(|| AppError::from(DomainError::not_found("SKU 不存在")))
     }
 
+    pub async fn goods_merge_impact(
+        &self,
+        actor: ActorContext,
+        source: GoodsId,
+        target: GoodsId,
+    ) -> Result<GoodsMergeImpactDto, AppError> {
+        let impact = self
+            .goods
+            .goods_merge_impact(actor.tenant_id, source, target)
+            .await?;
+        Ok(merge_impact_dto(impact))
+    }
+
+    pub async fn merge_goods(
+        &self,
+        actor: ActorContext,
+        source: GoodsId,
+        request: GoodsMergeRequest,
+        idempotency_key: &str,
+    ) -> Result<GoodsMergeResultDto, AppError> {
+        require_master_data_write(actor.role)?;
+        let target = GoodsId::from(request.target_goods_id);
+        let result = self
+            .goods
+            .merge_goods(
+                actor.tenant_id,
+                source,
+                target,
+                actor.user_id,
+                idempotency_key,
+            )
+            .await?;
+        if let Some(json) = result.response_json {
+            return serde_json::from_str(&json)
+                .map_err(|error| AppError::infrastructure(format!("幂等响应快照损坏: {error}")));
+        }
+        Ok(merge_result_dto(result.value))
+    }
+
+    pub async fn scan_sku(
+        &self,
+        actor: ActorContext,
+        request: SkuScanRequest,
+    ) -> Result<SkuScanResultDto, AppError> {
+        let code = normalize_scan_code(&request.code)?;
+        if let Some(device_id) = request.device_id {
+            let device = self
+                .scale
+                .device(actor.tenant_id, ScaleDeviceId::from(device_id))
+                .await?
+                .ok_or_else(|| DomainError::not_found("电子秤设备不存在"))?;
+            let parsed = device.parse_barcode(&code)?;
+            let scale_code = self
+                .scale
+                .scale_code_by_plu(actor.tenant_id, device.id, &parsed.plu)
+                .await?
+                .filter(|item| item.active)
+                .ok_or_else(|| DomainError::not_found("PLU 未绑定启用商品"))?;
+            let product = self
+                .products
+                .find(actor.tenant_id, scale_code.product_id)
+                .await?
+                .ok_or_else(|| DomainError::not_found("PLU 关联的商品不存在"))?;
+            if !product.active {
+                return Err(DomainError::validation("PLU 关联的商品已停用").into());
+            }
+            let sku_id = scale_code.sku_id.ok_or_else(|| {
+                DomainError::validation("PLU 尚未关联 SKU，请先在“商品关联”中完成绑定")
+            })?;
+            let sku = self.require_sku(actor.tenant_id, sku_id).await?;
+            let goods = self.require_goods(actor.tenant_id, sku.goods_id).await?;
+            if !sku.active || !goods.active {
+                return Err(DomainError::validation("PLU 关联的物料或 SKU 已停用").into());
+            }
+            let lookup = SkuScanLookup {
+                matches: vec![SkuScanMatch {
+                    sku,
+                    goods,
+                    matched_by: vec!["scale_plu".to_string()],
+                    product_id: Some(product.id),
+                    product_code: Some(product.sku),
+                }],
+                unbound_products: Vec::new(),
+            };
+            let value = parsed.value.to_string();
+            return Ok(scan_result_dto(
+                code,
+                lookup,
+                Some((parsed.plu, parsed.value_kind.as_str().to_string(), value)),
+            ));
+        }
+        let lookup = self.goods.scan_sku(actor.tenant_id, &code).await?;
+        Ok(scan_result_dto(code, lookup, None))
+    }
+
     pub async fn create_sku(
         &self,
         actor: ActorContext,
@@ -252,6 +364,11 @@ impl GoodsService {
             .find_goods(actor.tenant_id, request.goods_id.into())
             .await?
             .ok_or_else(|| AppError::from(DomainError::not_found("物料不存在")))?;
+        if goods.merged_to_goods_id.is_some() {
+            return Err(AppError::validation(
+                "已合并物料仅保留审计记录，不能新增 SKU；请到合并目标物料下维护",
+            ));
+        }
         let rate = request.conversion_rate.parse::<Rate6>()?;
         let mut sku = Sku::new(
             actor.tenant_id,
@@ -469,6 +586,45 @@ impl GoodsService {
     }
 }
 
+fn normalize_scan_code(value: &str) -> Result<String, AppError> {
+    let compact: String = value
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_uppercase)
+        .collect();
+    // 纯数字 GTIN 允许录入空格/连字符分组；供应商编码中的连字符属于有效值。
+    let normalized = if compact.chars().all(|ch| ch.is_ascii_digit() || ch == '-') {
+        compact.replace('-', "")
+    } else {
+        compact
+    };
+    if normalized.is_empty() || normalized.chars().count() > 128 {
+        return Err(AppError::validation("条码或编码长度必须为 1-128 个字符"));
+    }
+    if !normalized
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+    {
+        return Err(AppError::validation("条码或编码包含不支持的字符"));
+    }
+    Ok(normalized)
+}
+
+#[cfg(test)]
+mod scan_normalization_tests {
+    use super::normalize_scan_code;
+
+    #[test]
+    fn gtin_separators_are_removed_but_supplier_code_hyphens_are_preserved() {
+        assert_eq!(
+            normalize_scan_code("6901 2345-6789-0").unwrap(),
+            "6901234567890"
+        );
+        assert_eq!(normalize_scan_code(" sup-001_a ").unwrap(), "SUP-001_A");
+        assert!(normalize_scan_code("bad code!").is_err());
+    }
+}
+
 fn require_master_data_write(role: Role) -> Result<(), AppError> {
     if role.can_manage_purchase() || role.can_manage_sales() || role.can_manage_inventory() {
         Ok(())
@@ -485,6 +641,11 @@ pub fn goods_response_json(goods: &Goods) -> Result<String, AppError> {
 pub fn sku_response_json(sku: &Sku) -> Result<String, AppError> {
     Ok(serde_json::to_string(&sku_dto(sku))
         .map_err(|error| AppError::infrastructure(format!("序列化 SKU 响应失败: {error}")))?)
+}
+
+pub fn goods_merge_response_json(result: &GoodsMergeResult) -> Result<String, AppError> {
+    Ok(serde_json::to_string(&merge_result_dto(result.clone()))
+        .map_err(|error| AppError::infrastructure(format!("序列化物料合并响应失败: {error}")))?)
 }
 
 pub fn goods_with_sku_response_json(goods: &Goods, sku: &Sku) -> Result<String, AppError> {
@@ -527,6 +688,93 @@ fn impact_dto(impact: DeactivationImpact) -> DeactivationImpactDto {
     }
 }
 
+fn merge_impact_dto(impact: GoodsMergeImpact) -> GoodsMergeImpactDto {
+    let blockers = impact.blockers();
+    GoodsMergeImpactDto {
+        source_goods_id: impact.source.id.as_uuid(),
+        target_goods_id: impact.target.id.as_uuid(),
+        allowed: impact.allowed(),
+        source_active: impact.source.active,
+        target_active: impact.target.active,
+        base_unit_compatible: impact.base_unit_compatible,
+        source_sku_count: impact.source_sku_count,
+        active_sku_count: impact.active_sku_count,
+        stock_row_count: impact.stock_row_count,
+        stock_warehouse_count: impact.stock_warehouse_count,
+        external_mapping_count: impact.external_mapping_count,
+        external_mapping_conflict_count: impact.external_mapping_conflict_count,
+        external_mapping_conflicts: impact.external_mapping_conflicts,
+        open_stock_bills: impact.deactivation.open_stock_bills,
+        open_legacy_orders: impact.deactivation.open_legacy_orders,
+        open_stock_bill_count: impact.deactivation.open_stock_bill_count,
+        open_legacy_order_count: impact.deactivation.open_legacy_order_count,
+        blockers,
+        history_warning:
+            "历史单据明细保留原 SKU ID，不会改写；按新物料汇总历史报表时口径会随当前归属变化。"
+                .to_string(),
+    }
+}
+
+fn merge_result_dto(result: GoodsMergeResult) -> GoodsMergeResultDto {
+    GoodsMergeResultDto {
+        source: goods_dto(&result.source),
+        target: goods_dto(&result.target),
+        moved_sku_count: result.moved_sku_count,
+        moved_external_mapping_count: result.moved_external_mapping_count,
+    }
+}
+
+fn scan_result_dto(
+    code: String,
+    lookup: SkuScanLookup,
+    scale: Option<(String, String, String)>,
+) -> SkuScanResultDto {
+    let candidates = lookup
+        .matches
+        .into_iter()
+        .map(|item| SkuScanCandidateDto {
+            sku: sku_dto(&item.sku),
+            goods: goods_dto(&item.goods),
+            matched_by: item.matched_by,
+            product_id: item.product_id.map(|id| id.as_uuid()),
+            product_code: item.product_code,
+        })
+        .collect::<Vec<_>>();
+    let (status, message) = match candidates.len() {
+        1 => (
+            "resolved",
+            format!(
+                "唯一匹配：{} · {}",
+                candidates[0].goods.name, candidates[0].sku.sku_code
+            ),
+        ),
+        0 if !lookup.unbound_products.is_empty() => (
+            "unbound",
+            "条码对应旧商品尚未绑定 SKU，请先在“商品关联”中绑定".to_string(),
+        ),
+        0 => (
+            "not_found",
+            "未找到匹配的启用 SKU、条码或商品编码".to_string(),
+        ),
+        _ => (
+            "ambiguous",
+            format!("命中 {} 个 SKU，请人工选择，不能自动绑定", candidates.len()),
+        ),
+    };
+    let unbound = lookup.unbound_products.into_iter().next();
+    SkuScanResultDto {
+        status: status.to_string(),
+        code,
+        candidates,
+        unbound_product_id: unbound.as_ref().map(|(id, _)| id.as_uuid()),
+        unbound_product_code: unbound.map(|(_, code)| code),
+        scale_plu: scale.as_ref().map(|value| value.0.clone()),
+        scale_value_kind: scale.as_ref().map(|value| value.1.clone()),
+        scale_value: scale.map(|value| value.2),
+        message,
+    }
+}
+
 fn goods_dto(goods: &Goods) -> GoodsDto {
     GoodsDto {
         id: goods.id.as_uuid(),
@@ -551,6 +799,7 @@ fn goods_dto(goods: &Goods) -> GoodsDto {
             allow_negative_stock: goods.flags.allow_negative_stock,
         },
         active: goods.active,
+        merged_to_goods_id: goods.merged_to_goods_id.map(|id| id.as_uuid()),
     }
 }
 

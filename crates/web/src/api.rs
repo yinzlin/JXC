@@ -941,6 +941,79 @@ impl ApiClient {
         .await
     }
 
+    pub async fn goods_merge_impact(
+        &self,
+        source: Uuid,
+        target: Uuid,
+    ) -> Result<GoodsMergeImpactDto, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/v2/goods/{source}/merge-impact?target_id={target}"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn merge_goods(
+        &self,
+        source: Uuid,
+        target: Uuid,
+    ) -> Result<GoodsMergeResultDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/v2/goods/{source}/merge"),
+            GoodsMergeRequest {
+                target_goods_id: target,
+            },
+        )
+        .await
+    }
+
+    pub async fn scan_sku(&self, request: SkuScanRequest) -> Result<SkuScanResultDto, String> {
+        self.write(Method::POST, "/api/v2/skus/scan", request).await
+    }
+
+    pub async fn external_mappings(
+        &self,
+        entity_type: Option<&str>,
+        source_system: Option<&str>,
+        target_id: Option<Uuid>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<ExternalMappingDto>, String> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+        if let Some(value) = entity_type.filter(|value| !value.is_empty()) {
+            query.push(("entity_type", value.to_string()));
+        }
+        if let Some(value) = source_system.filter(|value| !value.trim().is_empty()) {
+            query.push(("source_system", value.trim().to_string()));
+        }
+        if let Some(value) = target_id {
+            query.push(("target_id", value.to_string()));
+        }
+        self.get_page("/api/v2/external-mappings", &query).await
+    }
+
+    pub async fn bind_external_mapping(
+        &self,
+        request: BindExternalMappingRequest,
+    ) -> Result<ExternalMappingDto, String> {
+        self.write(Method::POST, "/api/v2/external-mappings", request)
+            .await
+    }
+
+    pub async fn unbind_external_mapping(&self, id: Uuid) -> Result<(), String> {
+        self.send::<UnbindExternalMappingResponse>(
+            Method::DELETE,
+            &format!("/api/v2/external-mappings/{id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn skus(&self) -> Result<Vec<SkuDto>, String> {
         self.send(Method::GET, "/api/v2/skus", None, true).await
     }

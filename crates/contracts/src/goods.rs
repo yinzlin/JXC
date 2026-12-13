@@ -109,6 +109,8 @@ pub struct GoodsDto {
     pub category_id: Option<Uuid>,
     pub flags: GoodsFlagsDto,
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_to_goods_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -143,6 +145,73 @@ pub struct DeactivationImpactDto {
     pub bound_product_ids: Vec<Uuid>,
     pub open_stock_bill_count: i64,
     pub open_legacy_order_count: i64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GoodsMergeRequest {
+    pub target_goods_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoodsMergeImpactDto {
+    pub source_goods_id: Uuid,
+    pub target_goods_id: Uuid,
+    pub allowed: bool,
+    pub source_active: bool,
+    pub target_active: bool,
+    pub base_unit_compatible: bool,
+    pub source_sku_count: i64,
+    pub active_sku_count: i64,
+    pub stock_row_count: i64,
+    pub stock_warehouse_count: i64,
+    pub external_mapping_count: i64,
+    pub external_mapping_conflict_count: i64,
+    pub external_mapping_conflicts: Vec<String>,
+    pub open_stock_bills: Vec<String>,
+    pub open_legacy_orders: Vec<String>,
+    pub open_stock_bill_count: i64,
+    pub open_legacy_order_count: i64,
+    pub blockers: Vec<String>,
+    pub history_warning: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoodsMergeResultDto {
+    pub source: GoodsDto,
+    pub target: GoodsDto,
+    pub moved_sku_count: i64,
+    pub moved_external_mapping_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SkuScanRequest {
+    pub code: String,
+    /// 指定电子秤设备时，先按设备规则解析称码，再定位 PLU 绑定的 SKU。
+    #[serde(default)]
+    pub device_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkuScanCandidateDto {
+    pub sku: SkuDto,
+    pub goods: GoodsDto,
+    pub matched_by: Vec<String>,
+    pub product_id: Option<Uuid>,
+    pub product_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkuScanResultDto {
+    /// resolved = 唯一 SKU；ambiguous = 多 SKU；unbound = 仅找到未绑定旧商品；not_found = 无匹配。
+    pub status: String,
+    pub code: String,
+    pub candidates: Vec<SkuScanCandidateDto>,
+    pub unbound_product_id: Option<Uuid>,
+    pub unbound_product_code: Option<String>,
+    pub scale_plu: Option<String>,
+    pub scale_value_kind: Option<String>,
+    pub scale_value: Option<String>,
     pub message: String,
 }
 
