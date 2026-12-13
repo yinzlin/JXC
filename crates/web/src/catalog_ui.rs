@@ -375,6 +375,8 @@ pub(super) fn NamingPanel(
     display_sort_order: Option<i32>,
     revision: Signal<u64>,
     admin: bool,
+    #[props(default)] aggregate_goods_id: Option<Uuid>,
+    #[props(default)] current_product_id: Option<Uuid>,
     on_alias_changed: EventHandler<()>,
 ) -> Element {
     let is_name_alias = alias_type == "name";
@@ -402,7 +404,10 @@ pub(super) fn NamingPanel(
         let _ = revision();
         let _ = refresh();
         spawn(async move {
-            match ApiClient::new().aliases(owner, id).await {
+            match ApiClient::new()
+                .aliases_for_goods(owner, id, aggregate_goods_id)
+                .await
+            {
                 Ok(page) => aliases.set(page.items),
                 Err(message) => error.set(Some(message)),
             }
@@ -457,7 +462,7 @@ pub(super) fn NamingPanel(
                             });
                         },
                         option { value: "", selected: display_sort_order.is_none(), "使用主名称" }
-                        for alias in aliases().into_iter().filter(|alias| alias.active && alias.alias_type == alias_type) {
+                        for alias in aliases().into_iter().filter(|alias| alias.active && alias.alias_type == alias_type && current_product_id.map(|id| alias.owner_id == id).unwrap_or(true)) {
                             option {
                                 key: "{alias.id}",
                                 value: "{alias.sort_order}",
@@ -507,7 +512,9 @@ pub(super) fn NamingPanel(
                             }
                             td { span { class: if alias.active { "tag green" } else { "tag" }, if alias.active { "启用" } else { "停用" } } }
                             td {
-                                if admin {
+                                if admin && current_product_id.is_some() && current_product_id != Some(alias.owner_id) {
+                                    span { class: "muted", "其他旧商品记录，请到对应商品维护" }
+                                } else if admin {
                                     div { class: "alias-op",
                                         if alias.source != "rename" {
                                             input {
@@ -584,6 +591,7 @@ pub(super) fn ProductBarcodesPanel(
     product_id: Uuid,
     revision: Signal<u64>,
     admin: bool,
+    #[props(default)] sku_id: Option<Uuid>,
 ) -> Element {
     let mut barcodes = use_signal(Vec::<ProductBarcodeDto>::new);
     let mut loading = use_signal(|| true);
@@ -605,7 +613,16 @@ pub(super) fn ProductBarcodesPanel(
         loading.set(true);
         spawn(async move {
             match ApiClient::new().product_barcodes(product_id).await {
-                Ok(items) => barcodes.set(items),
+                Ok(items) => barcodes.set(
+                    items
+                        .into_iter()
+                        .filter(|item| {
+                            sku_id
+                                .map(|id| item.sku_id == Some(id) || item.sku_id.is_none())
+                                .unwrap_or(true)
+                        })
+                        .collect(),
+                ),
                 Err(message) => error.set(Some(message)),
             }
             loading.set(false);
@@ -688,6 +705,7 @@ pub(super) fn ProductBarcodesPanel(
                                 let request = CreateProductBarcodeRequest {
                                     code_type: code_type(),
                                     code_value: code_value(),
+                                    sku_id,
                                     is_primary: is_primary(),
                                     valid_from: from,
                                     valid_to: to,
@@ -1139,7 +1157,7 @@ fn drag_state(entered: bool, depth: i32) -> i32 {
 }
 
 #[component]
-pub(super) fn ImageUrlField(value: Signal<String>) -> Element {
+pub(super) fn ImageUrlField(value: Signal<String>, #[props(default)] disabled: bool) -> Element {
     let mut value = value;
     let mut local_error = use_signal(|| None::<String>);
     let mut drag_depth = use_signal(|| 0_i32);
@@ -1152,15 +1170,16 @@ pub(super) fn ImageUrlField(value: Signal<String>) -> Element {
                 class: "image-field-body",
                 ondragenter: move |event: Event<DragData>| {
                     event.prevent_default();
-                    drag_depth.set(drag_state(true, drag_depth()));
+                    if !disabled { drag_depth.set(drag_state(true, drag_depth())); }
                 },
                 ondragover: move |event: Event<DragData>| event.prevent_default(),
                 ondragleave: move |event: Event<DragData>| {
                     event.prevent_default();
-                    drag_depth.set(drag_state(false, drag_depth()));
+                    if !disabled { drag_depth.set(drag_state(false, drag_depth())); }
                 },
                 ondrop: move |event: Event<DragData>| {
                     event.prevent_default();
+                    if disabled { return; }
                     drag_depth.set(0);
                     let files = event.data().data_transfer().files();
                     let Some(file) = files.first().cloned() else {
@@ -1181,13 +1200,15 @@ pub(super) fn ImageUrlField(value: Signal<String>) -> Element {
                         r#type: "text",
                         placeholder: "https://… 粘贴图片链接",
                         value: "{current}",
+                        disabled,
                         oninput: move |event| { value.set(event.value()); local_error.set(None); },
                     }
                     div { class: "image-field-actions",
-                        label { class: "image-field-upload",
+                        label { class: if disabled { "image-field-upload disabled" } else { "image-field-upload" },
                             "选择本地图片"
                             input {
                                 r#type: "file",
+                                disabled,
                                 accept: "image/png,image/jpeg,image/gif,image/webp,image/bmp",
                                 onchange: move |event: Event<FormData>| {
                                     let Some(file) = event.data().files().first().cloned() else { return; };
@@ -1199,6 +1220,7 @@ pub(super) fn ImageUrlField(value: Signal<String>) -> Element {
                             button {
                                 r#type: "button",
                                 class: "ghost",
+                                disabled,
                                 onclick: move |_| { value.set(String::new()); local_error.set(None); },
                                 "移除图片"
                             }

@@ -927,6 +927,175 @@ impl GoodsRepository for SqliteGoodsRepository {
         })
     }
 
+    async fn find_binding_for_sku(
+        &self,
+        tenant_id: TenantId,
+        sku_id: SkuId,
+    ) -> Result<Option<ProductSkuBinding>, DomainError> {
+        find_binding_for_sku_pool_sqlite(&self.pool, tenant_id, sku_id).await
+    }
+
+    async fn ensure_legacy_product_for_sku(
+        &self,
+        tenant_id: TenantId,
+        sku_id: SkuId,
+        actor: UserId,
+        idempotency_key: &str,
+    ) -> Result<ProductSkuBinding, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(domain_db_error)?;
+        let reference = sku_id.to_string();
+        let inserted = reserve_goods_key(
+            &mut tx,
+            tenant_id,
+            idempotency_key,
+            "goods.ensure_legacy_product",
+            "sku",
+            &reference,
+        )
+        .await?;
+        if let Some(existing) = load_binding_for_sku_tx(&mut tx, tenant_id, sku_id).await? {
+            tx.commit().await.map_err(domain_db_error)?;
+            return Ok(existing);
+        }
+        if !inserted {
+            return Err(DomainError::conflict(
+                "幂等键对应的首次旧商品绑定已不存在，请使用新的幂等键重试",
+            ));
+        }
+        let row = sqlx::query(
+            "SELECT s.sku_code,s.package_spec,s.unit_id,\
+                    COALESCE(u.name,base_u.name) AS unit_name,\
+                    g.name AS goods_name,g.spec_base,g.category_id,g.image_url,\
+                    g.purchase_allowed,g.sales_allowed,g.production_consumable,g.manufactured,\
+                    g.track_inventory,g.allow_negative_stock \
+             FROM skus s JOIN goods g ON g.tenant_id=s.tenant_id AND g.id=s.goods_id \
+             LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id \
+             LEFT JOIN units base_u ON base_u.tenant_id=g.tenant_id AND base_u.id=g.base_unit_id \
+             WHERE s.tenant_id=?1 AND s.id=?2",
+        )
+        .bind(tenant_id.to_string())
+        .bind(sku_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(domain_db_error)?
+        .ok_or_else(|| DomainError::not_found("SKU 不存在"))?;
+        let code = support::text(&row, "sku_code")?;
+        let name = support::text(&row, "goods_name")?;
+        let spec = support::optional_text(&row, "package_spec")?
+            .or_else(|| support::optional_text(&row, "spec_base").ok().flatten());
+        let unit_name = support::optional_text(&row, "unit_name")?
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| DomainError::validation("SKU 缺少交易单位，无法建立旧商品资料"))?;
+        let product = Product::new_with_category(
+            tenant_id,
+            code.clone(),
+            name,
+            spec,
+            unit_name,
+            optional_id(&row, "category_id")?,
+        )?;
+        let mut product = product;
+        product.image_url =
+            support::optional_text(&row, "image_url")?.filter(|url| url.trim().len() <= 4_000_000);
+        product.attributes.purchase_allowed = support::boolean(&row, "purchase_allowed")?;
+        product.attributes.sales_allowed = support::boolean(&row, "sales_allowed")?;
+        product.attributes.production_consumable = support::boolean(&row, "production_consumable")?;
+        product.attributes.manufactured = support::boolean(&row, "manufactured")?;
+        product.attributes.track_inventory = support::boolean(&row, "track_inventory")?;
+        product.attributes.allow_negative_stock = support::boolean(&row, "allow_negative_stock")?;
+        let now = chrono::Utc::now();
+        sqlx::query(
+            "INSERT INTO products \
+             (id,tenant_id,sku,name,specification,unit,base_unit_id,category_id,purchase_allowed,\
+              sales_allowed,production_consumable,manufactured,track_inventory,allow_negative_stock,\
+              active,created_at,updated_at,image_url) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,1,?15,?15,?16)",
+        )
+        .bind(product.id.to_string())
+        .bind(tenant_id.to_string())
+        .bind(&product.sku)
+        .bind(&product.name)
+        .bind(&product.specification)
+        .bind(&product.unit)
+        .bind(product.base_unit_id.to_string())
+        .bind(product.category_id.map(|id| id.to_string()))
+        .bind(i64::from(product.attributes.purchase_allowed))
+        .bind(i64::from(product.attributes.sales_allowed))
+        .bind(i64::from(product.attributes.production_consumable))
+        .bind(i64::from(product.attributes.manufactured))
+        .bind(i64::from(product.attributes.track_inventory))
+        .bind(i64::from(product.attributes.allow_negative_stock))
+        .bind(support::timestamp(now))
+        .bind(&product.image_url)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            if error.as_database_error().is_some_and(|value| value.is_unique_violation()) {
+                DomainError::conflict(format!(
+                    "旧商品编码 {code} 已存在；请到“商品关联”选择已有 SKU 绑定，系统不会自动合并"
+                ))
+            } else {
+                domain_db_error(error)
+            }
+        })?;
+        sqlx::query(
+            "INSERT INTO product_units \
+             (id,tenant_id,product_id,name,factor_to_base,is_base,active,created_at,updated_at) \
+             VALUES (?1,?2,?3,?4,'1',1,1,?5,?5)",
+        )
+        .bind(product.base_unit_id.to_string())
+        .bind(tenant_id.to_string())
+        .bind(product.id.to_string())
+        .bind(&product.unit)
+        .bind(support::timestamp(now))
+        .execute(&mut *tx)
+        .await
+        .map_err(domain_db_error)?;
+        let binding = ProductSkuBinding {
+            tenant_id,
+            product_id: product.id,
+            sku_id,
+            created_at: now,
+        };
+        sqlx::query(
+            "INSERT INTO product_sku_bindings (tenant_id,product_id,sku_id,created_at) \
+             VALUES (?1,?2,?3,?4)",
+        )
+        .bind(tenant_id.to_string())
+        .bind(product.id.to_string())
+        .bind(sku_id.to_string())
+        .bind(support::timestamp(now))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        backfill_product_links(&mut tx, tenant_id, product.id, sku_id).await?;
+        sqlx::query(
+            "INSERT INTO audit_logs (id,tenant_id,user_id,action,object_type,object_id,detail,created_at) \
+             VALUES (?1,?2,?3,'goods.legacy_product_ensured','sku',?4,?5,?6)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(tenant_id.to_string())
+        .bind(actor.to_string())
+        .bind(sku_id.to_string())
+        .bind(
+            serde_json::json!({
+                "product_id": product.id.to_string(),
+                "product_code": product.sku,
+            })
+            .to_string(),
+        )
+        .bind(support::timestamp(now))
+        .execute(&mut *tx)
+        .await
+        .map_err(domain_db_error)?;
+        tx.commit().await.map_err(domain_db_error)?;
+        Ok(binding)
+    }
+
     async fn ensure_default_product_sku(
         &self,
         tenant_id: TenantId,
@@ -1109,6 +1278,54 @@ impl GoodsRepository for SqliteGoodsRepository {
             })
             .collect()
     }
+}
+
+async fn find_binding_for_sku_pool_sqlite(
+    pool: &SqlitePool,
+    tenant_id: TenantId,
+    sku_id: SkuId,
+) -> Result<Option<ProductSkuBinding>, DomainError> {
+    let row = sqlx::query(
+        "SELECT product_id,created_at FROM product_sku_bindings WHERE tenant_id=?1 AND sku_id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(sku_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(domain_db_error)?;
+    row.map(|row| {
+        Ok(ProductSkuBinding {
+            tenant_id,
+            product_id: parse_id(&support::text(&row, "product_id")?)?,
+            sku_id,
+            created_at: support::datetime(&row, "created_at")?,
+        })
+    })
+    .transpose()
+}
+
+async fn load_binding_for_sku_tx(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    sku_id: SkuId,
+) -> Result<Option<ProductSkuBinding>, DomainError> {
+    let row = sqlx::query(
+        "SELECT product_id,created_at FROM product_sku_bindings WHERE tenant_id=?1 AND sku_id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(sku_id.to_string())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+    row.map(|row| {
+        Ok(ProductSkuBinding {
+            tenant_id,
+            product_id: parse_id(&support::text(&row, "product_id")?)?,
+            sku_id,
+            created_at: support::datetime(&row, "created_at")?,
+        })
+    })
+    .transpose()
 }
 
 async fn load_binding(

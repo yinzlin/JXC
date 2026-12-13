@@ -127,6 +127,7 @@ impl PriceStrategyRepository for SqlitePriceStrategyRepository {
         tenant_id: TenantId,
         kind: Option<PriceStrategyKind>,
         product_id: Option<ProductId>,
+        sku_id: Option<SkuId>,
         partner_id: Option<PartnerId>,
         pagination: Pagination,
     ) -> Result<Page<PriceStrategy>, DomainError> {
@@ -138,6 +139,9 @@ impl PriceStrategyRepository for SqlitePriceStrategyRepository {
         }
         if let Some(pid) = product_id {
             count_qb.push(" AND product_id=").push_bind(pid.to_string());
+        }
+        if let Some(id) = sku_id {
+            count_qb.push(" AND sku_id=").push_bind(id.to_string());
         }
         if let Some(pid) = partner_id {
             count_qb.push(" AND partner_id=").push_bind(pid.to_string());
@@ -157,6 +161,9 @@ impl PriceStrategyRepository for SqlitePriceStrategyRepository {
         }
         if let Some(pid) = product_id {
             list_qb.push(" AND product_id=").push_bind(pid.to_string());
+        }
+        if let Some(id) = sku_id {
+            list_qb.push(" AND sku_id=").push_bind(id.to_string());
         }
         if let Some(pid) = partner_id {
             list_qb.push(" AND partner_id=").push_bind(pid.to_string());

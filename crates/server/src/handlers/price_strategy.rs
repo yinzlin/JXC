@@ -16,6 +16,7 @@ use crate::{
 pub struct PriceStrategyQuery {
     pub kind: Option<String>,
     pub product_id: Option<String>,
+    pub sku_id: Option<String>,
     pub partner_id: Option<String>,
 }
 
@@ -34,6 +35,7 @@ pub async fn list_price_strategies(
             actor(&context),
             query.kind,
             query.product_id,
+            query.sku_id,
             query.partner_id,
         )
         .await?;

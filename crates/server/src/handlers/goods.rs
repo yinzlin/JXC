@@ -146,6 +146,28 @@ pub async fn scan_sku(
     ok(state.goods.scan_sku(context.actor, request).await?)
 }
 
+pub async fn sku_legacy_product(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Result<Json<ApiResponse<SkuLegacyProductDto>>, ApiErrorResponse> {
+    let id = parse_uuid(&id, "SKU ID")?.into();
+    ok(state.goods.sku_legacy_product(context.actor, id).await?)
+}
+
+pub async fn ensure_legacy_product_for_sku(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+    IdempotencyKey(key): IdempotencyKey,
+) -> Result<Json<ApiResponse<SkuLegacyProductDto>>, ApiErrorResponse> {
+    let id = parse_uuid(&id, "SKU ID")?.into();
+    ok(state
+        .goods
+        .ensure_legacy_product_for_sku(context.actor, id, &key)
+        .await?)
+}
+
 pub async fn create_sku(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,

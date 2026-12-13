@@ -36,6 +36,7 @@ impl PriceStrategyService {
         actor: ActorContext,
         kind: Option<String>,
         product_id: Option<String>,
+        sku_id: Option<String>,
         partner_id: Option<String>,
     ) -> Result<Vec<PriceStrategyDto>, AppError> {
         require_admin(actor.role)?;
@@ -51,6 +52,12 @@ impl PriceStrategyService {
                     .map_err(|_| DomainError::validation("商品ID格式无效"))
             })
             .transpose()?;
+        let sku_id = sku_id
+            .map(|p| {
+                jxc_domain::SkuId::from_str(&p)
+                    .map_err(|_| DomainError::validation("SKU ID格式无效"))
+            })
+            .transpose()?;
         let partner = partner_id
             .map(|p| {
                 jxc_domain::PartnerId::from_str(&p)
@@ -59,7 +66,14 @@ impl PriceStrategyService {
             .transpose()?;
         let page = self
             .repo
-            .list(actor.tenant_id, kind_enum, pid, partner, Default::default())
+            .list(
+                actor.tenant_id,
+                kind_enum,
+                pid,
+                sku_id,
+                partner,
+                Default::default(),
+            )
             .await?;
         let mut result = Vec::new();
         for strategy in page.items {

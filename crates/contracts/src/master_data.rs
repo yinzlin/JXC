@@ -246,6 +246,9 @@ pub struct ProductBarcodeDto {
 pub struct CreateProductBarcodeRequest {
     pub code_type: String,
     pub code_value: String,
+    /// 新模型页面可显式指定 SKU；旧页面省略时仍按旧商品默认绑定回填。
+    #[serde(default)]
+    pub sku_id: Option<Uuid>,
     #[serde(default)]
     pub is_primary: bool,
     #[serde(default)]

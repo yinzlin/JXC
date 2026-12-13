@@ -845,6 +845,20 @@ impl CatalogService {
         let code_type = BarcodeType::parse(&request.code_type)?;
         let mut barcode =
             ProductBarcode::new(actor.tenant_id, product_id, code_type, request.code_value)?;
+        if let Some(sku_id) = request.sku_id {
+            let sku_id = sku_id.into();
+            let binding = self
+                .catalog
+                .product_sku_binding(actor.tenant_id, product_id)
+                .await?
+                .ok_or_else(|| {
+                    DomainError::validation("旧商品尚未绑定 SKU，不能指定新模型条码归属")
+                })?;
+            if binding.sku_id != sku_id {
+                return Err(DomainError::validation("指定 SKU 与旧商品绑定不一致").into());
+            }
+            barcode.sku_id = Some(sku_id);
+        }
         barcode.set_validity(request.valid_from, request.valid_to)?;
         barcode.set_primary(request.is_primary)?;
         Ok(product_barcode_dto(
@@ -1097,6 +1111,7 @@ impl CatalogService {
         actor: ActorContext,
         owner_kind: NameOwnerKind,
         owner_id: uuid::Uuid,
+        goods_id: Option<uuid::Uuid>,
         limit: Option<i64>,
         offset: Option<i64>,
     ) -> Result<Page<AliasDto>, AppError> {
@@ -1108,6 +1123,7 @@ impl CatalogService {
                 actor.tenant_id,
                 owner_kind,
                 owner_id,
+                goods_id.map(Into::into),
                 pagination(limit, offset)?,
             )
             .await?;
@@ -1309,14 +1325,15 @@ impl CatalogService {
             .product_partner_link(actor.tenant_id, id)
             .await?
             .ok_or_else(|| DomainError::not_found("商品关系不存在或不属于当前租户"))?;
-        if link.product_id != product_id
-            || link.partner_id != partner_id
-            || link.partner_role != role
-        {
-            return Err(DomainError::validation("商品关系身份与请求不一致").into());
+        if link.partner_id != partner_id || link.partner_role != role {
+            return Err(DomainError::validation("往来单位与角色创建后不可变更").into());
+        }
+        // 按物料聚合时可能展示同物料其他旧商品的关系；编辑仍写记录自身的 product_id。
+        if link.product_id != product_id {
+            return Err(DomainError::validation("商品关系归属与请求不一致").into());
         }
         if request.active {
-            self.validate_link(actor.tenant_id, product_id, partner_id, role)
+            self.validate_link(actor.tenant_id, link.product_id, partner_id, role)
                 .await?;
         }
         link.update(request.product_name, request.product_code, request.active)?;

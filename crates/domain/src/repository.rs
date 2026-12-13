@@ -214,6 +214,11 @@ pub trait CatalogRepository: Send + Sync {
         tenant_id: TenantId,
         code_value: &str,
     ) -> Result<Option<ProductBarcode>, DomainError>;
+    async fn product_sku_binding(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Option<crate::ProductSkuBinding>, DomainError>;
     async fn all_barcodes_with_sku(
         &self,
         tenant_id: TenantId,
@@ -237,6 +242,7 @@ pub trait CatalogRepository: Send + Sync {
         tenant_id: TenantId,
         owner_kind: NameOwnerKind,
         owner_id: uuid::Uuid,
+        goods_id: Option<crate::GoodsId>,
         pagination: Pagination,
     ) -> Result<Page<Alias>, DomainError>;
     async fn product_partner_link(
@@ -427,6 +433,7 @@ pub trait PriceStrategyRepository: Send + Sync {
         tenant_id: TenantId,
         kind: Option<crate::PriceStrategyKind>,
         product_id: Option<crate::ProductId>,
+        sku_id: Option<crate::SkuId>,
         partner_id: Option<crate::PartnerId>,
         pagination: Pagination,
     ) -> Result<Page<crate::PriceStrategy>, DomainError>;

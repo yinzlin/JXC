@@ -11,6 +11,7 @@ use std::{
 
 use jxc_contracts::{
     ApiResponse, GoodsDto, GoodsWithDefaultSkuDto, LoginRequest, LoginResponse, Page, SkuDto,
+    SkuLegacyProductDto,
 };
 use reqwest::{
     Method, StatusCode,
@@ -177,6 +178,230 @@ fn create_simple(
             "conversion_rate": "1"
         }),
     )
+}
+
+#[test]
+fn sku_legacy_product_bridge_http_is_idempotent_and_keeps_admin_legacy_permissions() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let created = create_simple(&server, &admin, "HTTP-BRIDGE-1", "http-bridge-goods-0001");
+    let sku_path = format!("/api/v2/skus/{}/legacy-product", created.sku.id);
+
+    let anonymous = server.client();
+    assert_eq!(
+        server.get(&anonymous, &sku_path).status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server
+            .write_response(
+                &anonymous,
+                Method::POST,
+                &format!("{sku_path}/ensure"),
+                "http-bridge-anonymous-0001",
+                json!({}),
+            )
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let before: SkuLegacyProductDto = decode(server.get(&admin, &sku_path));
+    assert!(!before.bound);
+    assert_eq!(before.product_id, None);
+    let ensured: SkuLegacyProductDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("{sku_path}/ensure"),
+        "http-bridge-ensure-0001",
+        json!({}),
+    );
+    assert!(ensured.bound);
+    assert_eq!(ensured.sku_id, created.sku.id);
+    assert!(ensured.product_id.is_some());
+    assert_eq!(
+        ensured.product_code.as_deref(),
+        Some(created.sku.sku_code.to_uppercase().as_str())
+    );
+    let replayed: SkuLegacyProductDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("{sku_path}/ensure"),
+        "http-bridge-ensure-0001",
+        json!({}),
+    );
+    assert_eq!(replayed.product_id, ensured.product_id);
+    let after: SkuLegacyProductDto = decode(server.get(&admin, &sku_path));
+    assert_eq!(after.product_id, ensured.product_id);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    runtime.block_on(async {
+        let password_hash: String =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+             VALUES (?1,?2,'bridge-sales',?3,'桥接销售员','sales',1)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(login.user.tenant_id.to_string())
+        .bind(password_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    });
+
+    let sales = server.client();
+    server.login(&sales, "bridge-sales");
+    let sales_view: SkuLegacyProductDto = decode(server.get(&sales, &sku_path));
+    assert_eq!(sales_view.product_id, ensured.product_id);
+    let sales_replay: SkuLegacyProductDto = server.write(
+        &sales,
+        Method::POST,
+        &format!("{sku_path}/ensure"),
+        "http-bridge-sales-ensure-0001",
+        json!({}),
+    );
+    assert_eq!(sales_replay.product_id, ensured.product_id);
+
+    let product_id = ensured.product_id.unwrap();
+    assert_eq!(
+        server
+            .write_response(
+                &sales,
+                Method::POST,
+                &format!("/api/products/{product_id}/barcodes"),
+                "http-bridge-sales-barcode-0001",
+                json!({
+                    "code_type": "supplier",
+                    "code_value": "HTTP-BRIDGE-BARCODE-1",
+                    "sku_id": created.sku.id,
+                    "is_primary": false
+                }),
+            )
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .get(
+                &sales,
+                &format!("/api/price-strategies?sku_id={}", created.sku.id)
+            )
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let barcode: jxc_contracts::ProductBarcodeDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/products/{product_id}/barcodes"),
+        "http-bridge-admin-barcode-0001",
+        json!({
+            "code_type": "supplier",
+            "code_value": "HTTP-BRIDGE-BARCODE-2",
+            "sku_id": created.sku.id,
+            "is_primary": false
+        }),
+    );
+    assert_eq!(barcode.sku_id, Some(created.sku.id));
+
+    let alias: jxc_contracts::AliasDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/products/{product_id}/aliases"),
+        "http-bridge-admin-alias-0001",
+        json!({ "name": "HTTP 桥接别名", "alias_type": "name" }),
+    );
+    let aliases: Page<jxc_contracts::AliasDto> = decode(server.get(
+        &admin,
+        &format!(
+            "/api/products/{product_id}/aliases?goods_id={}&limit=100&offset=0",
+            created.goods.id
+        ),
+    ));
+    assert_eq!(aliases.total, 1);
+    assert_eq!(aliases.items[0].id, alias.id);
+
+    let partner_link: jxc_contracts::ProductPartnerLinkDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/product-partner-links",
+        "http-bridge-partner-link-0001",
+        json!({
+            "product_id": product_id,
+            "partner_id": null,
+            "partner_role": "supplier",
+            "product_name": "HTTP 供应商商品名",
+            "product_code": "SUP-HTTP-BRIDGE-1"
+        }),
+    );
+    let links: Page<jxc_contracts::ProductPartnerLinkDto> = decode(server.get(
+        &admin,
+        &format!("/api/product-partner-links?product_id={product_id}&role=supplier&limit=50&offset=0"),
+    ));
+    assert_eq!(links.total, 1);
+    assert_eq!(links.items[0].goods_id, Some(created.goods.id));
+    let updated_link: jxc_contracts::ProductPartnerLinkDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/product-partner-links/{}", partner_link.id),
+        "http-bridge-partner-link-0002",
+        json!({
+            "product_id": product_id,
+            "partner_id": null,
+            "partner_role": "supplier",
+            "product_name": "HTTP 供应商商品名（更新）",
+            "product_code": "SUP-HTTP-BRIDGE-1",
+            "active": true
+        }),
+    );
+    assert_eq!(updated_link.product_id, product_id);
+    assert_eq!(
+        updated_link.product_name.as_deref(),
+        Some("HTTP 供应商商品名（更新）")
+    );
+
+    let other_sku: SkuDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/skus",
+        "http-bridge-other-sku-0001",
+        json!({
+            "goods_id": created.goods.id,
+            "sku_code": "HTTP-BRIDGE-OTHER",
+            "unit_name": "枚",
+            "conversion_rate": "1",
+            "active": true
+        }),
+    );
+    let mismatched = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/products/{product_id}/barcodes"),
+        "http-bridge-mismatch-barcode-0001",
+        json!({
+            "code_type": "supplier",
+            "code_value": "HTTP-BRIDGE-BARCODE-3",
+            "sku_id": other_sku.id,
+            "is_primary": false
+        }),
+    );
+    assert_eq!(mismatched.status(), StatusCode::BAD_REQUEST);
+
+    let strategies: Vec<jxc_contracts::PriceStrategyDto> = decode(server.get(
+        &admin,
+        &format!("/api/price-strategies?sku_id={}", created.sku.id),
+    ));
+    assert!(strategies.is_empty());
 }
 
 #[test]

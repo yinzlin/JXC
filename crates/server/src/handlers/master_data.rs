@@ -38,6 +38,7 @@ pub struct ListQuery {
     pub kind: Option<String>,
     pub role: Option<String>,
     pub category_id: Option<Uuid>,
+    pub goods_id: Option<Uuid>,
     #[serde(default)]
     pub include_descendants: bool,
     #[serde(default, deserialize_with = "deserialize_role_query")]
@@ -578,6 +579,7 @@ pub async fn list_aliases(
                 actor(&context),
                 owner_kind_from_path(uri.path())?,
                 id,
+                query.goods_id,
                 query.limit,
                 query.offset,
             )

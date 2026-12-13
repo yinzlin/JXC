@@ -2097,7 +2097,7 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
         sqlx::query(
             "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at, sku_id) \
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,\
-               (SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=?2 AND b.product_id=?3))",
+               COALESCE(?12,(SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=?2 AND b.product_id=?3)))",
         )
         .bind(barcode.id.to_string())
         .bind(barcode.tenant_id.to_string())
@@ -2110,6 +2110,7 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
         .bind(barcode.valid_to.map(|date| date.to_string()))
         .bind(timestamp(barcode.created_at))
         .bind(timestamp(barcode.updated_at))
+        .bind(barcode.sku_id.map(|id| id.to_string()))
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
@@ -2248,7 +2249,7 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
                 .map_err(InfraError::from)?;
             }
             sqlx::query(
-                "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at, sku_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11, (SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=?2 AND b.product_id=?3)) ON CONFLICT (id) DO UPDATE SET product_id=excluded.product_id, code_type=excluded.code_type, code_value=excluded.code_value, is_primary=excluded.is_primary, active=excluded.active, valid_from=excluded.valid_from, valid_to=excluded.valid_to, updated_at=excluded.updated_at, sku_id=excluded.sku_id",
+                "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at, sku_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11, COALESCE(?12,(SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=?2 AND b.product_id=?3))) ON CONFLICT (id) DO UPDATE SET product_id=excluded.product_id, code_type=excluded.code_type, code_value=excluded.code_value, is_primary=excluded.is_primary, active=excluded.active, valid_from=excluded.valid_from, valid_to=excluded.valid_to, updated_at=excluded.updated_at, sku_id=excluded.sku_id",
             )
             .bind(barcode.id.to_string())
             .bind(tenant_id.to_string())
@@ -2261,6 +2262,7 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
             .bind(barcode.valid_to.map(|date| date.to_string()))
             .bind(timestamp(barcode.created_at))
             .bind(timestamp(barcode.updated_at))
+            .bind(barcode.sku_id.map(|id| id.to_string()))
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;

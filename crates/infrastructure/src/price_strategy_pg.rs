@@ -11,7 +11,7 @@ use uuid::Uuid;
 use jxc_application::{AppError, PriceStrategyWritePort};
 use jxc_domain::{
     DomainError, Page, Pagination, PartnerId, PartnerRole, PriceStrategy, PriceStrategyId,
-    PriceStrategyKind, PriceStrategyRepository, ProductId, TenantId,
+    PriceStrategyKind, PriceStrategyRepository, ProductId, SkuId, TenantId,
 };
 
 use crate::{
@@ -158,6 +158,7 @@ impl PriceStrategyRepository for PgPriceStrategyRepository {
         tenant_id: TenantId,
         kind: Option<PriceStrategyKind>,
         product_id: Option<ProductId>,
+        sku_id: Option<SkuId>,
         partner_id: Option<PartnerId>,
         pagination: Pagination,
     ) -> Result<Page<PriceStrategy>, DomainError> {
@@ -171,6 +172,9 @@ impl PriceStrategyRepository for PgPriceStrategyRepository {
             count
                 .push(" AND product_id=")
                 .push_bind(product_id.as_uuid());
+        }
+        if let Some(id) = sku_id {
+            count.push(" AND sku_id=").push_bind(id.as_uuid());
         }
         if let Some(partner_id) = partner_id {
             count
@@ -194,6 +198,9 @@ impl PriceStrategyRepository for PgPriceStrategyRepository {
             query
                 .push(" AND product_id=")
                 .push_bind(product_id.as_uuid());
+        }
+        if let Some(id) = sku_id {
+            query.push(" AND sku_id=").push_bind(id.as_uuid());
         }
         if let Some(partner_id) = partner_id {
             query

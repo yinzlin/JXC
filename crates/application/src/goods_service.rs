@@ -5,8 +5,8 @@ use jxc_contracts::{
     CreateUnitRequest, DeactivationImpactDto, EnsureDefaultProductSkuRequest, GoodsDto,
     GoodsFlagsDto, GoodsMergeImpactDto, GoodsMergeRequest, GoodsMergeResultDto,
     GoodsWithDefaultSkuDto, Page as ContractPage, ProductSkuBindingDto, SkuDto,
-    SkuScanCandidateDto, SkuScanRequest, SkuScanResultDto, UnitDto, UpdateGoodsRequest,
-    UpdateSkuRequest,
+    SkuLegacyProductDto, SkuScanCandidateDto, SkuScanRequest, SkuScanResultDto, UnitDto,
+    UpdateGoodsRequest, UpdateSkuRequest,
 };
 use jxc_domain::{GoodsRepository, UnitRepository, *};
 
@@ -350,6 +350,63 @@ impl GoodsService {
         }
         let lookup = self.goods.scan_sku(actor.tenant_id, &code).await?;
         Ok(scan_result_dto(code, lookup, None))
+    }
+
+    pub async fn sku_legacy_product(
+        &self,
+        actor: ActorContext,
+        sku_id: SkuId,
+    ) -> Result<SkuLegacyProductDto, AppError> {
+        self.require_sku(actor.tenant_id, sku_id).await?;
+        let binding = self
+            .goods
+            .find_binding_for_sku(actor.tenant_id, sku_id)
+            .await?;
+        let Some(binding) = binding else {
+            return Ok(SkuLegacyProductDto {
+                sku_id: sku_id.as_uuid(),
+                product_id: None,
+                product_code: None,
+                product_name: None,
+                bound: false,
+            });
+        };
+        let product = self
+            .products
+            .find(actor.tenant_id, binding.product_id)
+            .await?;
+        Ok(SkuLegacyProductDto {
+            sku_id: sku_id.as_uuid(),
+            product_id: Some(binding.product_id.as_uuid()),
+            product_code: product.as_ref().map(|item| item.sku.clone()),
+            product_name: product.map(|item| item.name),
+            bound: true,
+        })
+    }
+
+    pub async fn ensure_legacy_product_for_sku(
+        &self,
+        actor: ActorContext,
+        sku_id: SkuId,
+        idempotency_key: &str,
+    ) -> Result<SkuLegacyProductDto, AppError> {
+        require_master_data_write(actor.role)?;
+        self.require_sku(actor.tenant_id, sku_id).await?;
+        let binding = self
+            .goods
+            .ensure_legacy_product_for_sku(actor.tenant_id, sku_id, actor.user_id, idempotency_key)
+            .await?;
+        let product = self
+            .products
+            .find(actor.tenant_id, binding.product_id)
+            .await?;
+        Ok(SkuLegacyProductDto {
+            sku_id: sku_id.as_uuid(),
+            product_id: Some(binding.product_id.as_uuid()),
+            product_code: product.as_ref().map(|item| item.sku.clone()),
+            product_name: product.map(|item| item.name),
+            bound: true,
+        })
     }
 
     pub async fn create_sku(

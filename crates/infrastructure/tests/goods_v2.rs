@@ -1,9 +1,16 @@
 #![cfg(feature = "sqlite")]
 
-use jxc_application::{MasterDataWritePort, Migrator};
+use chrono::Utc;
+use jxc_application::{
+    MasterDataWritePort, Migrator, PriceStrategyWritePort, ProductBarcodeWritePort,
+};
 use jxc_domain::*;
-use jxc_infrastructure::{SqliteGoodsRepository, SqliteMasterDataWriter, SqliteMigrator};
+use jxc_infrastructure::{
+    SqliteCatalogRepository, SqliteGoodsRepository, SqliteMasterDataWriter, SqliteMigrator,
+    SqlitePriceStrategyRepository, SqlitePriceStrategyWriter,
+};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use uuid::Uuid;
 
 async fn fixture() -> (sqlx::SqlitePool, TenantId, UnitId) {
     let options = SqliteConnectOptions::new()
@@ -932,6 +939,362 @@ async fn sku_scan_distinguishes_unique_ambiguous_and_unbound_legacy_products() {
     assert!(unbound.matches.is_empty());
     assert_eq!(unbound.unbound_products.len(), 1);
     assert_eq!(unbound.unbound_products[0].0, product.id);
+}
+
+#[tokio::test]
+async fn legacy_product_bridge_is_idempotent_conflict_safe_and_backfills_master_data() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let goods_repo = SqliteGoodsRepository::new(pool.clone());
+    let mut goods_entity = goods(tenant, unit_id);
+    goods_entity.goods_code = "G-BRIDGE".into();
+    goods_entity.image_url = Some("https://example.test/bridge.png".into());
+    goods_repo.create_goods(&goods_entity).await.unwrap();
+    let sku = Sku::new(
+        tenant,
+        goods_entity.id,
+        "SKU-BRIDGE-001",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        Some("30枚/盒".into()),
+        None,
+    )
+    .unwrap();
+    goods_repo.create_sku(&sku).await.unwrap();
+    let actor: String =
+        sqlx::query_scalar("SELECT id FROM users WHERE tenant_id=?1 AND username='admin'")
+            .bind(tenant.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let actor = parse_test_id::<UserId>(&actor);
+
+    assert!(
+        goods_repo
+            .find_binding_for_sku(tenant, sku.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let first = goods_repo
+        .ensure_legacy_product_for_sku(tenant, sku.id, actor, "bridge-create-key-0001")
+        .await
+        .unwrap();
+    assert_eq!(first.sku_id, sku.id);
+    let product_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM products WHERE tenant_id=?1 AND sku=?2")
+            .bind(tenant.to_string())
+            .bind(sku.sku_code.to_uppercase())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(product_count, 1);
+    let product_row: (String, String, String, Option<String>) =
+        sqlx::query_as("SELECT id,name,unit,image_url FROM products WHERE tenant_id=?1 AND sku=?2")
+            .bind(tenant.to_string())
+            .bind(sku.sku_code.to_uppercase())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(product_row.1, goods_entity.name);
+    assert_eq!(product_row.2, "枚");
+    assert_eq!(
+        product_row.3.as_deref(),
+        Some("https://example.test/bridge.png")
+    );
+    let unit_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM product_units WHERE tenant_id=?1 AND product_id=?2 AND factor_to_base='1'")
+            .bind(tenant.to_string())
+            .bind(&product_row.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unit_count, 1);
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE tenant_id=?1 AND action='goods.legacy_product_ensured' AND object_id=?2",
+    )
+    .bind(tenant.to_string())
+    .bind(sku.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1);
+
+    let replay = goods_repo
+        .ensure_legacy_product_for_sku(tenant, sku.id, actor, "bridge-create-key-0002")
+        .await
+        .unwrap();
+    assert_eq!(replay.product_id, first.product_id);
+    let product_count_after_replay: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM products WHERE tenant_id=?1 AND sku=?2")
+            .bind(tenant.to_string())
+            .bind(sku.sku_code.to_uppercase())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(product_count_after_replay, 1);
+
+    // 新 SKU 编码已被未绑定的旧商品占用时，不能自动合并。
+    let mut other_goods = goods(tenant, unit_id);
+    other_goods.goods_code = "G-BRIDGE-CONFLICT".into();
+    goods_repo.create_goods(&other_goods).await.unwrap();
+    let existing_product = Product::new(
+        tenant,
+        "SKU-BRIDGE-CONFLICT".into(),
+        "已有旧商品编码".into(),
+        None,
+        "枚".into(),
+    )
+    .unwrap();
+    SqliteMasterDataWriter::new(pool.clone())
+        .create_product(&existing_product, "bridge-existing-product-create")
+        .await
+        .unwrap();
+    let conflict_sku = Sku::new(
+        tenant,
+        other_goods.id,
+        "SKU-BRIDGE-CONFLICT",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    goods_repo.create_sku(&conflict_sku).await.unwrap();
+    let conflict = goods_repo
+        .ensure_legacy_product_for_sku(tenant, conflict_sku.id, actor, "bridge-conflict-key-0001")
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, DomainError::Conflict(_)));
+    assert!(
+        goods_repo
+            .find_binding_for_sku(tenant, conflict_sku.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let conflict_goods: Option<String> =
+        sqlx::query_scalar("SELECT goods_id FROM skus WHERE tenant_id=?1 AND id=?2")
+            .bind(tenant.to_string())
+            .bind(conflict_sku.id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(conflict_goods, Some(other_goods.id.to_string()));
+}
+
+#[tokio::test]
+async fn alias_aggregation_and_barcode_binding_follow_current_sku_scope() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let goods_repo = SqliteGoodsRepository::new(pool.clone());
+    let mut goods_entity = goods(tenant, unit_id);
+    goods_entity.goods_code = "G-MASTER-LINKS".into();
+    goods_repo.create_goods(&goods_entity).await.unwrap();
+    let sku = Sku::new(
+        tenant,
+        goods_entity.id,
+        "SKU-MASTER-LINKS",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut sku = sku;
+    sku.unit_id = Some(unit_id);
+    goods_repo.create_sku(&sku).await.unwrap();
+    let actor: String =
+        sqlx::query_scalar("SELECT id FROM users WHERE tenant_id=?1 AND username='admin'")
+            .bind(tenant.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let binding = goods_repo
+        .ensure_legacy_product_for_sku(
+            tenant,
+            sku.id,
+            parse_test_id::<UserId>(&actor),
+            "bridge-master-links-key",
+        )
+        .await
+        .unwrap();
+    let product_id = binding.product_id;
+    let other_product = Product::new(
+        tenant,
+        "OTHER-LEGACY-PRODUCT".into(),
+        "同物料另一旧商品".into(),
+        None,
+        "枚".into(),
+    )
+    .unwrap();
+    SqliteMasterDataWriter::new(pool.clone())
+        .create_product(&other_product, "other-legacy-product-create")
+        .await
+        .unwrap();
+    let other_legacy_sku = Sku::new(
+        tenant,
+        goods_entity.id,
+        "SKU-OTHER-LEGACY",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    goods_repo.create_sku(&other_legacy_sku).await.unwrap();
+    goods_repo
+        .bind_product_sku(tenant, other_product.id, other_legacy_sku.id, Utc::now())
+        .await
+        .unwrap();
+
+    let now = Utc::now().to_rfc3339();
+    for (index, (id, owner, name, goods_id)) in [
+        (
+            Uuid::now_v7(),
+            product_id,
+            "当前商品别名",
+            Some(goods_entity.id),
+        ),
+        (
+            Uuid::now_v7(),
+            other_product.id,
+            "另一旧商品别名",
+            Some(goods_entity.id),
+        ),
+        (Uuid::now_v7(), product_id, "待回填历史别名", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO product_aliases (id,tenant_id,owner_id,goods_id,alias_type,name,sort_order,source,active,created_at,updated_at) \
+             VALUES (?1,?2,?3,?4,'name',?5,?6,'manual',1,?7,?7)",
+        )
+        .bind(id.to_string())
+        .bind(tenant.to_string())
+        .bind(owner.to_string())
+        .bind(goods_id.map(|id| id.to_string()))
+        .bind(name)
+        .bind((index + 1) as i64)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let catalog = SqliteCatalogRepository::new(pool.clone());
+    let page = catalog
+        .aliases(
+            tenant,
+            NameOwnerKind::Product,
+            product_id.as_uuid(),
+            Some(goods_entity.id),
+            Pagination {
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.total, 3);
+    assert_eq!(page.items.len(), 3);
+    assert!(
+        page.items
+            .iter()
+            .any(|alias| alias.name == "待回填历史别名")
+    );
+    let unrelated = catalog
+        .aliases(
+            tenant,
+            NameOwnerKind::Product,
+            product_id.as_uuid(),
+            Some(GoodsId::new()),
+            Pagination {
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unrelated.total, 0, "伪造 goods_id 不得绕过当前商品绑定");
+
+    let barcode = ProductBarcode::new(
+        tenant,
+        product_id,
+        BarcodeType::Supplier,
+        "BRIDGE-SUPPLIER-001".into(),
+    )
+    .unwrap();
+    jxc_infrastructure::SqliteCatalogWriter::new(pool.clone())
+        .create_barcode(&barcode, "bridge-barcode-create-key")
+        .await
+        .unwrap();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT sku_id FROM product_barcodes WHERE tenant_id=?1 AND id=?2")
+            .bind(tenant.to_string())
+            .bind(barcode.id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, Some(sku.id.to_string()));
+
+    let strategy = PriceStrategy::new(
+        tenant,
+        PriceStrategyKind::Purchase,
+        product_id,
+        None,
+        Some(PartnerRole::Supplier),
+        rust_decimal::Decimal::new(12345, 4),
+        Utc::now(),
+        None,
+        None,
+    )
+    .unwrap();
+    let saved = SqlitePriceStrategyWriter::new(pool.clone())
+        .create_strategy(&strategy, "bridge-price-strategy-create-key")
+        .await
+        .unwrap();
+    assert_eq!(saved.sku_id, Some(sku.id));
+    let filtered = SqlitePriceStrategyRepository::new(pool.clone())
+        .list(
+            tenant,
+            Some(PriceStrategyKind::Purchase),
+            Some(product_id),
+            Some(sku.id),
+            None,
+            Pagination {
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(filtered.total, 1);
+    assert_eq!(filtered.items[0].id, saved.id);
+    let other_sku = Sku::new(
+        tenant,
+        goods_entity.id,
+        "SKU-PRICE-OTHER",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    goods_repo.create_sku(&other_sku).await.unwrap();
+    let excluded = SqlitePriceStrategyRepository::new(pool.clone())
+        .list(
+            tenant,
+            None,
+            None,
+            Some(other_sku.id),
+            None,
+            Pagination {
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(excluded.total, 0);
 }
 
 #[tokio::test]

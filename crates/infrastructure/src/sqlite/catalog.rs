@@ -381,6 +381,30 @@ impl CatalogRepository for SqliteCatalogRepository {
             .transpose()
     }
 
+    async fn product_sku_binding(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Option<ProductSkuBinding>, DomainError> {
+        let row = sqlx::query(
+            "SELECT sku_id,created_at FROM product_sku_bindings WHERE tenant_id=?1 AND product_id=?2",
+        )
+        .bind(tenant_id.to_string())
+        .bind(product_id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(database_to_domain)?;
+        row.map(|row| {
+            Ok(ProductSkuBinding {
+                tenant_id,
+                product_id,
+                sku_id: uuid(&row, "sku_id")?.into(),
+                created_at: datetime(&row, "created_at")?,
+            })
+        })
+        .transpose()
+    }
+
     async fn all_barcodes_with_sku(
         &self,
         tenant_id: TenantId,
@@ -474,20 +498,79 @@ impl CatalogRepository for SqliteCatalogRepository {
         tenant_id: TenantId,
         owner_kind: NameOwnerKind,
         owner_id: Uuid,
+        goods_id: Option<GoodsId>,
         pagination: Pagination,
     ) -> Result<Page<Alias>, DomainError> {
         let table = naming_tables(owner_kind);
         let goods_column = naming_goods_column(owner_kind, "");
-        let total: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM {table} WHERE tenant_id=?1 AND owner_id=?2"
-        )))
-        .bind(tenant_id.to_string())
-        .bind(owner_id.to_string())
-        .fetch_one(&self.pool)
-        .await
-        .map_err(database_to_domain)?;
-        let rows = sqlx::query(AssertSqlSafe(format!("SELECT id, tenant_id, owner_id, {goods_column}, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id=?1 AND owner_id=?2 ORDER BY alias_type, sort_order, id LIMIT ?3 OFFSET ?4")))
-            .bind(tenant_id.to_string()).bind(owner_id.to_string()).bind(pagination.limit).bind(pagination.offset).fetch_all(&self.pool).await.map_err(database_to_domain)?;
+        let aggregate_goods = owner_kind == NameOwnerKind::Product && goods_id.is_some();
+        // 固定表名/列名来自内部白名单；过滤值全部 bind，不接受外部 SQL 片段。
+        let mut count =
+            QueryBuilder::<Sqlite>::new(format!("SELECT COUNT(*) FROM {table} WHERE tenant_id="));
+        count.push_bind(tenant_id.to_string());
+        if aggregate_goods {
+            count.push(" AND EXISTS (SELECT 1 FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=");
+            count.push_bind(tenant_id.to_string());
+            count.push(" AND b.product_id=");
+            count.push_bind(owner_id.to_string());
+            count.push(" AND s.goods_id=");
+            count.push_bind(goods_id.map(|id| id.to_string()));
+            count.push(") AND (");
+            count.push(goods_column.clone());
+            count.push("=");
+            count.push_bind(goods_id.map(|id| id.to_string()));
+            count.push(" OR (");
+            count.push(goods_column.clone());
+            count.push(" IS NULL AND owner_id IN (SELECT b.product_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=");
+            count.push_bind(tenant_id.to_string());
+            count.push(" AND s.goods_id=");
+            count.push_bind(goods_id.map(|id| id.to_string()));
+            count.push(")))");
+        } else {
+            count.push(" AND owner_id=");
+            count.push_bind(owner_id.to_string());
+        }
+        let total: i64 = count
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(database_to_domain)?;
+        let mut query = QueryBuilder::<Sqlite>::new(format!(
+            "SELECT id, tenant_id, owner_id, {goods_column}, alias_type, name, sort_order, source, active, historical_changed_at, changed_by, reason, created_at, updated_at FROM {table} WHERE tenant_id="
+        ));
+        query.push_bind(tenant_id.to_string());
+        if aggregate_goods {
+            query.push(" AND EXISTS (SELECT 1 FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=");
+            query.push_bind(tenant_id.to_string());
+            query.push(" AND b.product_id=");
+            query.push_bind(owner_id.to_string());
+            query.push(" AND s.goods_id=");
+            query.push_bind(goods_id.map(|id| id.to_string()));
+            query.push(") AND (");
+            query.push(goods_column.clone());
+            query.push("=");
+            query.push_bind(goods_id.map(|id| id.to_string()));
+            query.push(" OR (");
+            query.push(goods_column.clone());
+            query.push(" IS NULL AND owner_id IN (SELECT b.product_id FROM product_sku_bindings b JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id WHERE b.tenant_id=");
+            query.push_bind(tenant_id.to_string());
+            query.push(" AND s.goods_id=");
+            query.push_bind(goods_id.map(|id| id.to_string()));
+            query.push(")))");
+        } else {
+            query.push(" AND owner_id=");
+            query.push_bind(owner_id.to_string());
+        }
+        query
+            .push(" ORDER BY alias_type, sort_order, id LIMIT ")
+            .push_bind(pagination.limit)
+            .push(" OFFSET ")
+            .push_bind(pagination.offset);
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(database_to_domain)?;
         let items = rows
             .iter()
             .map(|row| map_alias(row, owner_kind))

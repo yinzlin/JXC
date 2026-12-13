@@ -140,18 +140,29 @@ impl ApiClient {
 
     // ============ 价格策略 ============
 
-    pub async fn list_price_strategies(
+    pub async fn price_strategies_for_sku(
         &self,
         kind: Option<String>,
+        sku_id: Option<Uuid>,
     ) -> Result<Vec<PriceStrategyDto>, String> {
         let mut query: Vec<(&str, String)> = Vec::new();
         if let Some(k) = &kind {
             query.push(("kind", k.clone()));
         }
-        let response: ApiResponse<Vec<PriceStrategyDto>> = self
-            .send(Method::GET, "/api/price-strategies", None, true)
-            .await?;
-        Ok(response.data)
+        if let Some(id) = sku_id {
+            query.push(("sku_id", id.to_string()));
+        }
+        let path = if query.is_empty() {
+            "/api/price-strategies".to_string()
+        } else {
+            let encoded = query
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            format!("/api/price-strategies?{encoded}")
+        };
+        self.send(Method::GET, &path, None, true).await
     }
 
     pub async fn create_price_strategy(
@@ -624,12 +635,18 @@ impl ApiClient {
         .await
     }
 
-    pub async fn aliases(&self, owner: &str, id: Uuid) -> Result<Page<AliasDto>, String> {
-        self.get_page(
-            &format!("/api/{owner}/{id}/aliases"),
-            &[("limit", "100".into()), ("offset", "0".into())],
-        )
-        .await
+    pub async fn aliases_for_goods(
+        &self,
+        owner: &str,
+        id: Uuid,
+        goods_id: Option<Uuid>,
+    ) -> Result<Page<AliasDto>, String> {
+        let mut query = vec![("limit", "100".into()), ("offset", "0".into())];
+        if let Some(goods_id) = goods_id {
+            query.push(("goods_id", goods_id.to_string()));
+        }
+        self.get_page(&format!("/api/{owner}/{id}/aliases"), &query)
+            .await
     }
 
     pub async fn create_alias(
@@ -1032,6 +1049,25 @@ impl ApiClient {
         self.write(Method::POST, "/api/v2/skus", request).await
     }
 
+    pub async fn sku_legacy_product(&self, id: Uuid) -> Result<SkuLegacyProductDto, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/v2/skus/{id}/legacy-product"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn ensure_sku_legacy_product(&self, id: Uuid) -> Result<SkuLegacyProductDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/v2/skus/{id}/legacy-product/ensure"),
+            json!({}),
+        )
+        .await
+    }
+
     pub async fn sku_detail(&self, id: Uuid) -> Result<SkuDto, String> {
         self.send(Method::GET, &format!("/api/v2/skus/{id}"), None, true)
             .await
@@ -1350,9 +1386,7 @@ impl ApiClient {
                 _ => format!("请求失败（HTTP {}）", status.as_u16()),
             });
         }
-        serde_json::from_str::<ApiResponse<T>>(&text)
-            .map(|response| response.data)
-            .map_err(|error| format!("响应格式错误：{error}"))
+        decode_success_envelope::<T>(&text)
     }
 }
 
@@ -1414,6 +1448,33 @@ async fn with_timeout<F: Future>(future: F) -> Result<F::Output, String> {
     Ok(future.await)
 }
 
+fn decode_success_envelope<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+    serde_json::from_str::<ApiResponse<T>>(text)
+        .map(|response| response.data)
+        .map_err(|error| format!("响应格式错误：{error}"))
+}
+
 fn map_transport(error: impl std::fmt::Display) -> String {
     format!("无法连接服务器：{error}")
+}
+
+#[cfg(test)]
+mod response_decoding_tests {
+    use super::*;
+
+    #[test]
+    fn api_envelope_unwraps_price_strategy_collection_once() {
+        let values = decode_success_envelope::<Vec<PriceStrategyDto>>(r#"{"data":[]}"#).unwrap();
+        assert!(values.is_empty());
+        assert!(decode_success_envelope::<Vec<PriceStrategyDto>>("").is_err());
+    }
+
+    #[test]
+    fn legacy_product_envelope_unwraps_single_dto_once() {
+        let value = decode_success_envelope::<SkuLegacyProductDto>(
+            r#"{"data":{"sku_id":"00000000-0000-0000-0000-000000000001","product_id":null,"product_code":null,"product_name":null,"bound":false}}"#,
+        )
+        .unwrap();
+        assert!(!value.bound);
+    }
 }

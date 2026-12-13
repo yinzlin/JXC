@@ -681,7 +681,10 @@ td small { display: block; margin-top: 4px; color: var(--muted); }
   transition: border-color .16s var(--ease), color .16s var(--ease);
 }
 .image-field-upload:hover { border-color: var(--seal); color: var(--seal); }
+.image-field-upload.disabled { opacity: .55; cursor: not-allowed; }
+.image-field-upload.disabled:hover { border-color: var(--line); color: var(--muted); }
 .image-field-upload input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
+.image-field-upload.disabled input { cursor: not-allowed; }
 
 /* 单位编辑内嵌表单：在"单位与换算率"面板底部就地展开 */
 .unit-edit-embed {
@@ -818,6 +821,13 @@ td small { display: block; margin-top: 4px; color: var(--muted); }
 .danger-text { color: var(--danger); }
 .mapping-editor { width: min(720px, 100%); }
 .mapping-editor code, .data-table code { font-size: 11px; overflow-wrap: anywhere; }
+.sku-master-dialog { width: min(1180px, 100%); max-height: 90vh; overflow-y: auto; }
+.sku-master-dialog > .tabs { position: sticky; top: 0; z-index: 2; padding: 8px 0; background: var(--surface); }
+.master-bridge-empty { padding: 28px 12px; text-align: center; }
+.sku-price-panel { padding: 12px 0; box-shadow: none; }
+.sku-price-panel + .sku-price-panel { margin-top: 18px; }
+.compact-table { min-width: 760px; }
+.sku-partner-panel { padding: 12px 0; box-shadow: none; }
 
 @media (max-width: 760px) {
     .scan-input-row { grid-template-columns: 1fr; }

@@ -236,6 +236,8 @@ fn GoodsCatalog(user: CurrentUser, on_notice: EventHandler<String>) -> Element {
         if let Some(target) = sku_editor() {
             SkuManager {
                 goods_id: target.goods_id,
+                goods: page().items.into_iter().find(|item| item.id == target.goods_id),
+                user: user.clone(),
                 units: units(),
                 can_write,
                 revision: sku_revision,
@@ -516,6 +518,8 @@ fn FieldFlags(mut draft: Signal<GoodsDraft>) -> Element {
 #[component]
 fn SkuManager(
     goods_id: Uuid,
+    goods: Option<GoodsDto>,
+    user: CurrentUser,
     units: Vec<UnitDto>,
     can_write: bool,
     revision: Signal<u64>,
@@ -529,6 +533,7 @@ fn SkuManager(
     let mut local_revision = use_signal(|| 0_u64);
     let mut load_generation = use_signal(|| 0_u64);
     let mut editor = use_signal(|| None::<SkuEditorTarget>);
+    let mut master_sku = use_signal(|| None::<SkuDto>);
 
     use_effect(move || {
         let _ = revision();
@@ -571,6 +576,7 @@ fn SkuManager(
                                 td { "{sku.unit_name} · 1:{sku.conversion_rate}" }
                                 td { if sku.active { "启用" } else { "停用" } }
                                 td { div { class: "actions",
+                                    button { class: "link-button", onclick: { let value = sku.clone(); move |_| master_sku.set(Some(value.clone())) }, "资料" }
                                     if can_write {
                                         button { class: "ghost", onclick: { let value = sku.clone(); move |_| editor.set(Some(SkuEditorTarget { goods_id, sku: Some(value.clone()) })) }, "编辑" }
                                         button {
@@ -589,6 +595,15 @@ fn SkuManager(
                     }
                 } }
                 div { class: "form-actions", button { class: "secondary", onclick: move |_| on_close.call(()), "完成" } }
+            }
+        }
+        if let (Some(sku), Some(goods)) = (master_sku(), goods.clone()) {
+            crate::sku_master_ui::SkuMasterDialog {
+                goods,
+                sku,
+                user: user.clone(),
+                on_close: move |_| master_sku.set(None),
+                on_notice,
             }
         }
         if let Some(target) = editor() {

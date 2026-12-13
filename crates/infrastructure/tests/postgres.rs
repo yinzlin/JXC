@@ -14,11 +14,13 @@ use jxc_application::{
 use jxc_contracts::*;
 use jxc_domain::PriceStrategy as PriceStrategyEntity;
 use jxc_domain::{
-    DeactivationTarget, DomainError, Goods, GoodsFlags, GoodsRepository, Page, Pagination,
-    PartnerKind, PartnerRole, Price6, PriceStrategyKind, PriceStrategyRepository, Product,
-    ProductId, ProductPartnerLink, ProductScaleCode, Qty4, Rate6, Role, ScaleRepository, Sku,
-    TenantId, UnitId, WarehouseId,
+    CatalogRepository, DeactivationTarget, DomainError, Goods, GoodsFlags, GoodsId,
+    GoodsRepository, NameOwnerKind, Page, Pagination, PartnerKind, PartnerRole, Price6,
+    PriceStrategyKind, PriceStrategyRepository, Product, ProductId, ProductPartnerLink,
+    ProductScaleCode, Qty4, Rate6, Role, ScaleRepository, Sku, TenantId, UnitId, UserId,
+    WarehouseId,
 };
+use jxc_infrastructure::repositories::catalog::PgCatalogRepository;
 use jxc_infrastructure::{
     PgCatalogWriter, PgGoodsRepository, PgInventoryWriter, PgMasterDataWriter,
     PgPriceStrategyRepository, PgPriceStrategyWriter, PgPurchaseOrderWriter, PgRepositories,
@@ -701,6 +703,153 @@ async fn alias_and_barcode_links_backfill_and_enforce_tenant_fk() {
     .execute(&pool)
     .await;
     assert!(invalid.is_err(), "PG 复合外键必须拒绝跨租户 goods_id");
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn legacy_product_bridge_and_alias_aggregation_match_sqlite_scope() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let actor = UserId::new();
+    let unit_id = UnitId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 旧商品桥接')")
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES ($1,$2,'admin','unused','管理员','admin',TRUE)",
+    )
+    .bind(actor.as_uuid())
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES ($1,$2,'PCS','枚')")
+        .bind(unit_id.as_uuid())
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let goods_entity = Goods::new(
+        tenant,
+        "G-PG-BRIDGE",
+        "PG 桥接物料",
+        Some("30枚/盒".into()),
+        "枚",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    let mut goods_entity = goods_entity;
+    goods_entity.base_unit_id = Some(unit_id);
+    let sku = Sku::new(
+        tenant,
+        goods_entity.id,
+        "SKU-PG-BRIDGE",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        Some("30枚/盒".into()),
+        None,
+    )
+    .unwrap();
+    let mut sku = sku;
+    sku.unit_id = Some(unit_id);
+    let repo = PgGoodsRepository::new(pool.clone());
+    repo.create_goods(&goods_entity).await.unwrap();
+    repo.create_sku(&sku).await.unwrap();
+    assert!(
+        repo.find_binding_for_sku(tenant, sku.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let first = repo
+        .ensure_legacy_product_for_sku(tenant, sku.id, actor, "pg-bridge-create-key-0001")
+        .await
+        .unwrap();
+    let replay = repo
+        .ensure_legacy_product_for_sku(tenant, sku.id, actor, "pg-bridge-create-key-0002")
+        .await
+        .unwrap();
+    assert_eq!(first.product_id, replay.product_id);
+    let product_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM products WHERE tenant_id=$1 AND sku=$2")
+            .bind(tenant.as_uuid())
+            .bind(&sku.sku_code)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(product_count, 1);
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_logs WHERE tenant_id=$1 AND action='goods.legacy_product_ensured' AND object_id=$2",
+    )
+    .bind(tenant.as_uuid())
+    .bind(sku.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1);
+
+    let alias_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO product_aliases \
+         (id,tenant_id,owner_id,goods_id,alias_type,name,sort_order,source,active) \
+         VALUES ($1,$2,$3,$4,'name','PG 桥接别名',1,'manual',TRUE)",
+    )
+    .bind(alias_id)
+    .bind(tenant.as_uuid())
+    .bind(first.product_id.as_uuid())
+    .bind(goods_entity.id.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let catalog = PgCatalogRepository::new(pool.clone());
+    let page = catalog
+        .aliases(
+            tenant,
+            NameOwnerKind::Product,
+            first.product_id.as_uuid(),
+            Some(goods_entity.id),
+            Pagination {
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id.as_uuid(), alias_id);
+    let forged = catalog
+        .aliases(
+            tenant,
+            NameOwnerKind::Product,
+            first.product_id.as_uuid(),
+            Some(GoodsId::new()),
+            Pagination {
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(forged.total, 0);
     pool.close().await;
 }
 

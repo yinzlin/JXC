@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 use jxc_contracts::*;
+use uuid::Uuid;
 
 use crate::api::ApiClient;
 
@@ -46,10 +47,31 @@ pub fn PriceStrategyPage(user: CurrentUser, on_notice: EventHandler<String>) -> 
 }
 
 #[component]
+pub fn SkuPriceStrategiesPanel(
+    product_id: Uuid,
+    sku_id: Uuid,
+    admin: bool,
+    on_notice: EventHandler<String>,
+) -> Element {
+    let revision = use_signal(|| 0_u64);
+    rsx! {
+        section { class: "panel sku-price-panel",
+            div { class: "panel-header", h3 { "参考价与价格策略" } }
+            p { class: "muted", "参考进价/售价保存在旧商品资料；时间段协议价按当前 SKU 过滤。订单仍使用单据价格快照，不会自动读取价格策略。" }
+            StrategyPanel { kind: "purchase", admin, revision, fixed_product_id: Some(product_id), fixed_sku_id: Some(sku_id), compact: true, on_notice }
+            StrategyPanel { kind: "sales", admin, revision, fixed_product_id: Some(product_id), fixed_sku_id: Some(sku_id), compact: true, on_notice }
+        }
+    }
+}
+
+#[component]
 fn StrategyPanel(
     kind: String,
     admin: bool,
     revision: Signal<u64>,
+    #[props(default)] fixed_product_id: Option<Uuid>,
+    #[props(default)] fixed_sku_id: Option<Uuid>,
+    #[props(default)] compact: bool,
     on_notice: EventHandler<String>,
 ) -> Element {
     let mut strategies = use_signal(Vec::<PriceStrategyDto>::new);
@@ -73,13 +95,22 @@ fn StrategyPanel(
         let _ = revision();
         let kind_val = kind.clone();
         loading.set(true);
+        error.set(None);
         spawn(async move {
-            match ApiClient::new().list_price_strategies(Some(kind_val)).await {
+            match ApiClient::new()
+                .price_strategies_for_sku(Some(kind_val), fixed_sku_id)
+                .await
+            {
                 Ok(list) => strategies.set(list),
-                Err(message) => error.set(Some(message)),
+                Err(message) => {
+                    strategies.set(Vec::new());
+                    error.set(Some(message));
+                }
             }
             // 加载商品和往来单位下拉数据
-            if let Ok(page) = ApiClient::new().products("").await {
+            if fixed_product_id.is_none()
+                && let Ok(page) = ApiClient::new().products("").await
+            {
                 products.set(page.items);
             }
             if let Ok(page) = ApiClient::new().partners("").await {
@@ -115,14 +146,16 @@ fn StrategyPanel(
                         button { class: "close-btn", onclick: move |_| { show_form.set(false); editing_id.set(None); } , "关闭" }
                     }
                     div { class: "form-grid",
-                        div { class: "form-field",
-                            label { "商品" }
-            select {
-                                value: "{form_product_id}",
-                                onchange: move |e| form_product_id.set(e.value()),
-                                option { value: "", "请选择商品" }
-                                for p in products().iter() {
-                                    option { value: "{p.id}", "{p.name}" }
+                        if fixed_product_id.is_none() {
+                            div { class: "form-field",
+                                label { "商品" }
+                                select {
+                                    value: "{form_product_id}",
+                                    onchange: move |e| form_product_id.set(e.value()),
+                                    option { value: "", "请选择商品" }
+                                    for p in products().iter() {
+                                        option { value: "{p.id}", "{p.name}" }
+                                    }
                                 }
                             }
                         }
@@ -198,7 +231,9 @@ fn StrategyPanel(
                                         };
                                         ApiClient::new().update_price_strategy(id, request).await.map(|_| ())
                                     } else {
-                                        let product_id = form_product_id();
+                                        let product_id = fixed_product_id
+                                            .map(|id| id.to_string())
+                                            .unwrap_or_else(|| form_product_id());
                                         if product_id.is_empty() {
                                             error.set(Some("请选择商品".into()));
                                             return;
@@ -244,7 +279,7 @@ fn StrategyPanel(
             } else if strategies().is_empty() {
                 div { class: "muted", "暂无价格策略，点击「新增策略」创建" }
             } else {
-                table { class: "data-table",
+                table { class: if compact { "data-table compact-table" } else { "data-table" },
                     thead {
                         tr {
                             th { "商品" }

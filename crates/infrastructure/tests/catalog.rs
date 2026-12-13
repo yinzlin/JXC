@@ -1776,7 +1776,14 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
         .await
         .unwrap();
     let aliases = catalog
-        .list_aliases(actor, NameOwnerKind::Product, product.id, Some(20), Some(0))
+        .list_aliases(
+            actor,
+            NameOwnerKind::Product,
+            product.id,
+            None,
+            Some(20),
+            Some(0),
+        )
         .await
         .unwrap();
     assert_eq!(aliases.total, 3);

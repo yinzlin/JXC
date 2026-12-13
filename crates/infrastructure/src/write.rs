@@ -2134,7 +2134,7 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
         sqlx::query(
             "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at, sku_id) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,\
-               (SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=$2 AND b.product_id=$3))",
+               COALESCE($12,(SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=$2 AND b.product_id=$3)))",
         )
         .bind(barcode.id.as_uuid())
         .bind(barcode.tenant_id.as_uuid())
@@ -2147,6 +2147,7 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
         .bind(barcode.valid_to)
         .bind(barcode.created_at)
         .bind(barcode.updated_at)
+        .bind(barcode.sku_id.map(|id| id.as_uuid()))
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
@@ -2283,7 +2284,7 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
                 .map_err(InfraError::from)?;
             }
             sqlx::query(
-                "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at, sku_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, (SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=$2 AND b.product_id=$3)) ON CONFLICT (id) DO UPDATE SET product_id=EXCLUDED.product_id, code_type=EXCLUDED.code_type, code_value=EXCLUDED.code_value, is_primary=EXCLUDED.is_primary, active=EXCLUDED.active, valid_from=EXCLUDED.valid_from, valid_to=EXCLUDED.valid_to, updated_at=EXCLUDED.updated_at, sku_id=EXCLUDED.sku_id",
+                "INSERT INTO product_barcodes (id, tenant_id, product_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at, sku_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, COALESCE($12,(SELECT b.sku_id FROM product_sku_bindings b WHERE b.tenant_id=$2 AND b.product_id=$3))) ON CONFLICT (id) DO UPDATE SET product_id=EXCLUDED.product_id, code_type=EXCLUDED.code_type, code_value=EXCLUDED.code_value, is_primary=EXCLUDED.is_primary, active=EXCLUDED.active, valid_from=EXCLUDED.valid_from, valid_to=EXCLUDED.valid_to, updated_at=EXCLUDED.updated_at, sku_id=EXCLUDED.sku_id",
             )
             .bind(barcode.id.as_uuid())
             .bind(tenant_id.as_uuid())
@@ -2296,6 +2297,7 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
             .bind(barcode.valid_to)
             .bind(barcode.created_at)
             .bind(barcode.updated_at)
+            .bind(barcode.sku_id.map(|id| id.as_uuid()))
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;

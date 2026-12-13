@@ -14,6 +14,7 @@ mod orders;
 mod price_strategy_ui;
 mod product_links_ui;
 mod settings_ui;
+mod sku_master_ui;
 mod stock_bills_ui;
 
 pub use app::App;

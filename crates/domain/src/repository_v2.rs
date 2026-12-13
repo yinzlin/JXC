@@ -133,6 +133,19 @@ pub trait GoodsRepository: Send + Sync {
         &self,
         tenant_id: TenantId,
     ) -> Result<Vec<ProductSkuBinding>, crate::DomainError>;
+    async fn find_binding_for_sku(
+        &self,
+        tenant_id: TenantId,
+        sku_id: SkuId,
+    ) -> Result<Option<ProductSkuBinding>, crate::DomainError>;
+    /// 为新建 SKU 建立旧资料兼容载体；已有绑定直接返回，不按编码猜测或合并旧商品。
+    async fn ensure_legacy_product_for_sku(
+        &self,
+        tenant_id: TenantId,
+        sku_id: SkuId,
+        actor: UserId,
+        idempotency_key: &str,
+    ) -> Result<ProductSkuBinding, crate::DomainError>;
     /// 为旧商品事务化生成默认物料、rate=1 SKU 和基础单位并建立绑定。
     /// 已存在绑定时直接返回原绑定；编码与现有物料/SKU 冲突时不得隐式合并。
     async fn ensure_default_product_sku(

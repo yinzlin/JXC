@@ -216,6 +216,15 @@ pub struct SkuScanResultDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkuLegacyProductDto {
+    pub sku_id: Uuid,
+    pub product_id: Option<Uuid>,
+    pub product_code: Option<String>,
+    pub product_name: Option<String>,
+    pub bound: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitDto {
     pub id: Uuid,
     pub code: Option<String>,
