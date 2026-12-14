@@ -134,6 +134,8 @@ impl MasterDataWritePort for SqliteMasterDataWriter {
         &self,
         product: &Product,
         changed_by: Option<UserId>,
+        sync_to_goods: bool,
+        sync_fields: Option<&[jxc_domain::GoodsSyncField]>,
         key: &str,
     ) -> Result<Product, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -224,6 +226,17 @@ impl MasterDataWritePort for SqliteMasterDataWriter {
                 key,
                 product.updated_at,
                 &["created_at", "updated_at"],
+            )
+            .await?;
+        }
+        if sync_to_goods {
+            crate::goods_sqlite::sync_goods_from_product_update_tx(
+                &mut tx,
+                &previous,
+                product,
+                sync_fields,
+                changed_by,
+                key,
             )
             .await?;
         }

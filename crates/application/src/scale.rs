@@ -145,6 +145,13 @@ impl ScaleService {
             .find(actor.tenant_id, product_id)
             .await?
             .ok_or_else(|| DomainError::not_found("商品不存在或不属于当前租户"))?;
+        if let Some(binding) = self
+            .goods
+            .find_binding_for_product(actor.tenant_id, product_id)
+            .await?
+        {
+            return self.list_sku_scale_codes(actor, binding.sku_id).await;
+        }
         let mut result = Vec::new();
         for code in self
             .scale
@@ -174,6 +181,15 @@ impl ScaleService {
             .find(actor.tenant_id, product_id)
             .await?
             .ok_or_else(|| DomainError::not_found("商品不存在或不属于当前租户"))?;
+        if let Some(binding) = self
+            .goods
+            .find_binding_for_product(actor.tenant_id, product_id)
+            .await?
+        {
+            return self
+                .create_sku_scale_code(actor, binding.sku_id, request, key)
+                .await;
+        }
         if !product.active {
             return Err(DomainError::validation("商品已停用").into());
         }
@@ -211,6 +227,15 @@ impl ScaleService {
         key: &str,
     ) -> Result<ProductScaleCodeDto, AppError> {
         require_admin(actor.role)?;
+        if let Some(binding) = self
+            .goods
+            .find_binding_for_product(actor.tenant_id, product_id)
+            .await?
+        {
+            return self
+                .update_sku_scale_code(actor, binding.sku_id, code_id, request, key)
+                .await;
+        }
         let mut code = self
             .scale
             .product_scale_code(actor.tenant_id, code_id)
@@ -246,6 +271,15 @@ impl ScaleService {
         key: &str,
     ) -> Result<(), AppError> {
         require_admin(actor.role)?;
+        if let Some(binding) = self
+            .goods
+            .find_binding_for_product(actor.tenant_id, product_id)
+            .await?
+        {
+            return self
+                .delete_sku_scale_code(actor, binding.sku_id, code_id, key)
+                .await;
+        }
         let code = self
             .scale
             .product_scale_code(actor.tenant_id, code_id)

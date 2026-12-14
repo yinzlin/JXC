@@ -3,6 +3,50 @@ use serde::{Deserialize, Serialize};
 
 use crate::{CategoryId, DomainError, ProductAttributes, ProductId, ProductUnitId, TenantId};
 
+/// 显式旧商品页本次允许同步到共享物料的字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoodsSyncField {
+    Specification,
+    Category,
+    Image,
+    ReferencePurchasePrice,
+    ReferenceSalePrice,
+}
+
+pub fn should_sync_goods_field(
+    previous: &Product,
+    product: &Product,
+    explicit_fields: Option<&[GoodsSyncField]>,
+    field: GoodsSyncField,
+) -> bool {
+    if let Some(fields) = explicit_fields {
+        return fields.contains(&field);
+    }
+    match field {
+        GoodsSyncField::Specification => previous.specification != product.specification,
+        GoodsSyncField::Category => previous.category_id != product.category_id,
+        GoodsSyncField::Image => previous.image_url != product.image_url,
+        GoodsSyncField::ReferencePurchasePrice => optional_decimal_changed(
+            previous.attributes.reference_purchase_price,
+            product.attributes.reference_purchase_price,
+        ),
+        GoodsSyncField::ReferenceSalePrice => optional_decimal_changed(
+            previous.attributes.reference_sale_price,
+            product.attributes.reference_sale_price,
+        ),
+    }
+}
+
+fn optional_decimal_changed(
+    before: Option<rust_decimal::Decimal>,
+    after: Option<rust_decimal::Decimal>,
+) -> bool {
+    match (before, after) {
+        (Some(before), Some(after)) => before.normalize() != after.normalize(),
+        (before, after) => before.is_some() != after.is_some(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Product {
     pub id: ProductId,

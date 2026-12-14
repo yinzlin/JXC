@@ -101,6 +101,11 @@ impl Goods {
         Ok(goods)
     }
 
+    /// 旧商品页同步共享规格时复用同一套物料规范化规则。
+    pub fn normalize_spec_base(value: Option<String>) -> Result<Option<String>, DomainError> {
+        normalize_optional(value, "基本规格", 1000)
+    }
+
     pub fn validate(&self) -> Result<(), DomainError> {
         normalize_code(&self.goods_code, "物料编码", 64)?;
         normalize_name(&self.name, "物料名称", 200)?;
@@ -343,6 +348,18 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn shared_spec_normalization_trims_blank_and_rejects_over_limit() {
+        assert_eq!(
+            Goods::normalize_spec_base(Some("  500 ml  ".into()))
+                .unwrap()
+                .as_deref(),
+            Some("500 ml")
+        );
+        assert_eq!(Goods::normalize_spec_base(Some("   ".into())), Ok(None));
+        assert!(Goods::normalize_spec_base(Some("规".repeat(1001))).is_err());
     }
 
     #[test]

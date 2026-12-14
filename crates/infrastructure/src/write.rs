@@ -16,8 +16,8 @@ use jxc_domain::*;
 
 use crate::{
     error::InfraError,
-    master_data_audit_pg::append_snapshot_audit,
     mapping::{parse_purchase_status, parse_sales_status},
+    master_data_audit_pg::append_snapshot_audit,
     repositories::{
         catalog::{AliasRow, CategoryRow, ProductBarcodeRow, load_product_partner_link},
         master_data::{PartnerRow, ProductRow, WarehouseRow},
@@ -220,6 +220,8 @@ impl MasterDataWritePort for PgMasterDataWriter {
         &self,
         product: &Product,
         changed_by: Option<UserId>,
+        sync_to_goods: bool,
+        sync_fields: Option<&[jxc_domain::GoodsSyncField]>,
         key: &str,
     ) -> Result<Product, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -299,6 +301,17 @@ impl MasterDataWritePort for PgMasterDataWriter {
                 key,
                 product.updated_at,
                 &["created_at", "updated_at"],
+            )
+            .await?;
+        }
+        if sync_to_goods {
+            crate::goods_pg::sync_goods_from_product_update_tx(
+                &mut tx,
+                &previous,
+                product,
+                sync_fields,
+                changed_by,
+                key,
             )
             .await?;
         }
@@ -2227,13 +2240,8 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
         }
         ensure_product_in_tenant(&mut tx, barcode.tenant_id, barcode.product_id).await?;
         let previous_primary = if barcode.is_primary {
-            load_primary_barcode_for_audit(
-                &mut tx,
-                barcode.tenant_id,
-                barcode.product_id,
-                None,
-            )
-            .await?
+            load_primary_barcode_for_audit(&mut tx, barcode.tenant_id, barcode.product_id, None)
+                .await?
         } else {
             None
         };

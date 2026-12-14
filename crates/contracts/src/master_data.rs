@@ -30,6 +30,12 @@ pub struct UpdateProductRequest {
     pub attributes: Option<ProductAttributes>,
     #[serde(default)]
     pub image_url: Option<String>,
+    /// 新版旧商品页在读取并展示绑定物料后显式开启；旧 API 客户端默认不反向覆盖 goods。
+    #[serde(default)]
+    pub sync_to_goods: bool,
+    /// 新版页面相对物料快照实际修改的共享字段；缺省时由服务端按旧商品前后差异推断。
+    #[serde(default)]
+    pub sync_goods_fields: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

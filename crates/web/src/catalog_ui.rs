@@ -326,6 +326,65 @@ mod tests {
         );
         assert!(adjacent_category(&categories, &third, false).is_none());
     }
+
+    fn product(image: Option<String>, purchase: Option<Decimal>) -> ProductDto {
+        let now = chrono::Utc::now();
+        ProductDto {
+            id: Uuid::now_v7(),
+            sku: "OLD-1".into(),
+            name: "旧商品".into(),
+            display_name: "旧商品".into(),
+            display_alias_id: None,
+            display_alias_sort_order: None,
+            specification: None,
+            image_url: image,
+            unit: "件".into(),
+            base_unit_id: Uuid::now_v7(),
+            category_id: None,
+            attributes: ProductAttributes {
+                reference_purchase_price: purchase,
+                ..ProductAttributes::default()
+            },
+            active: true,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn goods(image: Option<String>, purchase: Option<Decimal>) -> GoodsDto {
+        GoodsDto {
+            id: Uuid::now_v7(),
+            goods_code: "G-1".into(),
+            name: "共享物料".into(),
+            spec_base: None,
+            image_url: image,
+            base_unit_id: None,
+            base_unit_name: "件".into(),
+            category_id: None,
+            reference_purchase_price: purchase,
+            reference_sale_price: None,
+            flags: GoodsFlagsDto::default(),
+            active: true,
+            merged_to_goods_id: None,
+        }
+    }
+
+    #[test]
+    fn product_summary_prefers_bound_goods_without_fallback_after_clear() {
+        let old = product(Some("old-image".into()), Some(Decimal::new(99, 2)));
+        let shared = goods(None, None);
+        let summary = product_shared_summary(&old, Some(&shared));
+        assert_eq!(summary.0, None, "物料清空图片后不得回退旧商品图");
+        assert_eq!(summary.2, None, "物料清空参考价后不得回退旧价格");
+    }
+
+    #[test]
+    fn product_summary_uses_legacy_values_without_binding() {
+        let old = product(Some("old-image".into()), Some(Decimal::new(99, 2)));
+        let summary = product_shared_summary(&old, None);
+        assert_eq!(summary.0.as_deref(), Some("old-image"));
+        assert_eq!(summary.2, Some(Decimal::new(99, 2)));
+    }
 }
 
 #[component]
@@ -894,6 +953,31 @@ fn parse_optional_date(label: &str, value: &str) -> Result<Option<NaiveDate>, St
         .map_err(|_| format!("{label}格式不正确，应为 YYYY-MM-DD"))
 }
 
+type ProductSharedSummary = (
+    Option<String>,
+    Option<Uuid>,
+    Option<Decimal>,
+    Option<Decimal>,
+);
+
+fn product_shared_summary(product: &ProductDto, goods: Option<&GoodsDto>) -> ProductSharedSummary {
+    if let Some(goods) = goods {
+        (
+            goods.image_url.clone(),
+            goods.category_id,
+            goods.reference_purchase_price,
+            goods.reference_sale_price,
+        )
+    } else {
+        (
+            product.image_url.clone(),
+            product.category_id,
+            product.attributes.reference_purchase_price,
+            product.attributes.reference_sale_price,
+        )
+    }
+}
+
 #[component]
 pub(super) fn ProductDetail(
     initial_product: ProductDto,
@@ -920,6 +1004,76 @@ pub(super) fn ProductDetail(
     let mut delete_link_busy = use_signal(|| false);
     let mut delete_link_error = use_signal(|| None::<String>);
     let mut preview_image = use_signal(|| None::<String>);
+    let mut shared_goods = use_signal(|| None::<GoodsDto>);
+    let mut bound_sku = use_signal(|| None::<SkuDto>);
+    let mut binding_loaded = use_signal(|| false);
+    let mut binding_error = use_signal(|| None::<String>);
+    let mut binding_generation = use_signal(|| 0_u64);
+
+    use_effect(move || {
+        let _ = revision();
+        let generation = binding_generation.peek().wrapping_add(1);
+        binding_generation.set(generation);
+        binding_loaded.set(false);
+        binding_error.set(None);
+        shared_goods.set(None);
+        bound_sku.set(None);
+        spawn(async move {
+            let current = move || *binding_generation.peek() == generation;
+            let api = ApiClient::new();
+            let bindings = match api.product_sku_bindings().await {
+                Ok(items) => items,
+                Err(message) => {
+                    if current() {
+                        binding_error.set(Some(format!("无法核对 SKU 绑定：{message}")));
+                        binding_loaded.set(true);
+                    }
+                    return;
+                }
+            };
+            if !current() {
+                return;
+            }
+            let Some(binding) = bindings.into_iter().find(|item| item.product_id == id) else {
+                if current() {
+                    shared_goods.set(None);
+                    bound_sku.set(None);
+                    binding_loaded.set(true);
+                }
+                return;
+            };
+            let sku = match api.sku_detail(binding.sku_id).await {
+                Ok(value) => value,
+                Err(message) => {
+                    if current() {
+                        binding_error.set(Some(format!("无法读取绑定 SKU：{message}")));
+                        binding_loaded.set(true);
+                    }
+                    return;
+                }
+            };
+            if !current() {
+                return;
+            }
+            let goods = match api.goods_detail(sku.goods_id).await {
+                Ok(value) => value,
+                Err(message) => {
+                    if current() {
+                        bound_sku.set(Some(sku));
+                        binding_error.set(Some(format!("无法读取共享物料：{message}")));
+                        binding_loaded.set(true);
+                    }
+                    return;
+                }
+            };
+            if !current() {
+                return;
+            }
+            bound_sku.set(Some(sku));
+            shared_goods.set(Some(goods));
+            binding_loaded.set(true);
+        });
+    });
 
     use_effect(move || {
         let _ = revision();
@@ -956,9 +1110,27 @@ pub(super) fn ProductDetail(
         });
     });
 
+    let summary = product().map(|item| {
+        // 绑定尚未核对或读取失败时，不能把旧商品残留字段当成共享物料值展示。
+        let (image_url, category_id, purchase_price, sale_price) =
+            if binding_loaded() && binding_error().is_none() {
+                product_shared_summary(&item, shared_goods().as_ref())
+            } else {
+                (None, None, None, None)
+            };
+        (item, image_url, category_id, purchase_price, sale_price)
+    });
+    let barcode_panel_key = format!("{id}:{}", bound_sku().map(|sku| sku.id).unwrap_or_default());
+    let alias_panel_key = format!(
+        "{id}:{}",
+        shared_goods().map(|goods| goods.id).unwrap_or_default()
+    );
+
     rsx! {
         if let Some(message) = error() { div { class: "alert error", "{message}" } }
-        if let Some(item) = product() {
+        if let Some(message) = binding_error() { div { class: "alert error", "{message}" } }
+        if !binding_loaded() { p { class: "muted", "正在核对 SKU 绑定与共享物料…" } }
+        if let Some((item, image_url, category_id, purchase_price, sale_price)) = summary {
             div { class: "table-wrap", table { class: "detail-table",
                 thead { tr {
                     th { "图片" } th { "SKU" } th { "对外展示 / 打印名称" } th { "主名称" }
@@ -966,7 +1138,7 @@ pub(super) fn ProductDetail(
                 } }
                 tbody { tr {
                     td {
-                        if let Some(url) = item.image_url.clone() {
+                        if let Some(url) = image_url {
                             img {
                                 class: "product-thumb", src: "{url}", alt: "商品图片",
                                 onclick: {
@@ -981,18 +1153,31 @@ pub(super) fn ProductDetail(
                             span { class: "product-thumb product-thumb-empty", "无图" }
                         }
                     }
-                    td { strong { "{item.sku}" } }
+                    td {
+                        strong { "{bound_sku().map(|sku| sku.sku_code).unwrap_or_else(|| item.sku.clone())}" }
+                        if bound_sku().is_some() {
+                            div { class: "muted", "旧商品 {item.sku}" }
+                        }
+                    }
                     td { strong { "{item.display_name}" } }
                     td { if item.display_name != item.name { "{item.name}" } else { "—" } }
-                    td { "{category_name(&categories, item.category_id)}" }
+                    td { "{category_name(&categories, category_id)}" }
                     td { "{item.unit}" }
-                    td { "{format_price(item.attributes.reference_purchase_price)}" }
-                    td { "{format_price(item.attributes.reference_sale_price)}" }
+                    td { "{format_price(purchase_price)}" }
+                    td { "{format_price(sale_price)}" }
                     td { span { class: if item.active { "tag green" } else { "tag red" }, if item.active { "启用" } else { "停用" } } }
                 } }
             } }
         }
-        ProductBarcodesPanel { product_id: id, revision, admin: user.is_admin() }
+        if binding_loaded() && binding_error().is_none() {
+            ProductBarcodesPanel {
+                key: "{barcode_panel_key}",
+                product_id: id,
+                revision,
+                admin: user.is_admin(),
+                sku_id: bound_sku().map(|sku| sku.id),
+            }
+        }
         section { class: "panel",
             div { class: "panel-header",
                 h3 { "单位与换算率" }
@@ -1115,7 +1300,23 @@ pub(super) fn ProductDetail(
                 },
             }
         }
-        if let Some(item) = product() { NamingPanel { owner: "products", id: item.id, alias_type: "name", display_name: item.display_name.clone(), display_sort_order: item.display_alias_sort_order, revision, admin: user.is_admin(), on_alias_changed } }
+        if let Some(item) = product() {
+            if binding_loaded() && binding_error().is_none() {
+                NamingPanel {
+                    key: "{alias_panel_key}",
+                    owner: "products",
+                    id: item.id,
+                    alias_type: "name",
+                    display_name: item.display_name.clone(),
+                    display_sort_order: item.display_alias_sort_order,
+                    revision,
+                    admin: user.is_admin(),
+                    aggregate_goods_id: shared_goods().map(|goods| goods.id),
+                    current_product_id: Some(item.id),
+                    on_alias_changed,
+                }
+            }
+        }
         if let Some(src) = preview_image() {
             ImageLightbox { src, on_close: move |_| preview_image.set(None) }
         }
@@ -1365,16 +1566,84 @@ pub(super) fn ProductEditor(
             .unwrap_or_default()
     });
     let mut error = use_signal(|| None::<String>);
+    let mut shared_goods = use_signal(|| None::<GoodsDto>);
+    let mut initial_shared = use_signal(|| None::<GoodsDto>);
+    let mut binding_loaded = use_signal(|| false);
+    let mut binding_error = use_signal(|| None::<String>);
 
     // 列表接口不返回图片（避免较大的 data URL 撑大列表响应），编辑时按需拉取完整商品补齐图片。
     let product_id = item.id;
     use_effect(move || {
+        binding_loaded.set(false);
+        binding_error.set(None);
+        shared_goods.set(None);
+        initial_shared.set(None);
         spawn(async move {
-            if let Ok(full) = ApiClient::new().product(product_id).await {
-                if image_url.peek().is_empty() {
-                    image_url.set(full.image_url.unwrap_or_default());
+            let api = ApiClient::new();
+            match api.product(product_id).await {
+                Ok(full) => {
+                    if image_url.peek().is_empty() {
+                        image_url.set(full.image_url.unwrap_or_default());
+                    }
+                }
+                Err(message) => {
+                    binding_error.set(Some(format!("无法读取完整旧商品资料：{message}")));
                 }
             }
+            let bindings = match api.product_sku_bindings().await {
+                Ok(items) => items,
+                Err(message) => {
+                    binding_error.set(Some(format!("无法核对 SKU 绑定：{message}")));
+                    binding_loaded.set(true);
+                    return;
+                }
+            };
+            let Some(binding) = bindings
+                .into_iter()
+                .find(|value| value.product_id == product_id)
+            else {
+                binding_loaded.set(true);
+                return;
+            };
+            let sku = match api.sku_detail(binding.sku_id).await {
+                Ok(value) => value,
+                Err(message) => {
+                    binding_error.set(Some(format!("无法读取绑定 SKU：{message}")));
+                    binding_loaded.set(true);
+                    return;
+                }
+            };
+            let goods = match api.goods_detail(sku.goods_id).await {
+                Ok(value) => value,
+                Err(message) => {
+                    binding_error.set(Some(format!("无法读取共享物料：{message}")));
+                    binding_loaded.set(true);
+                    return;
+                }
+            };
+            specification.set(goods.spec_base.clone().unwrap_or_default());
+            category_id.set(
+                goods
+                    .category_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+            );
+            image_url.set(goods.image_url.clone().unwrap_or_default());
+            purchase_price.set(
+                goods
+                    .reference_purchase_price
+                    .map(|value| value.normalize().to_string())
+                    .unwrap_or_default(),
+            );
+            sale_price.set(
+                goods
+                    .reference_sale_price
+                    .map(|value| value.normalize().to_string())
+                    .unwrap_or_default(),
+            );
+            initial_shared.set(Some(goods.clone()));
+            shared_goods.set(Some(goods));
+            binding_loaded.set(true);
         });
     });
 
@@ -1382,6 +1651,14 @@ pub(super) fn ProductEditor(
         form { class: "panel",
             onsubmit: move |event| {
                 event.prevent_default();
+                if !binding_loaded() {
+                    error.set(Some("正在核对 SKU 绑定，请稍候再保存".into()));
+                    return;
+                }
+                if binding_error().is_some() {
+                    error.set(Some("共享资料尚未核对成功，请刷新后重试".into()));
+                    return;
+                }
                 let reference_purchase_price =
                     match parse_price_field("参考进价", &purchase_price()) {
                         Ok(value) => value,
@@ -1394,11 +1671,39 @@ pub(super) fn ProductEditor(
                 let mut attributes = item.attributes.clone();
                 attributes.reference_purchase_price = reference_purchase_price;
                 attributes.reference_sale_price = reference_sale_price;
+                let submitted_specification = optional(specification());
+                let submitted_image = optional(image_url());
+                let submitted_category = optional_uuid(&category_id());
+                let sync_fields = initial_shared().map(|initial| {
+                    let mut fields = Vec::new();
+                    if initial.spec_base != submitted_specification {
+                        fields.push("specification".to_string());
+                    }
+                    if initial.category_id != submitted_category {
+                        fields.push("category_id".to_string());
+                    }
+                    if initial.image_url != submitted_image {
+                        fields.push("image_url".to_string());
+                    }
+                    if initial.reference_purchase_price.map(|value| value.normalize())
+                        != reference_purchase_price.map(|value| value.normalize())
+                    {
+                        fields.push("reference_purchase_price".to_string());
+                    }
+                    if initial.reference_sale_price.map(|value| value.normalize())
+                        != reference_sale_price.map(|value| value.normalize())
+                    {
+                        fields.push("reference_sale_price".to_string());
+                    }
+                    fields
+                });
                 let request = UpdateProductRequest {
-                    name: name().trim().into(), specification: optional(specification()),
+                    name: name().trim().into(), specification: submitted_specification,
                     unit: item.unit.clone(), active: active(),
-                    image_url: optional(image_url()),
-                    category_id: optional_uuid(&category_id()), attributes: Some(attributes),
+                    image_url: submitted_image,
+                    category_id: submitted_category, attributes: Some(attributes),
+                    sync_to_goods: shared_goods().is_some(),
+                    sync_goods_fields: sync_fields,
                 };
                 spawn(async move {
                     match ApiClient::new().update_product(item.id, request).await {
@@ -1408,6 +1713,16 @@ pub(super) fn ProductEditor(
                 });
             },
             div { class: "panel-header", h3 { "编辑商品" } }
+            if let Some(message) = binding_error() { div { class: "alert error", "{message}" } }
+            if let Some(goods) = shared_goods() {
+                p { class: "muted", "规格、分类、图片与参考价已切换到共享物料 {goods.goods_code}；保存后会影响该物料下的全部 SKU。名称、启用状态和单位仍属于当前旧商品。" }
+            } else if binding_error().is_some() {
+                p { class: "muted", "绑定与共享物料未核对成功，当前禁止保存，避免用旧商品残留值覆盖共享资料。" }
+            } else if binding_loaded() {
+                p { class: "muted", "该旧商品尚未绑定 SKU，规格、分类、图片与参考价暂存于旧商品资料。可先在“商品关联”生成或选择 SKU，再使用共享物料字段。" }
+            } else {
+                p { class: "muted", "正在核对 SKU 绑定与共享物料…" }
+            }
             div { class: "product-edit-grid",
                 label { "名称" input { value: "{name}", oninput: move |event| name.set(event.value()) } }
                 label { "规格" input { value: "{specification}", oninput: move |event| specification.set(event.value()) } }
@@ -1420,7 +1735,7 @@ pub(super) fn ProductEditor(
             if let Some(message) = error() { div { class: "alert error", "{message}" } }
             div { class: "form-actions",
                 button { r#type: "button", class: "ghost", onclick: move |_| on_close.call(()), "关闭" }
-                button { class: "primary", "保存商品" }
+                button { class: "primary", disabled: !binding_loaded() || binding_error().is_some(), "保存商品" }
             }
         }
     }

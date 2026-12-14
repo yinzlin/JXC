@@ -4,6 +4,7 @@ mod support;
 
 use std::sync::Arc;
 
+use chrono::Utc;
 use jxc_application::MasterDataWritePort;
 use jxc_application::{
     ActorContext, CatalogService, DefaultDocumentNumberGenerator, DefaultPriceStrategy,
@@ -15,11 +16,11 @@ use jxc_contracts::*;
 use jxc_domain::PriceStrategy as PriceStrategyEntity;
 use jxc_domain::{
     BarcodeType, CatalogRepository, DeactivationTarget, DomainError, Goods, GoodsFlags, GoodsId,
-    GoodsRepository, MasterDataAuditOperation, MasterDataAuditTargetType, NameOwnerKind, Page,
-    Pagination, PartnerKind, PartnerRole, Price6, PriceStrategyKind, PriceStrategyRepository,
-    Product, ProductBarcode, ProductId, ProductPartnerLink, ProductScaleCode, Qty4, Rate6, Role,
-    ScaleDevice, ScaleRepository, ScaleRule, ScaleValueKind, Sku, TenantId, UnitId, UserId,
-    WarehouseId,
+    GoodsRepository, GoodsSyncField, MasterDataAuditOperation, MasterDataAuditTargetType,
+    NameOwnerKind, Page, Pagination, PartnerKind, PartnerRole, Price6, PriceStrategyKind,
+    PriceStrategyRepository, Product, ProductBarcode, ProductId, ProductPartnerLink,
+    ProductScaleCode, Qty4, Rate6, Role, ScaleDevice, ScaleRepository, ScaleRule, ScaleValueKind,
+    Sku, TenantId, UnitId, UserId, WarehouseId,
 };
 use jxc_infrastructure::repositories::catalog::PgCatalogRepository;
 use jxc_infrastructure::{
@@ -567,6 +568,111 @@ async fn master_data_audit_persists_jsonb_diffs_and_rejects_mutation() {
         .execute(&pool)
         .await;
     assert!(truncate.is_err(), "audit rows must not be truncated");
+
+    let product = Product::new(
+        tenant,
+        "PG-LEGACY-SHARED".into(),
+        "PG 旧共享资料".into(),
+        Some("PG 旧规格".into()),
+        "枚".into(),
+    )
+    .unwrap();
+    PgMasterDataWriter::new(pool.clone())
+        .create_product(&product, actor, "pg-legacy-shared-product-create")
+        .await
+        .unwrap();
+    let sku = Sku::new(
+        tenant,
+        goods.id,
+        "PG-LEGACY-SHARED-SKU",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    repo.create_sku(&sku).await.unwrap();
+    repo.bind_product_sku(tenant, product.id, sku.id, Utc::now())
+        .await
+        .unwrap();
+    let synced = Product {
+        specification: Some("PG 旧页同步规格".into()),
+        image_url: Some("data:image/png;base64,PG_LEGACY_SHARED".into()),
+        ..product.clone()
+    };
+    PgMasterDataWriter::new(pool.clone())
+        .update_product(
+            &synced,
+            Some(actor),
+            true,
+            None,
+            "pg-legacy-goods-sync-0001",
+        )
+        .await
+        .unwrap();
+    let shared = repo.find_goods(tenant, goods.id).await.unwrap().unwrap();
+    assert_eq!(shared.spec_base.as_deref(), Some("PG 旧页同步规格"));
+    assert_eq!(
+        shared.image_url.as_deref(),
+        Some("data:image/png;base64,PG_LEGACY_SHARED")
+    );
+    let shared_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM master_data_audit_log \
+         WHERE tenant_id=$1 AND target_type='goods' AND target_id=$2 \
+           AND idempotency_key='pg-legacy-goods-sync-0001'",
+    )
+    .bind(tenant.as_uuid())
+    .bind(goods.id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(shared_audits, 1);
+
+    let cleared = Product {
+        specification: None,
+        image_url: None,
+        ..synced.clone()
+    };
+    PgMasterDataWriter::new(pool.clone())
+        .update_product(
+            &cleared,
+            Some(actor),
+            false,
+            None,
+            "pg-legacy-clear-local-only",
+        )
+        .await
+        .unwrap();
+    PgMasterDataWriter::new(pool.clone())
+        .update_product(
+            &cleared,
+            Some(actor),
+            true,
+            Some(&[
+                GoodsSyncField::Specification,
+                GoodsSyncField::Category,
+                GoodsSyncField::Image,
+                GoodsSyncField::ReferencePurchasePrice,
+                GoodsSyncField::ReferenceSalePrice,
+            ]),
+            "pg-legacy-clear-goods",
+        )
+        .await
+        .unwrap();
+    let cleared_goods = repo.find_goods(tenant, goods.id).await.unwrap().unwrap();
+    assert_eq!(cleared_goods.spec_base, None);
+    assert_eq!(cleared_goods.image_url, None);
+    let clear_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM master_data_audit_log \
+         WHERE tenant_id=$1 AND target_type='goods' AND target_id=$2 \
+           AND idempotency_key='pg-legacy-clear-goods'",
+    )
+    .bind(tenant.as_uuid())
+    .bind(goods.id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(clear_audits, 1);
     pool.close().await;
 }
 

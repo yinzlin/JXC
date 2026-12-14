@@ -9,6 +9,7 @@ use jxc_infrastructure::{
     SqliteCatalogRepository, SqliteGoodsRepository, SqliteMasterDataWriter, SqliteMigrator,
     SqlitePriceStrategyRepository, SqlitePriceStrategyWriter,
 };
+use rust_decimal::Decimal;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use uuid::Uuid;
 
@@ -465,6 +466,278 @@ async fn open_stock_bill_blocks_deactivation_until_void_and_sku_scope_is_respect
             .unwrap()
             .unwrap()
             .active
+    );
+}
+
+#[tokio::test]
+async fn legacy_product_shared_fields_sync_only_when_explicitly_requested() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let writer = SqliteMasterDataWriter::new(pool.clone());
+    let actor = UserId::new();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES (?1,?2,'sync-admin','unused','同步管理员','admin',1)",
+    )
+    .bind(actor.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let product = Product::new(
+        tenant,
+        "OLD-SHARED".into(),
+        "旧共享资料".into(),
+        Some("旧规格".into()),
+        "枚".into(),
+    )
+    .unwrap();
+    writer
+        .create_product(&product, actor, "old-shared-product-create")
+        .await
+        .unwrap();
+    let mut entity = goods(tenant, unit_id);
+    entity.goods_code = "G-OLD-SHARED".into();
+    entity.name = "新物料名称".into();
+    entity.spec_base = Some("物料原规格".into());
+    entity.reference_purchase_price = Some(Price6::from_raw(1_000_000));
+    repository.create_goods(&entity).await.unwrap();
+    let sku = Sku::new(
+        tenant,
+        entity.id,
+        "SKU-OLD-SHARED",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    repository.create_sku(&sku).await.unwrap();
+    repository
+        .bind_product_sku(tenant, product.id, sku.id, Utc::now())
+        .await
+        .unwrap();
+
+    let mut attributes = product.attributes.clone();
+    attributes.reference_purchase_price = Some(Decimal::new(999, 2));
+    writer
+        .update_product(
+            &Product {
+                specification: Some("旧客户端规格".into()),
+                image_url: Some("data:image/png;base64,OLD_CLIENT".into()),
+                attributes: attributes.clone(),
+                ..product.clone()
+            },
+            Some(actor),
+            false,
+            None,
+            "old-shared-no-sync",
+        )
+        .await
+        .unwrap();
+    let unchanged = repository
+        .find_goods(tenant, entity.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.spec_base.as_deref(), Some("物料原规格"));
+    assert_eq!(unchanged.image_url, None);
+    assert_eq!(
+        unchanged.reference_purchase_price,
+        Some(Price6::from_raw(1_000_000))
+    );
+
+    let synced = Product {
+        specification: Some("旧页新规格".into()),
+        image_url: Some("data:image/png;base64,SHARED_IMAGE".into()),
+        attributes: ProductAttributes {
+            reference_purchase_price: Some(Decimal::new(1234, 2)),
+            reference_sale_price: Some(Decimal::new(5678, 2)),
+            ..attributes
+        },
+        ..product.clone()
+    };
+    writer
+        .update_product(&synced, Some(actor), true, None, "old-shared-sync-0001")
+        .await
+        .unwrap();
+    let updated = repository
+        .find_goods(tenant, entity.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.spec_base.as_deref(), Some("旧页新规格"));
+    assert_eq!(
+        updated.image_url.as_deref(),
+        Some("data:image/png;base64,SHARED_IMAGE")
+    );
+    assert_eq!(
+        updated.reference_purchase_price,
+        Some(Price6::from_decimal(Decimal::new(1234, 2)).unwrap())
+    );
+    assert_eq!(
+        updated.reference_sale_price,
+        Some(Price6::from_decimal(Decimal::new(5678, 2)).unwrap())
+    );
+    let goods_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM master_data_audit_log \
+         WHERE tenant_id=?1 AND target_type='goods' AND target_id=?2 AND idempotency_key='old-shared-sync-0001'",
+    )
+    .bind(tenant.to_string())
+    .bind(entity.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(goods_audits, 1);
+    let product_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM master_data_audit_log \
+         WHERE tenant_id=?1 AND target_type='product' AND target_id=?2 AND idempotency_key='old-shared-sync-0001'",
+    )
+    .bind(tenant.to_string())
+    .bind(product.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(product_audits, 1);
+
+    writer
+        .update_product(&synced, Some(actor), true, None, "old-shared-sync-0001")
+        .await
+        .unwrap();
+    let replay_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM master_data_audit_log \
+         WHERE tenant_id=?1 AND idempotency_key='old-shared-sync-0001'",
+    )
+    .bind(tenant.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(replay_audits, 2, "重放不得新增旧商品或物料审计");
+
+    // 旧商品已为空而物料仍有值时，显式提交相同空值仍必须清空共享物料。
+    let cleared = Product {
+        specification: None,
+        image_url: None,
+        attributes: ProductAttributes {
+            reference_purchase_price: None,
+            reference_sale_price: None,
+            ..synced.attributes.clone()
+        },
+        ..synced.clone()
+    };
+    writer
+        .update_product(
+            &cleared,
+            Some(actor),
+            false,
+            None,
+            "old-shared-clear-local-only",
+        )
+        .await
+        .unwrap();
+    writer
+        .update_product(
+            &cleared,
+            Some(actor),
+            true,
+            Some(&[
+                GoodsSyncField::Specification,
+                GoodsSyncField::Category,
+                GoodsSyncField::Image,
+                GoodsSyncField::ReferencePurchasePrice,
+                GoodsSyncField::ReferenceSalePrice,
+            ]),
+            "old-shared-clear-goods",
+        )
+        .await
+        .unwrap();
+    let cleared_goods = repository
+        .find_goods(tenant, entity.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared_goods.spec_base, None);
+    assert_eq!(cleared_goods.image_url, None);
+    assert_eq!(cleared_goods.reference_purchase_price, None);
+    assert_eq!(cleared_goods.reference_sale_price, None);
+    let clear_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM master_data_audit_log \
+         WHERE tenant_id=?1 AND target_type='goods' AND target_id=?2 AND idempotency_key='old-shared-clear-goods'",
+    )
+    .bind(tenant.to_string())
+    .bind(entity.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(clear_audits, 1);
+    writer
+        .update_product(
+            &cleared,
+            Some(actor),
+            true,
+            Some(&[
+                GoodsSyncField::Specification,
+                GoodsSyncField::Category,
+                GoodsSyncField::Image,
+                GoodsSyncField::ReferencePurchasePrice,
+                GoodsSyncField::ReferenceSalePrice,
+            ]),
+            "old-shared-clear-goods",
+        )
+        .await
+        .unwrap();
+    let clear_replay_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM master_data_audit_log \
+         WHERE tenant_id=?1 AND target_type='goods' AND target_id=?2 AND idempotency_key='old-shared-clear-goods'",
+    )
+    .bind(tenant.to_string())
+    .bind(entity.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(clear_replay_audits, 1);
+
+    // 新版页面只提交本次修改的字段；陈旧表单不得覆盖物料的其他并发更新。
+    let mut concurrent = repository
+        .find_goods(tenant, entity.id)
+        .await
+        .unwrap()
+        .unwrap();
+    concurrent.spec_base = Some("物料并发新规格".into());
+    concurrent.reference_purchase_price = Some(Price6::from_raw(42_000_000));
+    concurrent.updated_at = Utc::now();
+    repository.update_goods(&concurrent).await.unwrap();
+    let image_only = Product {
+        image_url: Some("data:image/png;base64,ONLY_IMAGE".into()),
+        ..cleared
+    };
+    writer
+        .update_product(
+            &image_only,
+            Some(actor),
+            true,
+            Some(&[GoodsSyncField::Image]),
+            "old-shared-image-only",
+        )
+        .await
+        .unwrap();
+    let after_image_only = repository
+        .find_goods(tenant, entity.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_image_only.spec_base.as_deref(),
+        Some("物料并发新规格"),
+        "未选中的规格必须保留物料当前值"
+    );
+    assert_eq!(
+        after_image_only.reference_purchase_price,
+        Some(Price6::from_raw(42_000_000))
+    );
+    assert_eq!(
+        after_image_only.image_url.as_deref(),
+        Some("data:image/png;base64,ONLY_IMAGE")
     );
 }
 

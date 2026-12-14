@@ -10,7 +10,8 @@ use sqlx::{
 use uuid::Uuid;
 
 use jxc_application::{
-    goods_merge_response_json, goods_response_json, goods_with_sku_response_json, sku_response_json,
+    AppError, goods_merge_response_json, goods_response_json, goods_with_sku_response_json,
+    sku_response_json,
 };
 use jxc_domain::*;
 
@@ -994,6 +995,47 @@ impl GoodsRepository for PgGoodsRepository {
         .transpose()
     }
 
+    async fn find_binding_for_product(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Option<ProductSkuBinding>, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let binding = load_binding(&mut tx, tenant_id, product_id).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(binding)
+    }
+
+    async fn find_goods_specs_for_products(
+        &self,
+        tenant_id: TenantId,
+        product_ids: &[ProductId],
+    ) -> Result<Vec<(ProductId, Option<String>)>, DomainError> {
+        if product_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<Uuid> = product_ids.iter().map(|id| id.as_uuid()).collect();
+        let rows = sqlx::query(
+            "SELECT b.product_id,g.spec_base FROM product_sku_bindings b \
+             JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+             JOIN goods g ON g.tenant_id=s.tenant_id AND g.id=s.goods_id \
+             WHERE b.tenant_id=$1 AND b.product_id=ANY($2)",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    read_uuid(row, "product_id")?.into(),
+                    read_optional_string(row, "spec_base")?,
+                ))
+            })
+            .collect()
+    }
+
     async fn ensure_legacy_product_for_sku(
         &self,
         tenant_id: TenantId,
@@ -1465,6 +1507,97 @@ async fn insert_sku_pg(tx: &mut sqlx::PgConnection, sku: &Sku) -> Result<(), Dom
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
+pub(crate) async fn sync_goods_from_product_update_tx(
+    tx: &mut sqlx::PgConnection,
+    previous: &Product,
+    product: &Product,
+    sync_fields: Option<&[GoodsSyncField]>,
+    actor: Option<UserId>,
+    key: &str,
+) -> Result<(), AppError> {
+    let Some(actor) = actor else {
+        return Ok(());
+    };
+    let Some(binding) = load_binding(tx, product.tenant_id, product.id).await? else {
+        return Ok(());
+    };
+    let sku = find_sku_by_id_tx(tx, product.tenant_id, binding.sku_id)
+        .await?
+        .ok_or_else(|| DomainError::not_found("绑定 SKU 不存在"))?;
+    sqlx::query("SELECT id FROM goods WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
+        .bind(product.tenant_id.as_uuid())
+        .bind(sku.goods_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        .ok_or_else(|| DomainError::not_found("绑定物料不存在"))?;
+    // 等待物料锁期间可能恰好完成合并；必须以锁后的当前归属为准。
+    let current_goods_id =
+        sqlx::query_scalar::<_, Uuid>("SELECT goods_id FROM skus WHERE tenant_id=$1 AND id=$2")
+            .bind(product.tenant_id.as_uuid())
+            .bind(sku.id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?
+            .ok_or_else(|| DomainError::not_found("绑定 SKU 不存在"))?;
+    if current_goods_id != sku.goods_id.as_uuid() {
+        return Err(DomainError::conflict("绑定 SKU 的物料归属已变化，请刷新后重试").into());
+    }
+    let previous_goods = find_goods_by_id_tx(tx, product.tenant_id, sku.goods_id)
+        .await?
+        .ok_or_else(|| DomainError::not_found("绑定物料不存在"))?;
+    let sync = |field| should_sync_goods_field(previous, product, sync_fields, field);
+    let sync_spec = sync(GoodsSyncField::Specification);
+    let sync_category = sync(GoodsSyncField::Category);
+    let sync_image = sync(GoodsSyncField::Image);
+    let sync_purchase = sync(GoodsSyncField::ReferencePurchasePrice);
+    let sync_sale = sync(GoodsSyncField::ReferenceSalePrice);
+    let purchase_price = product
+        .attributes
+        .reference_purchase_price
+        .map(Price6::from_decimal)
+        .transpose()?;
+    let sale_price = product
+        .attributes
+        .reference_sale_price
+        .map(Price6::from_decimal)
+        .transpose()?;
+    let category_id = product.category_id.map(Into::into);
+    let specification = if sync_spec {
+        Goods::normalize_spec_base(product.specification.clone())?
+    } else {
+        previous_goods.spec_base.clone()
+    };
+    let changed = (sync_spec && previous_goods.spec_base != specification)
+        || (sync_category && previous_goods.category_id != category_id)
+        || (sync_image && previous_goods.image_url != product.image_url)
+        || (sync_purchase && previous_goods.reference_purchase_price != purchase_price)
+        || (sync_sale && previous_goods.reference_sale_price != sale_price);
+    if !changed {
+        return Ok(());
+    }
+    let mut next = previous_goods.clone();
+    if sync_spec {
+        next.spec_base = specification;
+    }
+    if sync_category {
+        next.category_id = category_id;
+    }
+    if sync_image {
+        next.image_url = product.image_url.clone();
+    }
+    if sync_purchase {
+        next.reference_purchase_price = purchase_price;
+    }
+    if sync_sale {
+        next.reference_sale_price = sale_price;
+    }
+    next.updated_at = product.updated_at;
+    update_goods_pg(tx, &next).await?;
+    append_goods_audit(tx, &previous_goods, &next, actor, key, next.updated_at).await?;
     Ok(())
 }
 

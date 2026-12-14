@@ -1,11 +1,12 @@
 #![cfg(feature = "sqlite")]
 
 use async_trait::async_trait;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AssertSqlSafe, Row, SqlitePool};
 use uuid::Uuid;
 
 use jxc_application::{
-    goods_merge_response_json, goods_response_json, goods_with_sku_response_json, sku_response_json,
+    AppError, goods_merge_response_json, goods_response_json, goods_with_sku_response_json,
+    sku_response_json,
 };
 use jxc_domain::*;
 
@@ -1052,6 +1053,51 @@ impl GoodsRepository for SqliteGoodsRepository {
         find_binding_for_sku_pool_sqlite(&self.pool, tenant_id, sku_id).await
     }
 
+    async fn find_binding_for_product(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<Option<ProductSkuBinding>, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(domain_db_error)?;
+        let binding = load_binding(&mut tx, tenant_id, product_id).await?;
+        tx.commit().await.map_err(domain_db_error)?;
+        Ok(binding)
+    }
+
+    async fn find_goods_specs_for_products(
+        &self,
+        tenant_id: TenantId,
+        product_ids: &[ProductId],
+    ) -> Result<Vec<(ProductId, Option<String>)>, DomainError> {
+        if product_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = (2..=product_ids.len() + 1)
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT b.product_id,g.spec_base FROM product_sku_bindings b \
+             JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+             JOIN goods g ON g.tenant_id=s.tenant_id AND g.id=s.goods_id \
+             WHERE b.tenant_id=?1 AND b.product_id IN ({placeholders})"
+        );
+        // 动态部分仅为按当前页 ID 数量生成的固定序号占位符，所有 ID 均通过 bind 传递。
+        let mut query = sqlx::query(AssertSqlSafe(sql)).bind(tenant_id.to_string());
+        for id in product_ids {
+            query = query.bind(id.to_string());
+        }
+        let rows = query.fetch_all(&self.pool).await.map_err(domain_db_error)?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    parse_id(&support::text(row, "product_id")?)?,
+                    support::optional_text(row, "spec_base")?,
+                ))
+            })
+            .collect()
+    }
+
     async fn ensure_legacy_product_for_sku(
         &self,
         tenant_id: TenantId,
@@ -1587,6 +1633,79 @@ async fn insert_sku_sqlite(tx: &mut sqlx::SqliteConnection, sku: &Sku) -> Result
     .execute(&mut *tx)
     .await
     .map_err(map_write_error)?;
+    Ok(())
+}
+
+pub(crate) async fn sync_goods_from_product_update_tx(
+    tx: &mut sqlx::SqliteConnection,
+    previous: &Product,
+    product: &Product,
+    sync_fields: Option<&[GoodsSyncField]>,
+    actor: Option<UserId>,
+    key: &str,
+) -> Result<(), AppError> {
+    let Some(actor) = actor else {
+        return Ok(());
+    };
+    let Some(binding) = load_binding(tx, product.tenant_id, product.id).await? else {
+        return Ok(());
+    };
+    // load_binding 只返回 SKU；通过 SKU 找到其物料，避免按旧商品编码猜测。
+    let sku = find_sku_by_id_tx(tx, product.tenant_id, binding.sku_id)
+        .await?
+        .ok_or_else(|| DomainError::not_found("绑定 SKU 不存在"))?;
+    let previous_goods = find_goods_by_id_tx(tx, product.tenant_id, sku.goods_id)
+        .await?
+        .ok_or_else(|| DomainError::not_found("绑定物料不存在"))?;
+    let sync = |field| should_sync_goods_field(previous, product, sync_fields, field);
+    let sync_spec = sync(GoodsSyncField::Specification);
+    let sync_category = sync(GoodsSyncField::Category);
+    let sync_image = sync(GoodsSyncField::Image);
+    let sync_purchase = sync(GoodsSyncField::ReferencePurchasePrice);
+    let sync_sale = sync(GoodsSyncField::ReferenceSalePrice);
+    let purchase_price = product
+        .attributes
+        .reference_purchase_price
+        .map(Price6::from_decimal)
+        .transpose()?;
+    let sale_price = product
+        .attributes
+        .reference_sale_price
+        .map(Price6::from_decimal)
+        .transpose()?;
+    let category_id = product.category_id.map(Into::into);
+    let specification = if sync_spec {
+        Goods::normalize_spec_base(product.specification.clone())?
+    } else {
+        previous_goods.spec_base.clone()
+    };
+    let changed = (sync_spec && previous_goods.spec_base != specification)
+        || (sync_category && previous_goods.category_id != category_id)
+        || (sync_image && previous_goods.image_url != product.image_url)
+        || (sync_purchase && previous_goods.reference_purchase_price != purchase_price)
+        || (sync_sale && previous_goods.reference_sale_price != sale_price);
+    if !changed {
+        return Ok(());
+    }
+    let mut next = previous_goods.clone();
+    if sync_spec {
+        next.spec_base = specification;
+    }
+    if sync_category {
+        next.category_id = category_id;
+    }
+    if sync_image {
+        next.image_url = product.image_url.clone();
+    }
+    if sync_purchase {
+        next.reference_purchase_price = purchase_price;
+    }
+    if sync_sale {
+        next.reference_sale_price = sale_price;
+    }
+    next.updated_at = product.updated_at;
+    update_goods_sqlite(tx, &next).await?;
+    append_goods_audit(tx, &previous_goods, &next, actor, key, next.updated_at).await?;
     Ok(())
 }
 

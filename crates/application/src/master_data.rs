@@ -4,11 +4,11 @@ use std::sync::Arc;
 use jxc_contracts::*;
 use jxc_domain::{
     Alias, AliasId, AliasType, BarcodeType, CatalogQuery, CatalogRepository, Category, CategoryId,
-    CategoryKind, DomainError, FoundationRepository, NameOwnerKind, Page, Partner, PartnerId,
-    PartnerKind, PartnerRepository, PartnerRole, Product, ProductBarcode, ProductBarcodeId,
-    ProductId, ProductPartnerLink, ProductPartnerLinkId, ProductRepository, ProductUnit,
-    ProductUnitId, SkuGenerator, SkuSequenceStatus, StubSkuGenerator, Warehouse, WarehouseId,
-    WarehouseRepository,
+    CategoryKind, DomainError, FoundationRepository, GoodsRepository, GoodsSyncField,
+    NameOwnerKind, Page, Partner, PartnerId, PartnerKind, PartnerRepository, PartnerRole, Product,
+    ProductBarcode, ProductBarcodeId, ProductId, ProductPartnerLink, ProductPartnerLinkId,
+    ProductRepository, ProductUnit, ProductUnitId, SkuGenerator, SkuSequenceStatus,
+    StubSkuGenerator, Warehouse, WarehouseId, WarehouseRepository,
 };
 
 use crate::{
@@ -17,8 +17,25 @@ use crate::{
     require_admin,
 };
 
+fn parse_goods_sync_fields(values: &[String]) -> Result<Vec<GoodsSyncField>, AppError> {
+    values
+        .iter()
+        .map(|value| match value.as_str() {
+            "specification" => Ok(GoodsSyncField::Specification),
+            "category_id" => Ok(GoodsSyncField::Category),
+            "image_url" => Ok(GoodsSyncField::Image),
+            "reference_purchase_price" => Ok(GoodsSyncField::ReferencePurchasePrice),
+            "reference_sale_price" => Ok(GoodsSyncField::ReferenceSalePrice),
+            other => {
+                Err(DomainError::validation(format!("不支持的共享物料同步字段: {other}")).into())
+            }
+        })
+        .collect()
+}
+
 pub struct MasterDataService {
     products: Arc<dyn ProductRepository>,
+    goods: Option<Arc<dyn GoodsRepository>>,
     warehouses: Arc<dyn WarehouseRepository>,
     partners: Arc<dyn PartnerRepository>,
     catalog: Arc<dyn CatalogRepository>,
@@ -78,6 +95,7 @@ impl MasterDataService {
     ) -> Self {
         Self {
             products,
+            goods: None,
             warehouses,
             partners,
             catalog,
@@ -85,6 +103,11 @@ impl MasterDataService {
             foundation,
             sku_gen,
         }
+    }
+
+    pub fn with_goods_repository(mut self, goods: Arc<dyn GoodsRepository>) -> Self {
+        self.goods = Some(goods);
+        self
     }
 
     async fn validate_product_references(
@@ -190,6 +213,11 @@ impl MasterDataService {
         idempotency_key: &str,
     ) -> Result<ProductDto, AppError> {
         require_admin(actor.role)?;
+        let sync_fields = request
+            .sync_goods_fields
+            .as_deref()
+            .map(parse_goods_sync_fields)
+            .transpose()?;
         let mut product = self
             .products
             .find(actor.tenant_id, id)
@@ -216,7 +244,13 @@ impl MasterDataService {
             .await?;
         let product = self
             .writer
-            .update_product(&product, Some(actor.user_id), idempotency_key)
+            .update_product(
+                &product,
+                Some(actor.user_id),
+                request.sync_to_goods,
+                sync_fields.as_deref(),
+                idempotency_key,
+            )
             .await?;
         self.product_response(product).await
     }
@@ -240,6 +274,8 @@ impl MasterDataService {
                 category_id: product.category_id,
                 attributes: Some(product.attributes),
                 image_url: product.image_url,
+                sync_to_goods: false,
+                sync_goods_fields: None,
             },
             idempotency_key,
         )
@@ -268,9 +304,24 @@ impl MasterDataService {
                 pagination(limit, offset)?,
             )
             .await?;
+        let product_ids: Vec<_> = page.items.iter().map(|product| product.id).collect();
+        let shared_specs = if let Some(goods) = &self.goods {
+            goods
+                .find_goods_specs_for_products(actor.tenant_id, &product_ids)
+                .await?
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        } else {
+            HashMap::new()
+        };
         let mut items = Vec::with_capacity(page.items.len());
         for product in page.items {
+            // contains_key 表示存在绑定；绑定物料的 spec_base 为 NULL 时也必须覆盖旧商品规格。
+            let shared_spec = shared_specs.get(&product.id).cloned();
             let mut dto = self.product_response(product).await?;
+            if let Some(shared_spec) = shared_spec {
+                dto.specification = shared_spec;
+            }
             // 列表不返回图片：本地图片以 data URL 存储时体积较大，只在商品详情中按需返回。
             dto.image_url = None;
             items.push(dto);

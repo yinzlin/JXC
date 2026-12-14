@@ -3,12 +3,12 @@ use rust_decimal::Decimal;
 
 use jxc_domain::{
     Alias, AliasId, Category, CategoryId, CategoryKind, CompanyProfile, Department,
-    DictionaryEntry, DomainError, DomainEvent, Employee, FoundationRepository, NameOwnerKind,
-    OpeningInitialization, Page, Pagination, Partner, PartnerId, Product, ProductBarcode,
-    ProductId, ProductPartnerLink, ProductPartnerLinkId, ProductScaleCode, ProductUnit,
-    ProductUnitId, PurchaseOrder, PurchaseOrderId, ReceiptLine, SalesOrder, SalesOrderId,
-    ScaleDevice, ShipmentLine, StockBalance, SystemSetting, TenantId, UnitGroup, User, UserId,
-    Warehouse, WarehouseId,
+    DictionaryEntry, DomainError, DomainEvent, Employee, FoundationRepository, GoodsSyncField,
+    NameOwnerKind, OpeningInitialization, Page, Pagination, Partner, PartnerId, Product,
+    ProductBarcode, ProductId, ProductPartnerLink, ProductPartnerLinkId, ProductScaleCode,
+    ProductUnit, ProductUnitId, PurchaseOrder, PurchaseOrderId, ReceiptLine, SalesOrder,
+    SalesOrderId, ScaleDevice, ShipmentLine, StockBalance, SystemSetting, TenantId, UnitGroup,
+    User, UserId, Warehouse, WarehouseId,
 };
 
 use crate::AppError;
@@ -182,6 +182,8 @@ pub trait MasterDataWritePort: Send + Sync {
         &self,
         product: &Product,
         changed_by: Option<UserId>,
+        sync_to_goods: bool,
+        sync_fields: Option<&[GoodsSyncField]>,
         idempotency_key: &str,
     ) -> Result<Product, AppError>;
     async fn create_warehouse(

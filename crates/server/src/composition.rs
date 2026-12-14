@@ -415,15 +415,18 @@ async fn assemble_state(
         config.session_ttl_hours,
     ));
     let state = AppState {
-        master_data: Arc::new(MasterDataService::new_with_sku_gen(
-            repositories.products.clone(),
-            repositories.warehouses.clone(),
-            repositories.partners.clone(),
-            repositories.catalog.clone(),
-            writers.master_data,
-            Some(repositories.foundation.clone()),
-            sku_gen,
-        )),
+        master_data: Arc::new(
+            MasterDataService::new_with_sku_gen(
+                repositories.products.clone(),
+                repositories.warehouses.clone(),
+                repositories.partners.clone(),
+                repositories.catalog.clone(),
+                writers.master_data,
+                Some(repositories.foundation.clone()),
+                sku_gen,
+            )
+            .with_goods_repository(repositories.goods.clone()),
+        ),
         foundation: Arc::new(FoundationService::new(
             repositories.foundation,
             writers.foundation,

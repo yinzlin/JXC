@@ -700,6 +700,216 @@ fn sku_scale_code_http_creates_legacy_binding_and_audits_plu() {
 }
 
 #[test]
+fn legacy_product_update_explicitly_syncs_bound_goods_and_uses_sku_plu_scope() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let product: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "http-legacy-shared-product-create",
+        json!({
+            "sku": "HTTP-LEGACY-SHARED",
+            "name": "旧共享入口",
+            "specification": "旧规格",
+            "unit": "件",
+            "image_url": null
+        }),
+    );
+    let binding: jxc_contracts::ProductSkuBindingDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/product-sku-bindings/ensure-default",
+        "http-legacy-shared-ensure-default",
+        json!({ "product_id": product.id }),
+    );
+    let sku: SkuDto = decode(server.get(&admin, &format!("/api/v2/skus/{}", binding.sku_id)));
+    let before: GoodsDto = decode(server.get(&admin, &format!("/api/v2/goods/{}", sku.goods_id)));
+
+    // 旧客户端默认不反向覆盖共享物料。
+    let legacy_body = json!({
+        "name": product.name,
+        "specification": "旧客户端历史规格",
+        "unit": product.unit,
+        "active": true,
+        "category_id": null,
+        "attributes": product.attributes,
+        "image_url": "data:image/png;base64,L...",
+        "sync_to_goods": false
+    });
+    let _: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/products/{}", product.id),
+        "http-legacy-no-goods-sync",
+        legacy_body,
+    );
+    let after_no_sync: GoodsDto =
+        decode(server.get(&admin, &format!("/api/v2/goods/{}", sku.goods_id)));
+    assert_eq!(after_no_sync.spec_base, before.spec_base);
+    assert_eq!(after_no_sync.image_url, before.image_url);
+
+    let mut attributes = product.attributes.clone();
+    attributes.reference_purchase_price = None;
+    attributes.reference_sale_price = None;
+    let updated: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/products/{}", product.id),
+        "http-legacy-goods-sync-0001",
+        json!({
+            "name": "旧共享入口",
+            "specification": "旧页同步新规格",
+            "unit": product.unit,
+            "active": true,
+            "category_id": before.category_id,
+            "attributes": attributes,
+            "image_url": "data:image/png;base64,TEVHQUNZX1NIQVJF",
+            "sync_to_goods": true
+        }),
+    );
+    assert_eq!(updated.specification.as_deref(), Some("旧页同步新规格"));
+    let legacy_page: Page<jxc_contracts::ProductDto> = decode(server.get(
+        &admin,
+        "/api/products?keyword=HTTP-LEGACY-SHARED&limit=20&offset=0",
+    ));
+    assert_eq!(legacy_page.items.len(), 1);
+    assert_eq!(
+        legacy_page.items[0].specification.as_deref(),
+        Some("旧页同步新规格"),
+        "旧商品列表也应显示绑定物料的规格"
+    );
+    let goods: GoodsDto = decode(server.get(&admin, &format!("/api/v2/goods/{}", sku.goods_id)));
+    assert_eq!(goods.spec_base.as_deref(), Some("旧页同步新规格"));
+    assert_eq!(
+        goods.image_url.as_deref(),
+        Some("data:image/png;base64,TEVHQUNZX1NIQVJF")
+    );
+    let audits: Page<MasterDataAuditLogDto> = decode(server.get(
+        &admin,
+        &format!(
+            "/api/v2/master-data-audits?target_type=goods&target_id={}&limit=20&offset=0",
+            goods.id
+        ),
+    ));
+    assert!(audits.items.iter().any(|log| {
+        log.operator_user_id == Some(login.user.id)
+            && log.changes.iter().any(|change| change.field == "spec_base")
+    }));
+
+    // 已绑定物料的规格被清空后，列表必须返回 NULL，不能回退到旧商品残留规格。
+    let stale: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/products/{}", product.id),
+        "http-legacy-stale-spec-no-sync",
+        json!({
+            "name": updated.name,
+            "specification": "旧商品残留规格",
+            "unit": updated.unit,
+            "active": updated.active,
+            "category_id": updated.category_id,
+            "attributes": updated.attributes,
+            "image_url": updated.image_url,
+            "sync_to_goods": false
+        }),
+    );
+    assert_eq!(
+        stale.specification.as_deref(),
+        Some("旧商品残留规格"),
+        "兼容详情仍可读取旧商品自身字段"
+    );
+    let cleared: GoodsDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/v2/goods/{}", goods.id),
+        "http-legacy-clear-shared-spec",
+        json!({
+            "name": goods.name,
+            "spec_base": null,
+            "image_url": goods.image_url,
+            "base_unit_id": goods.base_unit_id,
+            "base_unit_name": goods.base_unit_name,
+            "category_id": goods.category_id,
+            "reference_purchase_price": goods.reference_purchase_price,
+            "reference_sale_price": goods.reference_sale_price,
+            "flags": goods.flags,
+            "active": goods.active
+        }),
+    );
+    assert_eq!(cleared.spec_base, None);
+    let legacy_page: Page<jxc_contracts::ProductDto> = decode(server.get(
+        &admin,
+        "/api/products?keyword=HTTP-LEGACY-SHARED&limit=20&offset=0",
+    ));
+    assert_eq!(
+        legacy_page.items[0].specification, None,
+        "已绑定但共享规格为 NULL 与未绑定必须区分"
+    );
+    let invalid_fields = server.write_response(
+        &admin,
+        Method::PUT,
+        &format!("/api/products/{}", product.id),
+        "http-legacy-invalid-sync-fields",
+        json!({
+            "name": product.name,
+            "specification": null,
+            "unit": product.unit,
+            "active": product.active,
+            "category_id": null,
+            "attributes": product.attributes,
+            "image_url": null,
+            "sync_to_goods": true,
+            "sync_goods_fields": ["name"]
+        }),
+    );
+    assert_eq!(invalid_fields.status(), StatusCode::BAD_REQUEST);
+
+    let device: ScaleDeviceDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/scale-devices",
+        "http-legacy-shared-scale-device",
+        json!({
+            "code": "HTTP-LEGACY-SCALE", "name": "旧 URL 兼容秤", "barcode_prefix": "22",
+            "plu_length": 5, "value_kind": "weight", "value_digits": 5,
+            "value_decimal_places": 3, "check_digit": false
+        }),
+    );
+    let old_path = format!("/api/products/{}/scale-codes", product.id);
+    let code: ProductScaleCodeDto = server.write(
+        &admin,
+        Method::POST,
+        &old_path,
+        "http-legacy-old-url-plu-create",
+        json!({ "scale_device_id": device.id, "plu": "52" }),
+    );
+    assert_eq!(code.sku_id, Some(sku.id));
+    assert_eq!(code.sku_code.as_deref(), Some(sku.sku_code.as_str()));
+    let listed: Vec<ProductScaleCodeDto> = decode(server.get(&admin, &old_path));
+    assert_eq!(listed.len(), 1);
+    let changed: ProductScaleCodeDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("{old_path}/{}", code.id),
+        "http-legacy-old-url-plu-update",
+        json!({ "plu": "53", "active": false }),
+    );
+    assert_eq!(changed.plu, "00053");
+    assert!(!changed.active);
+    server.write::<serde_json::Value>(
+        &admin,
+        Method::DELETE,
+        &format!("{old_path}/{}", code.id),
+        "http-legacy-old-url-plu-delete",
+        json!({}),
+    );
+    let after_delete: Vec<ProductScaleCodeDto> = decode(server.get(&admin, &old_path));
+    assert!(after_delete.is_empty());
+}
+
+#[test]
 fn goods_reference_prices_save_to_new_model_and_require_admin() {
     let server = TestServer::start();
     let admin = server.client();

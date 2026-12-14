@@ -1192,6 +1192,8 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
                 category_id: product.category_id,
                 attributes: Some(product.attributes.clone()),
                 image_url: None,
+                sync_to_goods: false,
+                sync_goods_fields: None,
             },
             "product-retain-inactive-category",
         )
@@ -1715,6 +1717,8 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
                 category_id: product.category_id,
                 attributes: Some(product.attributes.clone()),
                 image_url: None,
+                sync_to_goods: false,
+                sync_goods_fields: None,
             },
             "product-rename-cola",
         )
@@ -1734,6 +1738,8 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
                 category_id: renamed.category_id,
                 attributes: Some(renamed.attributes.clone()),
                 image_url: None,
+                sync_to_goods: false,
+                sync_goods_fields: None,
             },
             "product-rename-cola-back",
         )
@@ -1752,6 +1758,8 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
                 category_id: renamed.category_id,
                 attributes: Some(renamed.attributes.clone()),
                 image_url: None,
+                sync_to_goods: false,
+                sync_goods_fields: None,
             },
             "product-rename-cola-again",
         )
@@ -1770,6 +1778,8 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
                 category_id: renamed.category_id,
                 attributes: Some(renamed.attributes.clone()),
                 image_url: None,
+                sync_to_goods: false,
+                sync_goods_fields: None,
             },
             "product-rename-cola-same",
         )
