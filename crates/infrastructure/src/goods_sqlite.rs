@@ -11,6 +11,7 @@ use jxc_domain::*;
 
 use crate::{
     error::InfraError,
+    master_data_audit_sqlite::{append_goods_audit, append_sku_audit},
     sqlite::{support, write::reserve_idempotency},
 };
 
@@ -120,6 +121,7 @@ impl GoodsRepository for SqliteGoodsRepository {
     async fn update_goods_idempotent(
         &self,
         goods: &Goods,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<Goods>, DomainError> {
         goods.validate()?;
@@ -148,15 +150,10 @@ impl GoodsRepository for SqliteGoodsRepository {
                 response_json: Some(response),
             });
         }
-        let previous_active: i64 =
-            sqlx::query_scalar("SELECT active FROM goods WHERE tenant_id=?1 AND id=?2")
-                .bind(goods.tenant_id.to_string())
-                .bind(goods.id.to_string())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(domain_db_error)?
-                .ok_or_else(|| DomainError::not_found("物料不存在"))?;
-        if previous_active != 0 && !goods.active {
+        let previous = find_goods_by_id_tx(&mut tx, goods.tenant_id, goods.id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("物料不存在"))?;
+        if previous.active && !goods.active {
             let impact = deactivation_impact_tx(
                 &mut tx,
                 goods.tenant_id,
@@ -166,6 +163,15 @@ impl GoodsRepository for SqliteGoodsRepository {
             ensure_deactivation_allowed(&impact)?;
         }
         update_goods_sqlite(&mut tx, goods).await?;
+        append_goods_audit(
+            &mut tx,
+            &previous,
+            goods,
+            actor,
+            idempotency_key,
+            goods.updated_at,
+        )
+        .await?;
         let response_json = goods_response_json(goods).map_err(domain_app_error)?;
         save_idempotency_response_sqlite(&mut tx, goods.tenant_id, idempotency_key, &response_json)
             .await?;
@@ -303,6 +309,7 @@ impl GoodsRepository for SqliteGoodsRepository {
     async fn update_sku_idempotent(
         &self,
         sku: &Sku,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<Sku>, DomainError> {
         sku.validate()?;
@@ -331,21 +338,25 @@ impl GoodsRepository for SqliteGoodsRepository {
                 response_json: Some(response),
             });
         }
-        let previous_active: i64 =
-            sqlx::query_scalar("SELECT is_enabled FROM skus WHERE tenant_id=?1 AND id=?2")
-                .bind(sku.tenant_id.to_string())
-                .bind(sku.id.to_string())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(domain_db_error)?
-                .ok_or_else(|| DomainError::not_found("SKU 不存在"))?;
-        if previous_active != 0 && !sku.active {
+        let previous = find_sku_by_id_tx(&mut tx, sku.tenant_id, sku.id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("SKU 不存在"))?;
+        if previous.active && !sku.active {
             let impact =
                 deactivation_impact_tx(&mut tx, sku.tenant_id, DeactivationTarget::Sku(sku.id))
                     .await?;
             ensure_deactivation_allowed(&impact)?;
         }
         update_sku_sqlite(&mut tx, sku).await?;
+        append_sku_audit(
+            &mut tx,
+            &previous,
+            sku,
+            actor,
+            idempotency_key,
+            sku.updated_at,
+        )
+        .await?;
         let response_json = sku_response_json(sku).map_err(domain_app_error)?;
         save_idempotency_response_sqlite(&mut tx, sku.tenant_id, idempotency_key, &response_json)
             .await?;
@@ -1253,6 +1264,27 @@ impl GoodsRepository for SqliteGoodsRepository {
             sku_id: sku.id,
             created_at,
         })
+    }
+
+    async fn list_master_data_audit_logs(
+        &self,
+        tenant_id: TenantId,
+        target_type: Option<MasterDataAuditTargetType>,
+        target_id: Option<uuid::Uuid>,
+        actor_user_id: Option<UserId>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<MasterDataAuditLog>, i64), DomainError> {
+        crate::master_data_audit_sqlite::list(
+            &self.pool,
+            tenant_id,
+            target_type,
+            target_id,
+            actor_user_id,
+            limit,
+            offset,
+        )
+        .await
     }
 
     async fn list_product_sku_bindings(

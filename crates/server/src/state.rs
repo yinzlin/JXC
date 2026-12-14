@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use jxc_application::{
     AuthService, CatalogService, DatabaseHealth, ExpiryNotificationService, ExternalMappingService,
-    FoundationService, GoodsService, InventoryService, MasterDataService, OpeningService,
-    PriceStrategyService, PurchaseService, SalesService, ScaleService, StockBillService,
-    StockQueryService, StockReservationService,
+    FoundationService, GoodsService, InventoryService, MasterDataAuditService, MasterDataService,
+    OpeningService, PriceStrategyService, PurchaseService, SalesService, ScaleService,
+    StockBillService, StockQueryService, StockReservationService,
 };
 use jxc_domain::{AuditLogRepository, SessionRepository};
 
@@ -14,6 +14,7 @@ use crate::rate_limit::RateLimiter;
 pub struct AppState {
     pub auth: Arc<AuthService>,
     pub master_data: Arc<MasterDataService>,
+    pub master_data_audit: Arc<MasterDataAuditService>,
     pub catalog: Arc<CatalogService>,
     pub foundation: Arc<FoundationService>,
     pub opening: Arc<OpeningService>,

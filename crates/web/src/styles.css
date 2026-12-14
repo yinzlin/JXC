@@ -828,6 +828,17 @@ td small { display: block; margin-top: 4px; color: var(--muted); }
 .sku-price-panel + .sku-price-panel { margin-top: 18px; }
 .compact-table { min-width: 760px; }
 .sku-partner-panel { padding: 12px 0; box-shadow: none; }
+.audit-filter-bar input { min-width: 230px; }
+.audit-table { min-width: 980px; }
+.audit-time { white-space: nowrap; }
+.audit-id { display: block; margin-top: 4px; color: var(--muted); }
+.audit-table button.compact { padding: 5px 9px; font-size: 12px; white-space: nowrap; }
+.audit-diff-row > td { padding: 0 16px 16px; background: var(--surface-2); }
+.audit-diff-row .table-wrap { box-shadow: none; }
+.audit-diff-table { min-width: 680px; }
+.audit-diff-table td { white-space: pre-wrap; overflow-wrap: anywhere; }
+.audit-before { color: var(--danger-line); }
+.audit-after { color: var(--success); }
 
 @media (max-width: 760px) {
     .scan-input-row { grid-template-columns: 1fr; }

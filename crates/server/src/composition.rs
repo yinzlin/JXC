@@ -5,10 +5,10 @@ use jxc_application::{
     AdminBootstrap, AppError, AuthService, CatalogService, DatabaseHealth,
     DefaultDocumentNumberGenerator, DefaultPriceStrategy, DocumentNumberGenerator,
     ExpiryNotificationRepository, ExpiryNotificationService, ExternalMappingService,
-    FoundationService, GoodsService, InventoryService, MasterDataService, OpeningService,
-    OutboxDispatcher, OutboxRepository, PasswordHasher, PriceStrategy, PriceStrategyService,
-    PurchaseService, RateLimitStore, SalesService, ScaleService, StockBillService,
-    StockQueryService, StockReservationService,
+    FoundationService, GoodsService, InventoryService, MasterDataAuditService, MasterDataService,
+    OpeningService, OutboxDispatcher, OutboxRepository, PasswordHasher, PriceStrategy,
+    PriceStrategyService, PurchaseService, RateLimitStore, SalesService, ScaleService,
+    StockBillService, StockQueryService, StockReservationService,
 };
 use jxc_domain::*;
 use jxc_infrastructure::Argon2PasswordHasher;
@@ -389,7 +389,7 @@ async fn assemble_state(
         repositories.audit_logs.clone(),
     ));
     let goods = Arc::new(GoodsService::new(
-        repositories.goods,
+        repositories.goods.clone(),
         repositories.units,
         repositories.scale.clone(),
         repositories.products.clone(),
@@ -474,6 +474,7 @@ async fn assemble_state(
             repositories.warehouses.clone(),
             repositories.catalog.clone(),
         )),
+        master_data_audit: Arc::new(MasterDataAuditService::new(repositories.goods.clone())),
         price_strategy: Arc::new(PriceStrategyService::new(
             repositories.price_strategy,
             writers.price_strategy,

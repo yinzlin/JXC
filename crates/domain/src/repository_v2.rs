@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 
 use crate::{
-    ExternalMappingId, Goods, GoodsId, Page, ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId,
-    UserId, WarehouseId, WarehouseScopeId,
+    ExternalMappingId, Goods, GoodsId, MasterDataAuditLog, MasterDataAuditTargetType, Page,
+    ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId, UserId, WarehouseId, WarehouseScopeId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,7 @@ pub trait GoodsRepository: Send + Sync {
     async fn update_goods_idempotent(
         &self,
         goods: &Goods,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<Goods>, crate::DomainError>;
     async fn find_goods(
@@ -97,6 +98,7 @@ pub trait GoodsRepository: Send + Sync {
     async fn update_sku_idempotent(
         &self,
         sku: &Sku,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<Sku>, crate::DomainError>;
     async fn find_sku(
@@ -154,6 +156,16 @@ pub trait GoodsRepository: Send + Sync {
         product_id: ProductId,
         created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<ProductSkuBinding, crate::DomainError>;
+
+    async fn list_master_data_audit_logs(
+        &self,
+        tenant_id: TenantId,
+        target_type: Option<MasterDataAuditTargetType>,
+        target_id: Option<uuid::Uuid>,
+        actor_user_id: Option<UserId>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<MasterDataAuditLog>, i64), crate::DomainError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

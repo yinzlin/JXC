@@ -924,6 +924,27 @@ impl ApiClient {
         self.get_page("/api/v2/goods/search", &query).await
     }
 
+    pub async fn master_data_audit_page(
+        &self,
+        target_type: Option<&str>,
+        target_id: Option<Uuid>,
+        operator_user_id: Option<Uuid>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<MasterDataAuditLogDto>, String> {
+        let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+        if let Some(value) = target_type.filter(|value| !value.is_empty()) {
+            query.push(("target_type", value.to_string()));
+        }
+        if let Some(value) = target_id {
+            query.push(("target_id", value.to_string()));
+        }
+        if let Some(value) = operator_user_id {
+            query.push(("operator_user_id", value.to_string()));
+        }
+        self.get_page("/api/v2/master-data-audits", &query).await
+    }
+
     pub async fn create_goods(&self, request: CreateGoodsRequest) -> Result<GoodsDto, String> {
         self.write(Method::POST, "/api/v2/goods", request).await
     }

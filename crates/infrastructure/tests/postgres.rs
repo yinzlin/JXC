@@ -15,10 +15,10 @@ use jxc_contracts::*;
 use jxc_domain::PriceStrategy as PriceStrategyEntity;
 use jxc_domain::{
     CatalogRepository, DeactivationTarget, DomainError, Goods, GoodsFlags, GoodsId,
-    GoodsRepository, NameOwnerKind, Page, Pagination, PartnerKind, PartnerRole, Price6,
-    PriceStrategyKind, PriceStrategyRepository, Product, ProductId, ProductPartnerLink,
-    ProductScaleCode, Qty4, Rate6, Role, ScaleRepository, Sku, TenantId, UnitId, UserId,
-    WarehouseId,
+    GoodsRepository, MasterDataAuditOperation, MasterDataAuditTargetType, NameOwnerKind, Page,
+    Pagination, PartnerKind, PartnerRole, Price6, PriceStrategyKind, PriceStrategyRepository,
+    Product, ProductId, ProductPartnerLink, ProductScaleCode, Qty4, Rate6, Role, ScaleRepository,
+    Sku, TenantId, UnitId, UserId, WarehouseId,
 };
 use jxc_infrastructure::repositories::catalog::PgCatalogRepository;
 use jxc_infrastructure::{
@@ -424,7 +424,7 @@ async fn goods_simple_create_idempotent_search_and_deactivation_match_sqlite() {
         .execute(&pool)
         .await
         .unwrap();
-    repo.update_goods_idempotent(&loaded, "pg-goods-deactivate-key-0001")
+    repo.update_goods_idempotent(&loaded, UserId::new(), "pg-goods-deactivate-key-0001")
         .await
         .unwrap();
     assert!(
@@ -436,6 +436,130 @@ async fn goods_simple_create_idempotent_search_and_deactivation_match_sqlite() {
             == false
     );
     assert!(repo.find_sku(tenant, sku.id).await.unwrap().unwrap().active);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn master_data_audit_persists_jsonb_diffs_and_rejects_mutation() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let actor = UserId::new();
+    let unit_id = UnitId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 审计')")
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES ($1,$2,'audit-admin','unused','PG 审计员','admin',TRUE)",
+    )
+    .bind(actor.as_uuid())
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES ($1,$2,'PCS','枚')")
+        .bind(unit_id.as_uuid())
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let repo = PgGoodsRepository::new(pool.clone());
+    let mut goods = Goods::new(
+        tenant,
+        "G-PG-AUDIT",
+        "PG 审计前",
+        None,
+        "枚",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    goods.base_unit_id = Some(unit_id);
+    repo.create_goods(&goods).await.unwrap();
+    let mut changed = repo.find_goods(tenant, goods.id).await.unwrap().unwrap();
+    changed.name = "PG 审计后".into();
+    changed.image_url = Some("data:image/png;base64,PG_SECRET_IMAGE".into());
+    changed.updated_at = chrono::Utc::now();
+    repo.update_goods_idempotent(&changed, actor, "pg-audit-update-0001")
+        .await
+        .unwrap();
+    repo.update_goods_idempotent(&changed, actor, "pg-audit-update-0001")
+        .await
+        .unwrap();
+
+    let (logs, total) = repo
+        .list_master_data_audit_logs(
+            tenant,
+            Some(MasterDataAuditTargetType::Goods),
+            Some(goods.id.as_uuid()),
+            Some(actor),
+            50,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(logs[0].operator_name.as_deref(), Some("PG 审计员"));
+    assert_eq!(logs[0].operate_type, MasterDataAuditOperation::Update);
+    assert!(logs[0].diff.iter().any(|change| {
+        change.field == "name"
+            && change.before == serde_json::json!("PG 审计前")
+            && change.after == serde_json::json!("PG 审计后")
+    }));
+    assert!(logs[0].diff.iter().any(|change| {
+        change.field == "image_url"
+            && change
+                .after
+                .as_str()
+                .is_some_and(|value| value.starts_with("[已设置；"))
+    }));
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT diff_content FROM master_data_audit_log WHERE target_id=$1")
+            .bind(goods.id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!stored.to_string().contains("PG_SECRET_IMAGE"));
+    assert!(
+        repo.list_master_data_audit_logs(TenantId::new(), None, None, None, 50, 0,)
+            .await
+            .unwrap()
+            .1
+            == 0
+    );
+
+    let audit_id = logs[0].id;
+    let update = sqlx::query("UPDATE master_data_audit_log SET operate_type='update' WHERE id=$1")
+        .bind(audit_id)
+        .execute(&pool)
+        .await;
+    assert!(update.is_err());
+    let delete = sqlx::query("DELETE FROM master_data_audit_log WHERE id=$1")
+        .bind(audit_id)
+        .execute(&pool)
+        .await;
+    assert!(delete.is_err());
+    let truncate = sqlx::query("TRUNCATE master_data_audit_log")
+        .execute(&pool)
+        .await;
+    assert!(truncate.is_err(), "audit rows must not be truncated");
     pool.close().await;
 }
 

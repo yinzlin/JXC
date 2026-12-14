@@ -55,6 +55,7 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         )
         .route("/v2/goods/{id}/merge-impact", get(goods_merge_impact))
         .route("/v2/goods/{id}/merge", post(merge_goods))
+        .route("/v2/master-data-audits", get(list_master_data_audit_logs))
         .route("/v2/skus/scan", post(scan_sku))
         .route("/v2/skus/{id}/legacy-product", get(sku_legacy_product))
         .route(

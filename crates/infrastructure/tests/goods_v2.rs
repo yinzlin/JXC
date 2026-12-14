@@ -266,16 +266,16 @@ async fn simple_create_is_atomic_search_paginates_and_goods_deactivation_keeps_s
 
     first_loaded.name = "首次幂等名称".into();
     repository
-        .update_goods_idempotent(&first_loaded, "goods-update-snapshot-0001")
+        .update_goods_idempotent(&first_loaded, UserId::new(), "goods-update-snapshot-0001")
         .await
         .unwrap();
     first_loaded.name = "后续新修改".into();
     repository
-        .update_goods_idempotent(&first_loaded, "goods-update-snapshot-0002")
+        .update_goods_idempotent(&first_loaded, UserId::new(), "goods-update-snapshot-0002")
         .await
         .unwrap();
     let old_replay = repository
-        .update_goods_idempotent(&first_loaded, "goods-update-snapshot-0001")
+        .update_goods_idempotent(&first_loaded, UserId::new(), "goods-update-snapshot-0001")
         .await
         .unwrap();
     let snapshot: jxc_contracts::GoodsDto =
@@ -1295,6 +1295,202 @@ async fn alias_aggregation_and_barcode_binding_follow_current_sku_scope() {
         .await
         .unwrap();
     assert_eq!(excluded.total, 0);
+}
+
+#[tokio::test]
+async fn master_data_audit_records_field_diffs_and_is_idempotent_tenant_scoped_and_immutable() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let actor = UserId::from(
+        Uuid::parse_str(
+            &sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE tenant_id=?1")
+                .bind(tenant.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+
+    let mut created = goods(tenant, unit_id);
+    created.flags.purchase_allowed = true;
+    repository.create_goods(&created).await.unwrap();
+    let mut sku = Sku::new(
+        tenant,
+        created.id,
+        "AUDIT-SKU",
+        "枚",
+        "30".parse().unwrap(),
+        Some("原包装".into()),
+        None,
+    )
+    .unwrap();
+    sku.unit_id = Some(unit_id);
+    repository.create_sku(&sku).await.unwrap();
+
+    let mut changed = repository
+        .find_goods(tenant, created.id)
+        .await
+        .unwrap()
+        .unwrap();
+    changed.name = "审计后的名称".into();
+    changed.image_url = Some("data:image/png;base64,VERY_SECRET_IMAGE_CONTENT".into());
+    changed.flags.purchase_allowed = false;
+    changed.updated_at = Utc::now();
+    let first = repository
+        .update_goods_idempotent(&changed, actor, "audit-goods-update-0001")
+        .await
+        .unwrap();
+    assert!(!first.replayed);
+    let replay = repository
+        .update_goods_idempotent(&changed, actor, "audit-goods-update-0001")
+        .await
+        .unwrap();
+    assert!(replay.replayed);
+
+    let (logs, total) = repository
+        .list_master_data_audit_logs(
+            tenant,
+            Some(MasterDataAuditTargetType::Goods),
+            Some(created.id.as_uuid()),
+            Some(actor),
+            50,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].operator_name.as_deref(), Some("管理员"));
+    assert_eq!(logs[0].operate_type, MasterDataAuditOperation::Update);
+    let name_change = logs[0]
+        .diff
+        .iter()
+        .find(|change| change.field == "name")
+        .unwrap();
+    assert_eq!(name_change.before, serde_json::json!("土鸡蛋"));
+    assert_eq!(name_change.after, serde_json::json!("审计后的名称"));
+    let image_change = logs[0]
+        .diff
+        .iter()
+        .find(|change| change.field == "image_url")
+        .unwrap();
+    assert_eq!(image_change.before, serde_json::Value::Null);
+    assert!(
+        image_change
+            .after
+            .as_str()
+            .is_some_and(|value| value.starts_with("[已设置；"))
+    );
+    assert!(!image_change.after.to_string().contains("SECRET"));
+    assert!(
+        logs[0]
+            .diff
+            .iter()
+            .any(|change| change.field == "purchase_allowed"
+                && change.before == serde_json::json!(true)
+                && change.after == serde_json::json!(false))
+    );
+    let stored_diff: String =
+        sqlx::query_scalar("SELECT diff_content FROM master_data_audit_log WHERE target_id=?1")
+            .bind(created.id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!stored_diff.contains("VERY_SECRET_IMAGE_CONTENT"));
+
+    let mut unchanged = repository
+        .find_goods(tenant, created.id)
+        .await
+        .unwrap()
+        .unwrap();
+    unchanged.updated_at = Utc::now() + chrono::Duration::seconds(1);
+    repository
+        .update_goods_idempotent(&unchanged, actor, "audit-goods-no-change-0002")
+        .await
+        .unwrap();
+    let (_, total) = repository
+        .list_master_data_audit_logs(
+            tenant,
+            Some(MasterDataAuditTargetType::Goods),
+            Some(created.id.as_uuid()),
+            None,
+            50,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(total, 1, "updated_at alone must not create an audit diff");
+
+    let mut changed_sku = repository.find_sku(tenant, sku.id).await.unwrap().unwrap();
+    changed_sku.package_spec = Some("新包装".into());
+    changed_sku.updated_at = Utc::now();
+    repository
+        .update_sku_idempotent(&changed_sku, actor, "audit-sku-update-0001")
+        .await
+        .unwrap();
+    changed_sku.active = false;
+    changed_sku.updated_at = Utc::now();
+    repository
+        .update_sku_idempotent(&changed_sku, actor, "audit-sku-deactivate-0002")
+        .await
+        .unwrap();
+    let (sku_logs, sku_total) = repository
+        .list_master_data_audit_logs(
+            tenant,
+            Some(MasterDataAuditTargetType::Sku),
+            Some(sku.id.as_uuid()),
+            None,
+            50,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sku_total, 2);
+    assert!(sku_logs.iter().any(|log| {
+        log.operate_type == MasterDataAuditOperation::Update
+            && log.diff.iter().any(|change| change.field == "package_spec")
+    }));
+    assert!(sku_logs.iter().any(
+        |log| log.operate_type == MasterDataAuditOperation::Deactivate
+            && log.diff.iter().any(|change| change.field == "active")
+    ));
+
+    let (other_tenant_logs, other_tenant_total) = repository
+        .list_master_data_audit_logs(TenantId::new(), None, None, None, 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(other_tenant_total, 0);
+    assert!(other_tenant_logs.is_empty());
+    let (wrong_target, wrong_target_total) = repository
+        .list_master_data_audit_logs(
+            tenant,
+            Some(MasterDataAuditTargetType::Goods),
+            Some(SkuId::new().as_uuid()),
+            None,
+            50,
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_target_total, 0);
+    assert!(wrong_target.is_empty());
+
+    let audit_id: String = sqlx::query_scalar("SELECT id FROM master_data_audit_log LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let update_error =
+        sqlx::query("UPDATE master_data_audit_log SET operate_type='update' WHERE id=?1")
+            .bind(&audit_id)
+            .execute(&pool)
+            .await;
+    assert!(update_error.is_err(), "audit rows must be append-only");
+    let delete_error = sqlx::query("DELETE FROM master_data_audit_log WHERE id=?1")
+        .bind(&audit_id)
+        .execute(&pool)
+        .await;
+    assert!(delete_error.is_err(), "audit rows must not be deletable");
 }
 
 #[tokio::test]

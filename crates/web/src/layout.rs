@@ -15,6 +15,7 @@ use crate::{
     goods_ui::GoodsPage,
     inventory::InventoryPage,
     master_data::MasterDataPage,
+    master_data_audit_ui::MasterDataAuditPage,
     notifications::NotificationsPage,
     opening_ui::OpeningPage,
     orders::OrdersPage,
@@ -461,6 +462,9 @@ pub fn AppShell(
                         },
                         Page::PriceStrategies => rsx! {
                             PriceStrategyPage { key: "{page:?}", user: user.clone(), on_notice }
+                        },
+                        Page::MasterDataAudits => rsx! {
+                            MasterDataAuditPage { key: "{page:?}", user: user.clone() }
                         },
                         Page::PurchaseOrders => rsx! { OrdersPage { key: "{page:?}", kind: OrderKind::Purchase, user: user.clone(), on_notice } },
                         Page::SalesOrders => rsx! { OrdersPage { key: "{page:?}", kind: OrderKind::Sales, user: user.clone(), on_notice } },
@@ -923,54 +927,63 @@ fn navigation_groups(user: &CurrentUser) -> Vec<NavGroup> {
         || user.can_manage_sales()
         || user.can_manage_inventory()
     {
+        let mut items = vec![
+            NavItem {
+                group_id: "master-data",
+                page: Page::Products,
+                label: "商品资料",
+                icon: "▦",
+            },
+            NavItem {
+                group_id: "master-data",
+                page: Page::GoodsSkus,
+                label: "物料与 SKU",
+                icon: "◇",
+            },
+            NavItem {
+                group_id: "master-data",
+                page: Page::Warehouses,
+                label: "仓库资料",
+                icon: "▣",
+            },
+            NavItem {
+                group_id: "master-data",
+                page: Page::Partners,
+                label: "往来单位",
+                icon: "◎",
+            },
+            NavItem {
+                group_id: "master-data",
+                page: Page::ProductLinks,
+                label: "商品关联",
+                icon: "⇄",
+            },
+            NavItem {
+                group_id: "master-data",
+                page: Page::PriceStrategies,
+                label: "价格策略",
+                icon: "¥",
+            },
+        ];
+        if user.is_admin() {
+            items.push(NavItem {
+                group_id: "master-data",
+                page: Page::MasterDataAudits,
+                label: "主数据审计",
+                icon: "◷",
+            });
+        }
+        items.push(NavItem {
+            group_id: "master-data",
+            page: Page::Opening,
+            label: "期初初始化",
+            icon: "◧",
+        });
         groups.push(NavGroup {
             id: "master-data",
             label: "基础资料",
             icon: "▤",
-            items: vec![
-                NavItem {
-                    group_id: "master-data",
-                    page: Page::Products,
-                    label: "商品资料",
-                    icon: "▦",
-                },
-                NavItem {
-                    group_id: "master-data",
-                    page: Page::GoodsSkus,
-                    label: "物料与 SKU",
-                    icon: "◇",
-                },
-                NavItem {
-                    group_id: "master-data",
-                    page: Page::Warehouses,
-                    label: "仓库资料",
-                    icon: "▣",
-                },
-                NavItem {
-                    group_id: "master-data",
-                    page: Page::Partners,
-                    label: "往来单位",
-                    icon: "◎",
-                },
-                NavItem {
-                    group_id: "master-data",
-                    page: Page::ProductLinks,
-                    label: "商品关联",
-                    icon: "⇄",
-                },
-                NavItem {
-                    group_id: "master-data",
-                    page: Page::PriceStrategies,
-                    label: "价格策略",
-                    icon: "¥",
-                },
-                NavItem {
-                    group_id: "master-data",
-                    page: Page::Opening,
-                    label: "期初初始化",
-                    icon: "◧",
-                },
-            ],
+            items,
         });
     }
     if user.can_manage_purchase() {
@@ -1179,9 +1192,20 @@ mod tests {
                 Page::Partners,
                 Page::ProductLinks,
                 Page::PriceStrategies,
+                Page::MasterDataAudits,
                 Page::Opening,
             ]
         );
+
+        let sales_pages: Vec<_> = navigation_groups(&user("sales"))
+            .into_iter()
+            .find(|group| group.id == "master-data")
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.page)
+            .collect();
+        assert!(!sales_pages.contains(&Page::MasterDataAudits));
     }
 }
 

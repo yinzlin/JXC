@@ -13,6 +13,7 @@ pub enum Page {
     Partners,
     ProductLinks,
     PriceStrategies,
+    MasterDataAudits,
     PurchaseOrders,
     SalesOrders,
     Inventory,

@@ -1,6 +1,10 @@
 pub mod error;
 pub mod generation;
 pub mod mapping;
+#[cfg(feature = "postgres")]
+mod master_data_audit_pg;
+#[cfg(feature = "sqlite")]
+mod master_data_audit_sqlite;
 pub mod password;
 
 #[cfg(feature = "postgres")]

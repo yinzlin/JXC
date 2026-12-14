@@ -10,8 +10,8 @@ use std::{
 };
 
 use jxc_contracts::{
-    ApiResponse, GoodsDto, GoodsWithDefaultSkuDto, LoginRequest, LoginResponse, Page, SkuDto,
-    SkuLegacyProductDto,
+    ApiResponse, GoodsDto, GoodsWithDefaultSkuDto, LoginRequest, LoginResponse,
+    MasterDataAuditLogDto, Page, SkuDto, SkuLegacyProductDto,
 };
 use reqwest::{
     Method, StatusCode,
@@ -346,7 +346,9 @@ fn sku_legacy_product_bridge_http_is_idempotent_and_keeps_admin_legacy_permissio
     );
     let links: Page<jxc_contracts::ProductPartnerLinkDto> = decode(server.get(
         &admin,
-        &format!("/api/product-partner-links?product_id={product_id}&role=supplier&limit=50&offset=0"),
+        &format!(
+            "/api/product-partner-links?product_id={product_id}&role=supplier&limit=50&offset=0"
+        ),
     ));
     assert_eq!(links.total, 1);
     assert_eq!(links.items[0].goods_id, Some(created.goods.id));
@@ -603,6 +605,92 @@ fn goods_and_sku_http_workflow_idempotency_search_permissions_and_deactivation()
         skus.iter().all(|sku| sku.active),
         "停用物料不得级联停用 SKU"
     );
+}
+
+#[test]
+fn master_data_audit_http_requires_admin_and_returns_field_diffs() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let anonymous = server.client();
+    assert_eq!(
+        server
+            .get(&anonymous, "/api/v2/master-data-audits")
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server
+            .get(&admin, "/api/v2/master-data-audits?target_type=invalid")
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let created = create_simple(&server, &admin, "HTTP-AUDIT-1", "http-audit-create-0001");
+    let updated: GoodsDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/v2/goods/{}", created.goods.id),
+        "http-audit-update-0001",
+        json!({
+            "name": "审计后的 HTTP 物料",
+            "spec_base": "审计规格",
+            "base_unit_name": "枚",
+            "flags": { "purchase_allowed": true, "sales_allowed": true, "track_inventory": true },
+            "active": true
+        }),
+    );
+    assert_eq!(updated.name, "审计后的 HTTP 物料");
+
+    let path = format!(
+        "/api/v2/master-data-audits?target_type=goods&target_id={}&operator_user_id={}&limit=20&offset=0",
+        created.goods.id, login.user.id
+    );
+    let page: Page<MasterDataAuditLogDto> = decode(server.get(&admin, &path));
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items.len(), 1);
+    let log = &page.items[0];
+    assert_eq!(log.operate_type, "update");
+    assert_eq!(log.target_type, "goods");
+    assert_eq!(log.target_code.as_deref(), Some("HTTP-AUDIT-1"));
+    assert_eq!(log.target_name.as_deref(), Some("审计后的 HTTP 物料"));
+    assert_eq!(log.operator_name.as_deref(), Some("系统管理员"));
+    let name_change = log
+        .changes
+        .iter()
+        .find(|change| change.field == "name")
+        .unwrap();
+    assert_eq!(name_change.before, json!("HTTP-AUDIT-1 物料"));
+    assert_eq!(name_change.after, json!("审计后的 HTTP 物料"));
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    runtime.block_on(async {
+        let password_hash: String =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+             VALUES (?1,?2,'audit-sales',?3,'审计销售员','sales',1)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(login.user.tenant_id.to_string())
+        .bind(password_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    });
+    let sales = server.client();
+    server.login(&sales, "audit-sales");
+    let forbidden = server.get(&sales, "/api/v2/master-data-audits");
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 }
 
 #[test]

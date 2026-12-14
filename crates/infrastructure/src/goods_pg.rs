@@ -14,7 +14,11 @@ use jxc_application::{
 };
 use jxc_domain::*;
 
-use crate::{error::InfraError, write::reserve_idempotency};
+use crate::{
+    error::InfraError,
+    master_data_audit_pg::{append_goods_audit, append_sku_audit},
+    write::reserve_idempotency,
+};
 
 pub struct PgGoodsRepository {
     pool: PgPool,
@@ -106,6 +110,7 @@ impl GoodsRepository for PgGoodsRepository {
     async fn update_goods_idempotent(
         &self,
         goods: &Goods,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<Goods>, DomainError> {
         goods.validate()?;
@@ -131,15 +136,17 @@ impl GoodsRepository for PgGoodsRepository {
                 response_json: Some(response),
             });
         }
-        let previous_active: bool =
-            sqlx::query_scalar("SELECT active FROM goods WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
-                .bind(goods.tenant_id.as_uuid())
-                .bind(goods.id.as_uuid())
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?
-                .ok_or_else(|| DomainError::not_found("物料不存在"))?;
-        if previous_active && !goods.active {
+        sqlx::query("SELECT id FROM goods WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
+            .bind(goods.tenant_id.as_uuid())
+            .bind(goods.id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?
+            .ok_or_else(|| DomainError::not_found("物料不存在"))?;
+        let previous = find_goods_by_id_tx(&mut tx, goods.tenant_id, goods.id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("物料不存在"))?;
+        if previous.active && !goods.active {
             let impact = deactivation_impact_tx(
                 &mut tx,
                 goods.tenant_id,
@@ -149,6 +156,15 @@ impl GoodsRepository for PgGoodsRepository {
             ensure_deactivation_allowed(&impact)?;
         }
         update_goods_pg(&mut tx, goods).await?;
+        append_goods_audit(
+            &mut tx,
+            &previous,
+            goods,
+            actor,
+            idempotency_key,
+            goods.updated_at,
+        )
+        .await?;
         let response_json = goods_response_json(goods).map_err(domain_app_error)?;
         save_idempotency_response_pg(&mut tx, goods.tenant_id, idempotency_key, &response_json)
             .await?;
@@ -273,6 +289,7 @@ impl GoodsRepository for PgGoodsRepository {
     async fn update_sku_idempotent(
         &self,
         sku: &Sku,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<Sku>, DomainError> {
         sku.validate()?;
@@ -297,22 +314,32 @@ impl GoodsRepository for PgGoodsRepository {
                 response_json: Some(response),
             });
         }
-        let previous_active: bool = sqlx::query_scalar(
-            "SELECT is_enabled FROM skus WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
-        )
-        .bind(sku.tenant_id.as_uuid())
-        .bind(sku.id.as_uuid())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?
-        .ok_or_else(|| DomainError::not_found("SKU 不存在"))?;
-        if previous_active && !sku.active {
+        sqlx::query("SELECT id FROM skus WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
+            .bind(sku.tenant_id.as_uuid())
+            .bind(sku.id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?
+            .ok_or_else(|| DomainError::not_found("SKU 不存在"))?;
+        let previous = find_sku_by_id_tx(&mut tx, sku.tenant_id, sku.id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("SKU 不存在"))?;
+        if previous.active && !sku.active {
             let impact =
                 deactivation_impact_tx(&mut tx, sku.tenant_id, DeactivationTarget::Sku(sku.id))
                     .await?;
             ensure_deactivation_allowed(&impact)?;
         }
         update_sku_pg(&mut tx, sku).await?;
+        append_sku_audit(
+            &mut tx,
+            &previous,
+            sku,
+            actor,
+            idempotency_key,
+            sku.updated_at,
+        )
+        .await?;
         let response_json = sku_response_json(sku).map_err(domain_app_error)?;
         save_idempotency_response_pg(&mut tx, sku.tenant_id, idempotency_key, &response_json)
             .await?;
@@ -1217,6 +1244,27 @@ impl GoodsRepository for PgGoodsRepository {
         })
     }
 
+    async fn list_master_data_audit_logs(
+        &self,
+        tenant_id: TenantId,
+        target_type: Option<MasterDataAuditTargetType>,
+        target_id: Option<uuid::Uuid>,
+        actor_user_id: Option<UserId>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<MasterDataAuditLog>, i64), DomainError> {
+        crate::master_data_audit_pg::list(
+            &self.pool,
+            tenant_id,
+            target_type,
+            target_id,
+            actor_user_id,
+            limit,
+            offset,
+        )
+        .await
+    }
+
     async fn list_product_sku_bindings(
         &self,
         tenant_id: TenantId,
@@ -2022,20 +2070,23 @@ fn map_sku(row: &PgRow) -> Result<Sku, DomainError> {
     })
 }
 
-fn read_uuid(row: &PgRow, column: &str) -> Result<Uuid, DomainError> {
+pub(crate) fn read_uuid(row: &PgRow, column: &str) -> Result<Uuid, DomainError> {
     row.try_get::<Uuid, _>(column).map_err(map_sqlx_error)
 }
 
-fn read_optional_uuid(row: &PgRow, column: &str) -> Result<Option<Uuid>, DomainError> {
+pub(crate) fn read_optional_uuid(row: &PgRow, column: &str) -> Result<Option<Uuid>, DomainError> {
     row.try_get::<Option<Uuid>, _>(column)
         .map_err(map_sqlx_error)
 }
 
-fn read_string(row: &PgRow, column: &str) -> Result<String, DomainError> {
+pub(crate) fn read_string(row: &PgRow, column: &str) -> Result<String, DomainError> {
     row.try_get::<String, _>(column).map_err(map_sqlx_error)
 }
 
-fn read_optional_string(row: &PgRow, column: &str) -> Result<Option<String>, DomainError> {
+pub(crate) fn read_optional_string(
+    row: &PgRow,
+    column: &str,
+) -> Result<Option<String>, DomainError> {
     row.try_get::<Option<String>, _>(column)
         .map_err(map_sqlx_error)
 }
@@ -2053,7 +2104,7 @@ fn read_optional_decimal(row: &PgRow, column: &str) -> Result<Option<Decimal>, D
         .map_err(map_sqlx_error)
 }
 
-fn read_datetime(row: &PgRow, column: &str) -> Result<DateTime<Utc>, DomainError> {
+pub(crate) fn read_datetime(row: &PgRow, column: &str) -> Result<DateTime<Utc>, DomainError> {
     row.try_get::<DateTime<Utc>, _>(column)
         .map_err(map_sqlx_error)
 }

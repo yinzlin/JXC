@@ -214,7 +214,7 @@ impl GoodsService {
         goods.updated_at = chrono::Utc::now();
         let result = self
             .goods
-            .update_goods_idempotent(&goods, idempotency_key)
+            .update_goods_idempotent(&goods, actor.user_id, idempotency_key)
             .await?;
         if let Some(json) = result.response_json {
             return serde_json::from_str(&json)
@@ -495,7 +495,7 @@ impl GoodsService {
         sku.updated_at = chrono::Utc::now();
         let result = self
             .goods
-            .update_sku_idempotent(&sku, idempotency_key)
+            .update_sku_idempotent(&sku, actor.user_id, idempotency_key)
             .await?;
         if let Some(json) = result.response_json {
             return serde_json::from_str(&json)
