@@ -554,7 +554,7 @@ async fn sqlite_category_delete_guards_children_and_replays_idempotently() {
 #[tokio::test]
 async fn sqlite_category_delete_rejects_references_for_all_master_data_kinds() {
     let pool = test_pool().await;
-    let (tenant_id, _) = bootstrap(&pool).await;
+    let (tenant_id, user_id) = bootstrap(&pool).await;
     let writer = SqliteCatalogWriter::new(pool.clone());
     let product_category =
         create_writer_category(&writer, tenant_id, CategoryKind::Product, None, "PRODUCT").await;
@@ -568,7 +568,7 @@ async fn sqlite_category_delete_rejects_references_for_all_master_data_kinds() {
     )
     .unwrap();
     SqliteMasterDataWriter::new(pool.clone())
-        .create_product(&product, "reference-product")
+        .create_product(&product, user_id, "reference-product")
         .await
         .unwrap();
     assert!(
@@ -764,7 +764,7 @@ async fn sqlite_category_reorder_validates_adjacency_scope_and_idempotent_replay
 #[tokio::test]
 async fn sqlite_concurrent_create_replays_return_persisted_entities() {
     let pool = test_pool().await;
-    let (tenant_id, _) = bootstrap(&pool).await;
+    let (tenant_id, user_id) = bootstrap(&pool).await;
     let catalog_writer = SqliteCatalogWriter::new(pool.clone());
     let master_writer = SqliteMasterDataWriter::new(pool.clone());
     let category_a = Category::new(
@@ -807,8 +807,8 @@ async fn sqlite_concurrent_create_replays_return_persisted_entities() {
     let product_a = make_product();
     let product_b = make_product();
     let (left, right) = tokio::join!(
-        master_writer.create_product(&product_a, "concurrent-product"),
-        master_writer.create_product(&product_b, "concurrent-product")
+        master_writer.create_product(&product_a, user_id, "concurrent-product"),
+        master_writer.create_product(&product_b, user_id, "concurrent-product")
     );
     let left = left.unwrap();
     let right = right.unwrap();

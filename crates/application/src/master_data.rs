@@ -177,7 +177,7 @@ impl MasterDataService {
             .await?;
         let product = self
             .writer
-            .create_product(&product, idempotency_key)
+            .create_product(&product, actor.user_id, idempotency_key)
             .await?;
         self.product_response(product).await
     }
@@ -862,7 +862,13 @@ impl CatalogService {
         barcode.set_validity(request.valid_from, request.valid_to)?;
         barcode.set_primary(request.is_primary)?;
         Ok(product_barcode_dto(
-            ProductBarcodeWritePort::create_barcode(self.writer.as_ref(), &barcode, key).await?,
+            ProductBarcodeWritePort::create_barcode(
+                self.writer.as_ref(),
+                &barcode,
+                actor.user_id,
+                key,
+            )
+            .await?,
         ))
     }
 
@@ -891,7 +897,13 @@ impl CatalogService {
         )?;
         barcode.set_validity(request.valid_from, request.valid_to)?;
         Ok(product_barcode_dto(
-            ProductBarcodeWritePort::update_barcode(self.writer.as_ref(), &barcode, key).await?,
+            ProductBarcodeWritePort::update_barcode(
+                self.writer.as_ref(),
+                &barcode,
+                actor.user_id,
+                key,
+            )
+            .await?,
         ))
     }
 
@@ -915,6 +927,7 @@ impl CatalogService {
             self.writer.as_ref(),
             actor.tenant_id,
             barcode_id,
+            actor.user_id,
             key,
         )
         .await
@@ -1093,6 +1106,7 @@ impl CatalogService {
             self.writer.as_ref(),
             actor.tenant_id,
             &prepared,
+            actor.user_id,
             key,
         )
         .await?;
@@ -1156,7 +1170,9 @@ impl CatalogService {
             alias_type,
             request.name,
         )?;
-        Ok(alias_dto(self.writer.create_alias(&alias, key).await?))
+        Ok(alias_dto(
+            self.writer.create_alias(&alias, actor.user_id, key).await?,
+        ))
     }
 
     pub async fn update_alias(
@@ -1178,7 +1194,9 @@ impl CatalogService {
             return Err(DomainError::validation("别名不属于该资料").into());
         }
         alias.update(request.name, request.active, request.sort_order)?;
-        Ok(alias_dto(self.writer.update_alias(&alias, key).await?))
+        Ok(alias_dto(
+            self.writer.update_alias(&alias, actor.user_id, key).await?,
+        ))
     }
 
     pub async fn delete_alias(
@@ -1209,7 +1227,7 @@ impl CatalogService {
             }
         }
         self.writer
-            .delete_alias(actor.tenant_id, alias_id, key)
+            .delete_alias(actor.tenant_id, alias_id, actor.user_id, key)
             .await
     }
 
@@ -1305,7 +1323,8 @@ impl CatalogService {
             request.product_code,
         )?;
         Ok(product_partner_link_dto(
-            ProductPartnerLinkWritePort::create(self.writer.as_ref(), &link, key).await?,
+            ProductPartnerLinkWritePort::create(self.writer.as_ref(), &link, actor.user_id, key)
+                .await?,
         ))
     }
 
@@ -1338,7 +1357,8 @@ impl CatalogService {
         }
         link.update(request.product_name, request.product_code, request.active)?;
         Ok(product_partner_link_dto(
-            ProductPartnerLinkWritePort::update(self.writer.as_ref(), &link, key).await?,
+            ProductPartnerLinkWritePort::update(self.writer.as_ref(), &link, actor.user_id, key)
+                .await?,
         ))
     }
 
@@ -1350,7 +1370,14 @@ impl CatalogService {
         key: &str,
     ) -> Result<(), AppError> {
         require_admin(actor.role)?;
-        ProductPartnerLinkWritePort::delete(self.writer.as_ref(), actor.tenant_id, id, key).await
+        ProductPartnerLinkWritePort::delete(
+            self.writer.as_ref(),
+            actor.tenant_id,
+            id,
+            actor.user_id,
+            key,
+        )
+        .await
     }
 
     async fn require_product(

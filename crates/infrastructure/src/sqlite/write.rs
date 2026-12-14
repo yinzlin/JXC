@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rust_decimal::{Decimal, prelude::RoundingStrategy};
@@ -15,6 +17,7 @@ use jxc_domain::*;
 use crate::{
     error::InfraError,
     mapping::{parse_purchase_status, parse_sales_status},
+    master_data_audit_sqlite::append_snapshot_audit,
     sqlite::{
         catalog::{map_alias, map_barcode, map_category, map_link},
         price_strategy::map_strategy,
@@ -37,7 +40,12 @@ impl SqliteMasterDataWriter {
 
 #[async_trait]
 impl MasterDataWritePort for SqliteMasterDataWriter {
-    async fn create_product(&self, product: &Product, key: &str) -> Result<Product, AppError> {
+    async fn create_product(
+        &self,
+        product: &Product,
+        actor: UserId,
+        key: &str,
+    ) -> Result<Product, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let inserted = reserve_idempotency(
             &mut tx,
@@ -104,6 +112,20 @@ impl MasterDataWritePort for SqliteMasterDataWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(product),
+            product.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::Product,
+            product.id.as_uuid(),
+            key,
+            product.created_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(product.clone())
     }
@@ -138,13 +160,8 @@ impl MasterDataWritePort for SqliteMasterDataWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return map_product(&row);
         }
-        let old_row = sqlx::query("SELECT name FROM products WHERE tenant_id=?1 AND id=?2")
-            .bind(product.tenant_id.to_string())
-            .bind(product.id.to_string())
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(InfraError::from)?;
-        let old_name = text(&old_row, "name")?;
+        let previous = load_product_for_audit(&mut tx, product.tenant_id, product.id).await?;
+        let old_name = previous.name.clone();
         sqlx::query(
             "UPDATE products SET name=?3, specification=?4, unit=?5, active=?6, category_id=?7, purchase_allowed=?8, sales_allowed=?9, production_consumable=?10, manufactured=?11, unit_group_id=?12, reference_purchase_price=?13, reference_sale_price=?14, minimum_stock=?15, maximum_stock=?16, track_inventory=?17, allow_negative_stock=?18, tax_rate=?19, note=?20, updated_at=?21, image_url=?22 WHERE tenant_id=?1 AND id=?2",
         )
@@ -186,6 +203,29 @@ impl MasterDataWritePort for SqliteMasterDataWriter {
                 product.updated_at,
             )?;
             append_rename_alias(&mut tx, &alias).await?;
+        }
+        if let Some(actor) = changed_by {
+            let operation = if previous.active && !product.active {
+                MasterDataAuditOperation::Deactivate
+            } else if !previous.active && product.active {
+                MasterDataAuditOperation::Activate
+            } else {
+                MasterDataAuditOperation::Update
+            };
+            append_snapshot_audit(
+                &mut tx,
+                Some(&previous),
+                Some(product),
+                product.tenant_id,
+                actor,
+                operation,
+                MasterDataAuditTargetType::Product,
+                product.id.as_uuid(),
+                key,
+                product.updated_at,
+                &["created_at", "updated_at"],
+            )
+            .await?;
         }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(product.clone())
@@ -2040,6 +2080,60 @@ async fn load_barcode(
         .transpose()
 }
 
+async fn load_primary_barcode_for_audit(
+    tx: &mut SqliteConnection,
+    tenant_id: TenantId,
+    product_id: ProductId,
+    excluded_id: Option<ProductBarcodeId>,
+) -> Result<Option<ProductBarcode>, AppError> {
+    let row = sqlx::query(
+        "SELECT id FROM product_barcodes \
+         WHERE tenant_id=?1 AND product_id=?2 AND is_primary=1 \
+           AND (?3 IS NULL OR id<>?3) LIMIT 1",
+    )
+    .bind(tenant_id.to_string())
+    .bind(product_id.to_string())
+    .bind(excluded_id.map(|id| id.to_string()))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id = Uuid::parse_str(&text(&row, "id")?)
+        .map_err(|error| AppError::infrastructure(format!("条码 ID 无效: {error}")))?;
+    load_barcode(tx, tenant_id, ProductBarcodeId::from(id)).await
+}
+
+async fn append_retired_primary_barcode_audit(
+    tx: &mut SqliteConnection,
+    previous_primary: Option<&ProductBarcode>,
+    actor: UserId,
+    key: &str,
+    created_at: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let Some(previous) = previous_primary else {
+        return Ok(());
+    };
+    let mut current = previous.clone();
+    current.is_primary = false;
+    append_snapshot_audit(
+        tx,
+        Some(previous),
+        Some(&current),
+        previous.tenant_id,
+        actor,
+        MasterDataAuditOperation::Update,
+        MasterDataAuditTargetType::ProductBarcode,
+        previous.id.as_uuid(),
+        key,
+        created_at,
+        &["created_at", "updated_at"],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn ensure_product_in_tenant(
     tx: &mut SqliteConnection,
     tenant_id: TenantId,
@@ -2063,6 +2157,7 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
     async fn create_barcode(
         &self,
         barcode: &ProductBarcode,
+        actor: UserId,
         key: &str,
     ) -> Result<ProductBarcode, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -2083,6 +2178,12 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
             return Ok(existing);
         }
         ensure_product_in_tenant(&mut tx, barcode.tenant_id, barcode.product_id).await?;
+        let previous_primary = if barcode.is_primary {
+            load_primary_barcode_for_audit(&mut tx, barcode.tenant_id, barcode.product_id, None)
+                .await?
+        } else {
+            None
+        };
         if barcode.is_primary {
             sqlx::query(
                 "UPDATE product_barcodes SET is_primary=0, updated_at=?3 WHERE tenant_id=?1 AND product_id=?2 AND is_primary=1",
@@ -2114,13 +2215,43 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        if let Some(previous_primary) = previous_primary.as_ref() {
+            if previous_primary.id != barcode.id {
+                append_retired_primary_barcode_audit(
+                    &mut tx,
+                    Some(previous_primary),
+                    actor,
+                    key,
+                    barcode.updated_at,
+                )
+                .await?;
+            }
+        }
+        let saved = load_barcode(&mut tx, barcode.tenant_id, barcode.id)
+            .await?
+            .unwrap_or_else(|| barcode.clone());
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(&saved),
+            barcode.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::ProductBarcode,
+            barcode.id.as_uuid(),
+            key,
+            barcode.created_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(barcode.clone())
+        Ok(saved)
     }
 
     async fn update_barcode(
         &self,
         barcode: &ProductBarcode,
+        actor: UserId,
         key: &str,
     ) -> Result<ProductBarcode, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -2147,6 +2278,17 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
             return Err(jxc_domain::DomainError::validation("条码不属于该商品").into());
         }
         ensure_product_in_tenant(&mut tx, barcode.tenant_id, barcode.product_id).await?;
+        let previous_primary = if barcode.is_primary {
+            load_primary_barcode_for_audit(
+                &mut tx,
+                barcode.tenant_id,
+                barcode.product_id,
+                Some(barcode.id),
+            )
+            .await?
+        } else {
+            None
+        };
         if barcode.is_primary {
             sqlx::query(
                 "UPDATE product_barcodes SET is_primary=0, updated_at=?4 WHERE tenant_id=?1 AND product_id=?2 AND id<>?3 AND is_primary=1",
@@ -2177,14 +2319,46 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
         if result.rows_affected() == 0 {
             return Err(jxc_domain::DomainError::not_found("条码不存在或不属于当前租户").into());
         }
+        append_retired_primary_barcode_audit(
+            &mut tx,
+            previous_primary.as_ref(),
+            actor,
+            key,
+            barcode.updated_at,
+        )
+        .await?;
+        let saved = load_barcode(&mut tx, barcode.tenant_id, barcode.id)
+            .await?
+            .unwrap_or_else(|| barcode.clone());
+        append_snapshot_audit(
+            &mut tx,
+            Some(&current),
+            Some(&saved),
+            barcode.tenant_id,
+            actor,
+            if current.active && !saved.active {
+                MasterDataAuditOperation::Deactivate
+            } else if !current.active && saved.active {
+                MasterDataAuditOperation::Activate
+            } else {
+                MasterDataAuditOperation::Update
+            },
+            MasterDataAuditTargetType::ProductBarcode,
+            barcode.id.as_uuid(),
+            key,
+            barcode.updated_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(barcode.clone())
+        Ok(saved)
     }
 
     async fn delete_barcode(
         &self,
         tenant_id: TenantId,
         barcode_id: ProductBarcodeId,
+        actor: UserId,
         key: &str,
     ) -> Result<(), AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -2201,6 +2375,9 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(());
         }
+        let previous = load_barcode(&mut tx, tenant_id, barcode_id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("条码不存在或不属于当前租户"))?;
         let result = sqlx::query("DELETE FROM product_barcodes WHERE tenant_id=?1 AND id=?2")
             .bind(tenant_id.to_string())
             .bind(barcode_id.to_string())
@@ -2210,6 +2387,20 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
         if result.rows_affected() == 0 {
             return Err(jxc_domain::DomainError::not_found("条码不存在或不属于当前租户").into());
         }
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            None,
+            tenant_id,
+            actor,
+            MasterDataAuditOperation::Delete,
+            MasterDataAuditTargetType::ProductBarcode,
+            barcode_id.as_uuid(),
+            key,
+            Utc::now(),
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(())
     }
@@ -2218,6 +2409,7 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
         &self,
         tenant_id: TenantId,
         barcodes: &[ProductBarcode],
+        actor: UserId,
         key: &str,
     ) -> Result<bool, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -2234,9 +2426,27 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(false);
         }
+        let mut previous_by_id: BTreeMap<Uuid, Option<ProductBarcode>> = BTreeMap::new();
         for barcode in barcodes {
             ensure_product_in_tenant(&mut tx, tenant_id, barcode.product_id).await?;
+            let barcode_uuid = barcode.id.as_uuid();
+            if !previous_by_id.contains_key(&barcode_uuid) {
+                let previous = load_barcode(&mut tx, tenant_id, barcode.id).await?;
+                previous_by_id.insert(barcode_uuid, previous);
+            }
             if barcode.is_primary {
+                if let Some(previous_primary) = load_primary_barcode_for_audit(
+                    &mut tx,
+                    tenant_id,
+                    barcode.product_id,
+                    Some(barcode.id),
+                )
+                .await?
+                {
+                    previous_by_id
+                        .entry(previous_primary.id.as_uuid())
+                        .or_insert(Some(previous_primary));
+                }
                 sqlx::query(
                     "UPDATE product_barcodes SET is_primary=0, updated_at=?4 WHERE tenant_id=?1 AND product_id=?2 AND id<>?3 AND is_primary=1",
                 )
@@ -2267,6 +2477,35 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
             .await
             .map_err(InfraError::from)?;
         }
+        for (barcode_id, previous) in previous_by_id {
+            let saved = load_barcode(&mut tx, tenant_id, barcode_id.into())
+                .await?
+                .ok_or_else(|| AppError::conflict("条码导入后无法读取"))?;
+            let operation = match &previous {
+                None => MasterDataAuditOperation::Create,
+                Some(before) if before.active && !saved.active => {
+                    MasterDataAuditOperation::Deactivate
+                }
+                Some(before) if !before.active && saved.active => {
+                    MasterDataAuditOperation::Activate
+                }
+                Some(_) => MasterDataAuditOperation::Update,
+            };
+            append_snapshot_audit(
+                &mut tx,
+                previous.as_ref(),
+                Some(&saved),
+                tenant_id,
+                actor,
+                operation,
+                MasterDataAuditTargetType::ProductBarcode,
+                barcode_id,
+                key,
+                saved.updated_at,
+                &["created_at", "updated_at"],
+            )
+            .await?;
+        }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(true)
     }
@@ -2274,7 +2513,12 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
 
 #[async_trait]
 impl NamingWritePort for SqliteCatalogWriter {
-    async fn create_alias(&self, alias: &Alias, key: &str) -> Result<Alias, AppError> {
+    async fn create_alias(
+        &self,
+        alias: &Alias,
+        actor: UserId,
+        key: &str,
+    ) -> Result<Alias, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let inserted = reserve_idempotency(
             &mut tx,
@@ -2323,11 +2567,40 @@ impl NamingWritePort for SqliteCatalogWriter {
         .await
         .map_err(InfraError::from)?;
         link_product_alias_goods(&mut tx, &alias).await?;
+        if alias.owner_kind == NameOwnerKind::Product {
+            let saved = load_alias(&mut tx, alias.tenant_id, alias.owner_kind, alias.id)
+                .await?
+                .unwrap_or_else(|| alias.clone());
+            append_snapshot_audit(
+                &mut tx,
+                None,
+                Some(&saved),
+                alias.tenant_id,
+                actor,
+                MasterDataAuditOperation::Create,
+                MasterDataAuditTargetType::ProductAlias,
+                alias.id.as_uuid(),
+                key,
+                alias.created_at,
+                &[
+                    "created_at",
+                    "updated_at",
+                    "historical_changed_at",
+                    "changed_by",
+                ],
+            )
+            .await?;
+        }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(alias)
     }
 
-    async fn update_alias(&self, alias: &Alias, key: &str) -> Result<Alias, AppError> {
+    async fn update_alias(
+        &self,
+        alias: &Alias,
+        actor: UserId,
+        key: &str,
+    ) -> Result<Alias, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
         let inserted = reserve_idempotency(
             &mut tx,
@@ -2412,6 +2685,36 @@ impl NamingWritePort for SqliteCatalogWriter {
                 .await
                 .map_err(InfraError::from)?;
         }
+        if alias.owner_kind == NameOwnerKind::Product {
+            let saved = load_alias(&mut tx, alias.tenant_id, alias.owner_kind, alias.id)
+                .await?
+                .unwrap_or_else(|| alias.clone());
+            append_snapshot_audit(
+                &mut tx,
+                Some(&current),
+                Some(&saved),
+                alias.tenant_id,
+                actor,
+                if current.active && !saved.active {
+                    MasterDataAuditOperation::Deactivate
+                } else if !current.active && saved.active {
+                    MasterDataAuditOperation::Activate
+                } else {
+                    MasterDataAuditOperation::Update
+                },
+                MasterDataAuditTargetType::ProductAlias,
+                alias.id.as_uuid(),
+                key,
+                alias.updated_at,
+                &[
+                    "created_at",
+                    "updated_at",
+                    "historical_changed_at",
+                    "changed_by",
+                ],
+            )
+            .await?;
+        }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(alias.clone())
     }
@@ -2420,6 +2723,7 @@ impl NamingWritePort for SqliteCatalogWriter {
         &self,
         tenant_id: TenantId,
         id: AliasId,
+        actor: UserId,
         key: &str,
     ) -> Result<(), AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -2437,11 +2741,13 @@ impl NamingWritePort for SqliteCatalogWriter {
             return Ok(());
         }
         let mut deleted = false;
+        let mut deleted_product_alias = None;
         for kind in [
             NameOwnerKind::Product,
             NameOwnerKind::Partner,
             NameOwnerKind::Warehouse,
         ] {
+            let previous = load_alias(&mut tx, tenant_id, kind, id).await?;
             let table = naming_tables(kind);
             let result = sqlx::query(AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE tenant_id=?1 AND id=?2 AND source='manual'"
@@ -2453,6 +2759,9 @@ impl NamingWritePort for SqliteCatalogWriter {
             .map_err(InfraError::from)?;
             if result.rows_affected() == 1 {
                 deleted = true;
+                if kind == NameOwnerKind::Product {
+                    deleted_product_alias = previous;
+                }
                 break;
             }
         }
@@ -2465,6 +2774,27 @@ impl NamingWritePort for SqliteCatalogWriter {
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;
+        if let Some(previous) = deleted_product_alias {
+            append_snapshot_audit(
+                &mut tx,
+                Some(&previous),
+                None,
+                tenant_id,
+                actor,
+                MasterDataAuditOperation::Delete,
+                MasterDataAuditTargetType::ProductAlias,
+                id.as_uuid(),
+                key,
+                Utc::now(),
+                &[
+                    "created_at",
+                    "updated_at",
+                    "historical_changed_at",
+                    "changed_by",
+                ],
+            )
+            .await?;
+        }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(())
     }
@@ -2533,6 +2863,7 @@ impl ProductPartnerLinkWritePort for SqliteCatalogWriter {
     async fn create(
         &self,
         link: &ProductPartnerLink,
+        actor: UserId,
         key: &str,
     ) -> Result<ProductPartnerLink, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -2570,6 +2901,20 @@ impl ProductPartnerLinkWritePort for SqliteCatalogWriter {
         let saved = load_product_partner_link(&mut tx, link.tenant_id, link.id)
             .await?
             .ok_or_else(|| AppError::conflict("往来单位商品写入后无法读取"))?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(&saved),
+            link.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::ProductPartnerLink,
+            link.id.as_uuid(),
+            key,
+            link.created_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(saved)
     }
@@ -2577,6 +2922,7 @@ impl ProductPartnerLinkWritePort for SqliteCatalogWriter {
     async fn update(
         &self,
         link: &ProductPartnerLink,
+        actor: UserId,
         key: &str,
     ) -> Result<ProductPartnerLink, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -2590,9 +2936,15 @@ impl ProductPartnerLinkWritePort for SqliteCatalogWriter {
         )
         .await?;
         if !inserted {
+            let existing = load_product_partner_link(&mut tx, link.tenant_id, link.id)
+                .await?
+                .ok_or_else(|| DomainError::not_found("商品关系不存在或不属于当前租户"))?;
             tx.commit().await.map_err(InfraError::from)?;
-            return Ok(link.clone());
+            return Ok(existing);
         }
+        let previous = load_product_partner_link(&mut tx, link.tenant_id, link.id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("商品关系不存在或不属于当前租户"))?;
         let result = sqlx::query("UPDATE product_partner_links SET product_name=?3, product_code=?4, active=?5, updated_at=?6 WHERE tenant_id=?1 AND id=?2")
             .bind(link.tenant_id.to_string()).bind(link.id.to_string()).bind(&link.product_name)
             .bind(&link.product_code).bind(i64::from(link.active)).bind(timestamp(link.updated_at))
@@ -2600,14 +2952,38 @@ impl ProductPartnerLinkWritePort for SqliteCatalogWriter {
         if result.rows_affected() != 1 {
             return Err(DomainError::not_found("商品关系不存在或不属于当前租户").into());
         }
+        let saved = load_product_partner_link(&mut tx, link.tenant_id, link.id)
+            .await?
+            .unwrap_or(previous.clone());
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            Some(&saved),
+            link.tenant_id,
+            actor,
+            if previous.active && !saved.active {
+                MasterDataAuditOperation::Deactivate
+            } else if !previous.active && saved.active {
+                MasterDataAuditOperation::Activate
+            } else {
+                MasterDataAuditOperation::Update
+            },
+            MasterDataAuditTargetType::ProductPartnerLink,
+            link.id.as_uuid(),
+            key,
+            link.updated_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(link.clone())
+        Ok(saved)
     }
 
     async fn delete(
         &self,
         tenant_id: TenantId,
         id: ProductPartnerLinkId,
+        actor: UserId,
         key: &str,
     ) -> Result<(), AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -2624,6 +3000,9 @@ impl ProductPartnerLinkWritePort for SqliteCatalogWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(());
         }
+        let previous = load_product_partner_link(&mut tx, tenant_id, id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("商品关系不存在或不属于当前租户"))?;
         let result = sqlx::query("DELETE FROM product_partner_links WHERE tenant_id=?1 AND id=?2")
             .bind(tenant_id.to_string())
             .bind(id.to_string())
@@ -2633,6 +3012,20 @@ impl ProductPartnerLinkWritePort for SqliteCatalogWriter {
         if result.rows_affected() != 1 {
             return Err(DomainError::not_found("商品关系不存在或不属于当前租户").into());
         }
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            None,
+            tenant_id,
+            actor,
+            MasterDataAuditOperation::Delete,
+            MasterDataAuditTargetType::ProductPartnerLink,
+            id.as_uuid(),
+            key,
+            Utc::now(),
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(())
     }
@@ -2923,6 +3316,23 @@ async fn load_sales_lines(
     rows.iter().map(map_sales_line).collect()
 }
 
+async fn load_product_for_audit(
+    tx: &mut SqliteConnection,
+    tenant_id: TenantId,
+    id: ProductId,
+) -> Result<Product, AppError> {
+    let row = sqlx::query(
+        "SELECT id, tenant_id, sku, name, specification, unit, base_unit_id, category_id, purchase_allowed, sales_allowed, production_consumable, manufactured, unit_group_id, reference_purchase_price, reference_sale_price, minimum_stock, maximum_stock, track_inventory, allow_negative_stock, tax_rate, note, active, created_at, updated_at, image_url FROM products WHERE tenant_id=?1 AND id=?2",
+    )
+    .bind(tenant_id.to_string())
+    .bind(id.to_string())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?
+    .ok_or_else(|| DomainError::not_found("商品不存在或不属于当前租户"))?;
+    map_product(&row)
+}
+
 fn map_product(row: &sqlx::sqlite::SqliteRow) -> Result<Product, AppError> {
     super::repositories::map_product(row).map_err(Into::into)
 }
@@ -2986,6 +3396,7 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
     async fn create_strategy(
         &self,
         strategy: &PriceStrategy,
+        actor: UserId,
         key: &str,
     ) -> Result<PriceStrategy, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -3030,6 +3441,20 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
         let saved = load_price_strategy(&mut *tx, strategy.tenant_id, strategy.id)
             .await?
             .ok_or_else(|| AppError::conflict("价格策略写入后无法读取"))?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(&saved),
+            strategy.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::PriceStrategy,
+            strategy.id.as_uuid(),
+            key,
+            strategy.created_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(saved)
     }
@@ -3037,6 +3462,7 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
     async fn update_strategy(
         &self,
         strategy: &PriceStrategy,
+        actor: UserId,
         key: &str,
     ) -> Result<PriceStrategy, AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -3056,6 +3482,9 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(saved);
         }
+        let previous = load_price_strategy(&mut tx, strategy.tenant_id, strategy.id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("价格策略不存在"))?;
         sqlx::query(
             "UPDATE price_strategies SET price=?1, effective_from=?2, effective_to=?3, remark=?4, active=?5, updated_at=?6 WHERE tenant_id=?7 AND id=?8"
         )
@@ -3070,14 +3499,38 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        let saved = load_price_strategy(&mut tx, strategy.tenant_id, strategy.id)
+            .await?
+            .unwrap_or_else(|| strategy.clone());
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            Some(&saved),
+            strategy.tenant_id,
+            actor,
+            if previous.active && !saved.active {
+                MasterDataAuditOperation::Deactivate
+            } else if !previous.active && saved.active {
+                MasterDataAuditOperation::Activate
+            } else {
+                MasterDataAuditOperation::Update
+            },
+            MasterDataAuditTargetType::PriceStrategy,
+            strategy.id.as_uuid(),
+            key,
+            strategy.updated_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(strategy.clone())
+        Ok(saved)
     }
 
     async fn delete_strategy(
         &self,
         tenant_id: TenantId,
         id: PriceStrategyId,
+        actor: UserId,
         key: &str,
     ) -> Result<(), AppError> {
         let mut tx = begin_immediate(&self.pool).await?;
@@ -3094,12 +3547,29 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(());
         }
+        let previous = load_price_strategy(&mut tx, tenant_id, id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("价格策略不存在"))?;
         sqlx::query("DELETE FROM price_strategies WHERE tenant_id=?1 AND id=?2")
             .bind(tenant_id.to_string())
             .bind(id.to_string())
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            None,
+            tenant_id,
+            actor,
+            MasterDataAuditOperation::Delete,
+            MasterDataAuditTargetType::PriceStrategy,
+            id.as_uuid(),
+            key,
+            Utc::now(),
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(())
     }

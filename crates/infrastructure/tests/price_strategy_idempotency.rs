@@ -74,11 +74,11 @@ async fn price_strategy_idempotent_replay_returns_original_entity() {
     .unwrap();
 
     let first = writer
-        .create_strategy(&strategy, "ps-create-replay-001")
+        .create_strategy(&strategy, user.id, "ps-create-replay-001")
         .await
         .unwrap();
     let replay = writer
-        .create_strategy(&strategy, "ps-create-replay-001")
+        .create_strategy(&strategy, user.id, "ps-create-replay-001")
         .await
         .unwrap();
     assert_eq!(first.id, replay.id);
@@ -102,7 +102,7 @@ async fn price_strategy_idempotent_replay_returns_original_entity() {
         )
         .unwrap();
     let first_update = writer
-        .update_strategy(&updated, "ps-update-replay-001")
+        .update_strategy(&updated, user.id, "ps-update-replay-001")
         .await
         .unwrap();
 
@@ -117,7 +117,7 @@ async fn price_strategy_idempotent_replay_returns_original_entity() {
         )
         .unwrap();
     let replay_update = writer
-        .update_strategy(&conflicting, "ps-update-replay-001")
+        .update_strategy(&conflicting, user.id, "ps-update-replay-001")
         .await
         .unwrap();
 

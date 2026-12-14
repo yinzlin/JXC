@@ -378,6 +378,10 @@ pub struct ProductScaleCodeDto {
     pub product_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sku_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sku_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goods_name: Option<String>,
     pub scale_device_id: Uuid,
     pub device_code: String,
     pub device_name: String,

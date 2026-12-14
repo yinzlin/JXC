@@ -1171,6 +1171,7 @@ impl ApiClient {
         .map(|_| ())
     }
 
+    #[allow(dead_code)]
     pub async fn product_scale_codes(
         &self,
         product_id: Uuid,
@@ -1184,6 +1185,7 @@ impl ApiClient {
         .await
     }
 
+    #[allow(dead_code)]
     pub async fn create_product_scale_code(
         &self,
         product_id: Uuid,
@@ -1197,6 +1199,7 @@ impl ApiClient {
         .await
     }
 
+    #[allow(dead_code)]
     pub async fn update_product_scale_code(
         &self,
         product_id: Uuid,
@@ -1211,6 +1214,7 @@ impl ApiClient {
         .await
     }
 
+    #[allow(dead_code)]
     pub async fn delete_product_scale_code(
         &self,
         product_id: Uuid,
@@ -1219,6 +1223,54 @@ impl ApiClient {
         self.send::<Value>(
             Method::DELETE,
             &format!("/api/products/{product_id}/scale-codes/{code_id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn sku_scale_codes(&self, sku_id: Uuid) -> Result<Vec<ProductScaleCodeDto>, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/v2/skus/{sku_id}/scale-codes"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn create_sku_scale_code(
+        &self,
+        sku_id: Uuid,
+        request: CreateProductScaleCodeRequest,
+    ) -> Result<ProductScaleCodeDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/v2/skus/{sku_id}/scale-codes"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn update_sku_scale_code(
+        &self,
+        sku_id: Uuid,
+        code_id: Uuid,
+        request: UpdateProductScaleCodeRequest,
+    ) -> Result<ProductScaleCodeDto, String> {
+        self.write(
+            Method::PUT,
+            &format!("/api/v2/skus/{sku_id}/scale-codes/{code_id}"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn delete_sku_scale_code(&self, sku_id: Uuid, code_id: Uuid) -> Result<(), String> {
+        self.send::<Value>(
+            Method::DELETE,
+            &format!("/api/v2/skus/{sku_id}/scale-codes/{code_id}"),
             None,
             true,
         )

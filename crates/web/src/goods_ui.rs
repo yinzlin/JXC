@@ -243,6 +243,13 @@ fn GoodsCatalog(user: CurrentUser, on_notice: EventHandler<String>) -> Element {
                 revision: sku_revision,
                 on_close: move |_| sku_editor.set(None),
                 on_notice,
+                on_goods_saved: move |saved: GoodsDto| {
+                    let mut current = page();
+                    if let Some(item) = current.items.iter_mut().find(|item| item.id == saved.id) {
+                        *item = saved;
+                    }
+                    page.set(current);
+                },
                 on_deactivate: move |value| deactivation.set(Some(value)),
             }
         }
@@ -525,6 +532,7 @@ fn SkuManager(
     revision: Signal<u64>,
     on_close: EventHandler<()>,
     on_notice: EventHandler<String>,
+    on_goods_saved: EventHandler<GoodsDto>,
     on_deactivate: EventHandler<DeactivationTarget>,
 ) -> Element {
     let mut skus = use_signal(Vec::<SkuDto>::new);
@@ -604,6 +612,7 @@ fn SkuManager(
                 user: user.clone(),
                 on_close: move |_| master_sku.set(None),
                 on_notice,
+                on_goods_saved,
             }
         }
         if let Some(target) = editor() {
@@ -1091,6 +1100,8 @@ impl GoodsDraft {
             base_unit_id: optional_uuid(&self.unit_id),
             base_unit_name: self.unit_name.trim().to_string(),
             category_id: optional_uuid(&self.category_id),
+            reference_purchase_price: None,
+            reference_sale_price: None,
             flags: self.flags,
             active: self.active,
         }
@@ -1170,6 +1181,8 @@ fn goods_update_request(goods: &GoodsDto) -> UpdateGoodsRequest {
         base_unit_id: goods.base_unit_id,
         base_unit_name: goods.base_unit_name.clone(),
         category_id: goods.category_id,
+        reference_purchase_price: None,
+        reference_sale_price: None,
         flags: goods.flags,
         active: goods.active,
     }

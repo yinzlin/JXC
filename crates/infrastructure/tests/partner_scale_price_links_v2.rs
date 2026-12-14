@@ -46,7 +46,7 @@ async fn fixture() -> Fixture {
     )
     .unwrap();
     SqliteMasterDataWriter::new(pool.clone())
-        .create_product(&product, "legacy-product-for-three-links")
+        .create_product(&product, UserId::new(), "legacy-product-for-three-links")
         .await
         .unwrap();
     let partner = Partner::new(
@@ -105,7 +105,7 @@ async fn create_link(fixture: &Fixture, suffix: &str) -> ProductPartnerLink {
     )
     .unwrap();
     SqliteCatalogWriter::new(fixture.pool.clone())
-        .create(&link, &format!("partner-link-{suffix}"))
+        .create(&link, UserId::new(), &format!("partner-link-{suffix}"))
         .await
         .unwrap()
 }
@@ -141,7 +141,7 @@ async fn create_scale_code(
     let code =
         ProductScaleCode::new(fixture.tenant, device_id, fixture.product, plu.into()).unwrap();
     SqliteScaleStore::new(fixture.pool.clone())
-        .create_product_scale_code(&code, &format!("scale-code-{suffix}"))
+        .create_product_scale_code(&code, UserId::new(), &format!("scale-code-{suffix}"))
         .await
         .unwrap()
 }
@@ -160,7 +160,7 @@ async fn create_price_strategy(fixture: &Fixture, suffix: &str) -> PriceStrategy
     )
     .unwrap();
     SqlitePriceStrategyWriter::new(fixture.pool.clone())
-        .create_strategy(&strategy, &format!("price-strategy-{suffix}"))
+        .create_strategy(&strategy, UserId::new(), &format!("price-strategy-{suffix}"))
         .await
         .unwrap()
 }
@@ -293,7 +293,7 @@ async fn binding_backfills_existing_and_new_partner_scale_price_links() {
     )
     .unwrap();
     let replayed = SqliteCatalogWriter::new(fixture.pool.clone())
-        .create(&replay_request, "partner-link-after")
+        .create(&replay_request, UserId::new(), "partner-link-after")
         .await
         .unwrap();
     assert_eq!(replayed.id, new_link.id);
@@ -607,7 +607,7 @@ async fn order_link_resolves_same_goods_and_prefers_source_product() {
     )
     .unwrap();
     SqliteMasterDataWriter::new(fixture.pool.clone())
-        .create_product(&other_product, "legacy-product-same-goods")
+        .create_product(&other_product, UserId::new(), "legacy-product-same-goods")
         .await
         .unwrap();
     let other_link = ProductPartnerLink::new(
@@ -620,7 +620,7 @@ async fn order_link_resolves_same_goods_and_prefers_source_product() {
     )
     .unwrap();
     SqliteCatalogWriter::new(fixture.pool.clone())
-        .create(&other_link, "same-goods-link")
+        .create(&other_link, UserId::new(), "same-goods-link")
         .await
         .unwrap();
     let (goods, sku) = create_goods_sku(&fixture, "ORDER-GOODS").await;

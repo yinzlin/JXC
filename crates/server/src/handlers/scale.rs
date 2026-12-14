@@ -4,7 +4,7 @@ use axum::{
 };
 use jxc_application::ActorContext;
 use jxc_contracts::*;
-use jxc_domain::{ProductId, ProductScaleCodeId, ScaleDeviceId};
+use jxc_domain::{ProductId, ProductScaleCodeId, ScaleDeviceId, SkuId};
 use uuid::Uuid;
 
 use crate::{
@@ -141,6 +141,76 @@ pub async fn delete_product_scale_code(
         .delete_product_scale_code(
             actor(&context),
             ProductId::from(id),
+            ProductScaleCodeId::from(code_id),
+            idempotency_key.as_str(),
+        )
+        .await
+        .map_err(ApiErrorResponse::from)?;
+    ok(serde_json::json!({ "deleted": true }))
+}
+
+pub async fn list_sku_scale_codes(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ApiResponse<Vec<ProductScaleCodeDto>>>, ApiErrorResponse> {
+    ok(state
+        .scale
+        .list_sku_scale_codes(actor(&context), SkuId::from(id))
+        .await
+        .map_err(ApiErrorResponse::from)?)
+}
+
+pub async fn create_sku_scale_code(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    IdempotencyKey(idempotency_key): IdempotencyKey,
+    Json(request): Json<CreateProductScaleCodeRequest>,
+) -> Result<Json<ApiResponse<ProductScaleCodeDto>>, ApiErrorResponse> {
+    ok(state
+        .scale
+        .create_sku_scale_code(
+            actor(&context),
+            SkuId::from(id),
+            request,
+            idempotency_key.as_str(),
+        )
+        .await
+        .map_err(ApiErrorResponse::from)?)
+}
+
+pub async fn update_sku_scale_code(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((id, code_id)): Path<(Uuid, Uuid)>,
+    IdempotencyKey(idempotency_key): IdempotencyKey,
+    Json(request): Json<UpdateProductScaleCodeRequest>,
+) -> Result<Json<ApiResponse<ProductScaleCodeDto>>, ApiErrorResponse> {
+    ok(state
+        .scale
+        .update_sku_scale_code(
+            actor(&context),
+            SkuId::from(id),
+            ProductScaleCodeId::from(code_id),
+            request,
+            idempotency_key.as_str(),
+        )
+        .await
+        .map_err(ApiErrorResponse::from)?)
+}
+
+pub async fn delete_sku_scale_code(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path((id, code_id)): Path<(Uuid, Uuid)>,
+    IdempotencyKey(idempotency_key): IdempotencyKey,
+) -> Result<Json<ApiResponse<serde_json::Value>>, ApiErrorResponse> {
+    state
+        .scale
+        .delete_sku_scale_code(
+            actor(&context),
+            SkuId::from(id),
             ProductScaleCodeId::from(code_id),
             idempotency_key.as_str(),
         )

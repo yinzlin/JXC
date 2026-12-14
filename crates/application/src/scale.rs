@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use jxc_contracts::*;
 use jxc_domain::{
-    CatalogRepository, DomainError, NameOwnerKind, ProductRepository, ProductScaleCode,
-    ScaleDevice, ScaleDeviceId, ScaleRepository, ScaleRule, ScaleValueKind, WarehouseRepository,
+    CatalogRepository, DomainError, Goods, GoodsRepository, NameOwnerKind, ProductRepository,
+    ProductScaleCode, ProductSkuBinding, ScaleDevice, ScaleDeviceId, ScaleRepository, ScaleRule,
+    ScaleValueKind, Sku, SkuId, TenantId, WarehouseRepository,
 };
+use sha2::{Digest, Sha256};
 
 use crate::{ActorContext, AppError, ScaleWritePort, master_data::product_dto, require_admin};
 
@@ -12,6 +14,7 @@ pub struct ScaleService {
     scale: Arc<dyn ScaleRepository>,
     writer: Arc<dyn ScaleWritePort>,
     products: Arc<dyn ProductRepository>,
+    goods: Arc<dyn GoodsRepository>,
     warehouses: Arc<dyn WarehouseRepository>,
     catalog: Arc<dyn CatalogRepository>,
 }
@@ -21,6 +24,7 @@ impl ScaleService {
         scale: Arc<dyn ScaleRepository>,
         writer: Arc<dyn ScaleWritePort>,
         products: Arc<dyn ProductRepository>,
+        goods: Arc<dyn GoodsRepository>,
         warehouses: Arc<dyn WarehouseRepository>,
         catalog: Arc<dyn CatalogRepository>,
     ) -> Self {
@@ -28,6 +32,7 @@ impl ScaleService {
             scale,
             writer,
             products,
+            goods,
             warehouses,
             catalog,
         }
@@ -186,7 +191,13 @@ impl ScaleService {
         let plu = normalize_plu_for_device(&request.plu, &device)?;
         let code = ProductScaleCode::new(actor.tenant_id, device.id, product_id, plu)?;
         Ok(scale_code_dto(
-            ScaleWritePort::create_product_scale_code(self.writer.as_ref(), &code, key).await?,
+            ScaleWritePort::create_product_scale_code(
+                self.writer.as_ref(),
+                &code,
+                actor.user_id,
+                key,
+            )
+            .await?,
             &device,
         ))
     }
@@ -216,7 +227,13 @@ impl ScaleService {
         let plu = normalize_plu_for_device(&request.plu, &device)?;
         code.update(plu, request.active)?;
         Ok(scale_code_dto(
-            ScaleWritePort::update_product_scale_code(self.writer.as_ref(), &code, key).await?,
+            ScaleWritePort::update_product_scale_code(
+                self.writer.as_ref(),
+                &code,
+                actor.user_id,
+                key,
+            )
+            .await?,
             &device,
         ))
     }
@@ -241,9 +258,187 @@ impl ScaleService {
             self.writer.as_ref(),
             actor.tenant_id,
             code_id,
+            actor.user_id,
             key,
         )
         .await
+    }
+
+    pub async fn list_sku_scale_codes(
+        &self,
+        actor: ActorContext,
+        sku_id: SkuId,
+    ) -> Result<Vec<ProductScaleCodeDto>, AppError> {
+        require_admin(actor.role)?;
+        let (sku, goods) = self.require_active_sku(actor.tenant_id, sku_id).await?;
+        let Some(binding) = self
+            .goods
+            .find_binding_for_sku(actor.tenant_id, sku_id)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut result = Vec::new();
+        for code in self
+            .scale
+            .product_scale_codes(actor.tenant_id, binding.product_id)
+            .await?
+        {
+            if code.sku_id != Some(sku_id) {
+                continue;
+            }
+            let device = self
+                .scale
+                .device(actor.tenant_id, code.scale_device_id)
+                .await?
+                .ok_or_else(|| DomainError::not_found("电子秤设备不存在"))?;
+            result.push(sku_scale_code_dto(code, &device, &sku, &goods));
+        }
+        Ok(result)
+    }
+
+    pub async fn create_sku_scale_code(
+        &self,
+        actor: ActorContext,
+        sku_id: SkuId,
+        request: CreateProductScaleCodeRequest,
+        key: &str,
+    ) -> Result<ProductScaleCodeDto, AppError> {
+        require_admin(actor.role)?;
+        let (sku, goods) = self.require_active_sku(actor.tenant_id, sku_id).await?;
+        let binding = match self
+            .goods
+            .find_binding_for_sku(actor.tenant_id, sku_id)
+            .await?
+        {
+            Some(binding) => binding,
+            None => {
+                self.goods
+                    .ensure_legacy_product_for_sku(
+                        actor.tenant_id,
+                        sku_id,
+                        actor.user_id,
+                        &scale_bridge_key(actor.tenant_id, sku_id),
+                    )
+                    .await?
+            }
+        };
+        let device = self
+            .scale
+            .device(
+                actor.tenant_id,
+                ScaleDeviceId::from(request.scale_device_id),
+            )
+            .await?
+            .ok_or_else(|| DomainError::not_found("电子秤设备不存在"))?;
+        if !device.active {
+            return Err(DomainError::validation("电子秤设备已停用").into());
+        }
+        let plu = normalize_plu_for_device(&request.plu, &device)?;
+        let code = ProductScaleCode::new(actor.tenant_id, device.id, binding.product_id, plu)?;
+        let saved = ScaleWritePort::create_product_scale_code(
+            self.writer.as_ref(),
+            &code,
+            actor.user_id,
+            key,
+        )
+        .await?;
+        if saved.sku_id != Some(sku_id) {
+            return Err(
+                DomainError::conflict("PLU 保存后的 SKU 与当前 SKU 不一致，请刷新后重试").into(),
+            );
+        }
+        Ok(sku_scale_code_dto(saved, &device, &sku, &goods))
+    }
+
+    pub async fn update_sku_scale_code(
+        &self,
+        actor: ActorContext,
+        sku_id: SkuId,
+        code_id: jxc_domain::ProductScaleCodeId,
+        request: UpdateProductScaleCodeRequest,
+        key: &str,
+    ) -> Result<ProductScaleCodeDto, AppError> {
+        require_admin(actor.role)?;
+        let (sku, goods) = self.require_active_sku(actor.tenant_id, sku_id).await?;
+        let binding = self
+            .goods
+            .find_binding_for_sku(actor.tenant_id, sku_id)
+            .await?;
+        let mut code = self
+            .scale
+            .product_scale_code(actor.tenant_id, code_id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("电子秤 PLU 不存在"))?;
+        ensure_code_belongs_to_sku(&code, sku_id, binding.as_ref())?;
+        let device = self
+            .scale
+            .device(actor.tenant_id, code.scale_device_id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("电子秤设备不存在"))?;
+        let plu = normalize_plu_for_device(&request.plu, &device)?;
+        code.update(plu, request.active)?;
+        let saved = ScaleWritePort::update_product_scale_code(
+            self.writer.as_ref(),
+            &code,
+            actor.user_id,
+            key,
+        )
+        .await?;
+        Ok(sku_scale_code_dto(saved, &device, &sku, &goods))
+    }
+
+    pub async fn delete_sku_scale_code(
+        &self,
+        actor: ActorContext,
+        sku_id: SkuId,
+        code_id: jxc_domain::ProductScaleCodeId,
+        key: &str,
+    ) -> Result<(), AppError> {
+        require_admin(actor.role)?;
+        self.require_active_sku(actor.tenant_id, sku_id).await?;
+        let binding = self
+            .goods
+            .find_binding_for_sku(actor.tenant_id, sku_id)
+            .await?;
+        let code = self
+            .scale
+            .product_scale_code(actor.tenant_id, code_id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("电子秤 PLU 不存在"))?;
+        ensure_code_belongs_to_sku(&code, sku_id, binding.as_ref())?;
+        ScaleWritePort::delete_product_scale_code(
+            self.writer.as_ref(),
+            actor.tenant_id,
+            code_id,
+            actor.user_id,
+            key,
+        )
+        .await
+    }
+
+    async fn require_active_sku(
+        &self,
+        tenant_id: TenantId,
+        sku_id: SkuId,
+    ) -> Result<(Sku, Goods), AppError> {
+        let sku = self
+            .goods
+            .find_sku(tenant_id, sku_id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("SKU 不存在或不属于当前租户"))?;
+        if !sku.active {
+            return Err(DomainError::validation("SKU 已停用").into());
+        }
+        let goods = self
+            .goods
+            .find_goods(tenant_id, sku.goods_id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("物料不存在或不属于当前租户"))?;
+        if !goods.active {
+            return Err(DomainError::validation("物料已停用").into());
+        }
+        Ok((sku, goods))
     }
 
     pub async fn parse_barcode(
@@ -327,10 +522,31 @@ impl ScaleService {
 }
 
 fn scale_code_dto(code: ProductScaleCode, device: &ScaleDevice) -> ProductScaleCodeDto {
+    let mut dto = base_scale_code_dto(code, device);
+    dto.sku_code = None;
+    dto.goods_name = None;
+    dto
+}
+
+fn sku_scale_code_dto(
+    code: ProductScaleCode,
+    device: &ScaleDevice,
+    sku: &Sku,
+    goods: &Goods,
+) -> ProductScaleCodeDto {
+    let mut dto = base_scale_code_dto(code, device);
+    dto.sku_code = Some(sku.sku_code.clone());
+    dto.goods_name = Some(goods.name.clone());
+    dto
+}
+
+fn base_scale_code_dto(code: ProductScaleCode, device: &ScaleDevice) -> ProductScaleCodeDto {
     ProductScaleCodeDto {
         id: code.id.as_uuid(),
         product_id: code.product_id.as_uuid(),
         sku_id: code.sku_id.map(|id| id.as_uuid()),
+        sku_code: None,
+        goods_name: None,
         scale_device_id: code.scale_device_id.as_uuid(),
         device_code: device.code.clone(),
         device_name: device.name.clone(),
@@ -339,6 +555,37 @@ fn scale_code_dto(code: ProductScaleCode, device: &ScaleDevice) -> ProductScaleC
         created_at: code.created_at,
         updated_at: code.updated_at,
     }
+}
+
+fn ensure_code_belongs_to_sku(
+    code: &ProductScaleCode,
+    sku_id: SkuId,
+    binding: Option<&ProductSkuBinding>,
+) -> Result<(), AppError> {
+    let belongs = match code.sku_id {
+        Some(saved_sku_id) => saved_sku_id == sku_id,
+        None => binding.is_some_and(|binding| {
+            binding.sku_id == sku_id && binding.product_id == code.product_id
+        }),
+    };
+    if belongs {
+        Ok(())
+    } else {
+        Err(DomainError::validation("PLU 不属于该 SKU").into())
+    }
+}
+
+fn scale_bridge_key(tenant_id: TenantId, sku_id: SkuId) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"jxc-scale-legacy-product:");
+    hasher.update(tenant_id.as_uuid().as_bytes());
+    hasher.update(sku_id.as_uuid().as_bytes());
+    let digest = hasher.finalize();
+    let suffix: String = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("scale-bridge-{suffix}")
 }
 
 fn normalize_plu_for_device(plu: &str, device: &ScaleDevice) -> Result<String, AppError> {

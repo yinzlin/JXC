@@ -259,25 +259,36 @@ fn finish_binding(
 
 #[component]
 fn ScalePanel(admin: bool, on_notice: EventHandler<String>) -> Element {
-    let mut products = use_signal(Vec::<ProductDto>::new);
+    let mut goods = use_signal(Vec::<GoodsDto>::new);
+    let mut skus = use_signal(Vec::<SkuDto>::new);
     let mut devices = use_signal(Vec::<ScaleDeviceDto>::new);
-    let mut product_keyword = use_signal(String::new);
-    let mut product_total = use_signal(|| 0_i64);
-    let mut product_generation = use_signal(|| 0_u64);
-    let mut selected_product = use_signal(String::new);
+    let mut goods_keyword = use_signal(String::new);
+    let mut goods_total = use_signal(|| 0_i64);
+    let mut goods_loading = use_signal(|| false);
+    let mut goods_generation = use_signal(|| 0_u64);
+    let mut sku_generation = use_signal(|| 0_u64);
+    let mut selected_goods = use_signal(String::new);
+    let mut selected_sku = use_signal(String::new);
     let mut codes = use_signal(Vec::<ProductScaleCodeDto>::new);
     let mut loading = use_signal(|| false);
+    let mut sku_loading = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut show_device = use_signal(|| false);
     let mut editing_device = use_signal(|| None::<ScaleDeviceDto>);
     let mut editing_code = use_signal(|| None::<ProductScaleCodeDto>);
     let mut deleting_device = use_signal(|| None::<ScaleDeviceDto>);
-    let mut deleting_code = use_signal(|| None::<ProductScaleCodeDto>);
+    let mut deleting_code = use_signal(|| None::<(Uuid, ProductScaleCodeDto)>);
     let mut delete_busy = use_signal(|| false);
     let mut show_code_form = use_signal(|| false);
     let mut revision = use_signal(|| 0_u64);
     let mut plu_request_generation = use_signal(|| 0_u64);
-    let product_id = optional_uuid(&selected_product());
+    let goods_id = optional_uuid(&selected_goods());
+    let sku_id = optional_uuid(&selected_sku());
+    let selected_sku_item = skus().into_iter().find(|item| Some(item.id) == sku_id);
+    let selected_sku_detail = selected_sku_item
+        .as_ref()
+        .map(sku_detail_label)
+        .unwrap_or_default();
 
     use_effect(move || {
         let _ = revision();
@@ -289,31 +300,61 @@ fn ScalePanel(admin: bool, on_notice: EventHandler<String>) -> Element {
     });
 
     use_effect(move || {
-        let search = product_keyword();
-        let generation = *product_generation.peek() + 1;
-        product_generation.set(generation);
+        let search = goods_keyword();
+        let generation = *goods_generation.peek() + 1;
+        goods_generation.set(generation);
+        goods_loading.set(true);
         spawn(async move {
-            if let Ok(page) = ApiClient::new().products(search.trim()).await {
-                if *product_generation.peek() == generation {
-                    product_total.set(page.total);
-                    products.set(page.items);
-                }
+            let result = ApiClient::new()
+                .goods_page(search.trim(), None, 25, 0)
+                .await;
+            if *goods_generation.peek() != generation {
+                return;
             }
+            match result {
+                Ok(page) => {
+                    goods_total.set(page.total);
+                    goods.set(page.items);
+                }
+                Err(message) => error.set(Some(message)),
+            }
+            goods_loading.set(false);
         });
     });
 
     use_effect(move || {
+        let goods_id = optional_uuid(&selected_goods());
+        let generation = *sku_generation.peek() + 1;
+        sku_generation.set(generation);
+        skus.set(Vec::new());
+        if let Some(id) = goods_id {
+            sku_loading.set(true);
+            spawn(async move {
+                let result = ApiClient::new().skus_for_goods(id).await;
+                if *sku_generation.peek() != generation {
+                    return;
+                }
+                match result {
+                    Ok(items) => skus.set(items),
+                    Err(message) => error.set(Some(message)),
+                }
+                sku_loading.set(false);
+            });
+        } else {
+            sku_loading.set(false);
+        }
+    });
+
+    use_effect(move || {
         let _ = revision();
-        // 在 effect 内订阅商品切换；generation 只用 peek 读写，避免写信号触发自身重跑。
-        let product_id = optional_uuid(&selected_product());
+        let sku_id = optional_uuid(&selected_sku());
         let generation = *plu_request_generation.peek() + 1;
         plu_request_generation.set(generation);
         codes.set(Vec::new());
-        if let Some(id) = product_id {
+        if let Some(id) = sku_id {
             loading.set(true);
             spawn(async move {
-                let result = ApiClient::new().product_scale_codes(id).await;
-                // 快速切换商品或刷新时，只允许最后一次请求写回列表。
+                let result = ApiClient::new().sku_scale_codes(id).await;
                 if *plu_request_generation.peek() != generation {
                     return;
                 }
@@ -331,31 +372,67 @@ fn ScalePanel(admin: bool, on_notice: EventHandler<String>) -> Element {
     rsx! {
         div { class: "master-toolbar",
             input {
-                placeholder: "搜索商品后选择（最多 100 条）",
-                value: "{product_keyword}",
+                placeholder: "搜索物料编码、名称或规格",
+                value: "{goods_keyword}",
                 oninput: move |event| {
-                    product_keyword.set(event.value());
-                    selected_product.set(String::new());
+                    goods_keyword.set(event.value());
+                    selected_goods.set(String::new());
+                    selected_sku.set(String::new());
+                    editing_code.set(None);
+                    show_code_form.set(false);
+                    error.set(None);
                 },
             }
             select {
-                value: "{selected_product}",
+                disabled: goods_loading(),
                 onchange: move |event| {
-                    selected_product.set(event.value());
+                    selected_goods.set(event.value());
+                    selected_sku.set(String::new());
                     editing_code.set(None);
                     show_code_form.set(false);
+                    error.set(None);
                 },
-                option { value: "", "选择旧商品以维护 PLU" }
-                for product in products().iter() {
-                    option { value: "{product.id}", "{product.sku} · {product.name}" }
+                option { value: "", selected: selected_goods().is_empty(), "选择物料…" }
+                for item in goods().iter() {
+                    option {
+                        key: "{item.id}",
+                        value: "{item.id}",
+                        selected: selected_goods() == item.id.to_string(),
+                        disabled: !item.active,
+                        "{goods_option_label(item)}"
+                        if !item.active { "（已停用）" }
+                    }
                 }
             }
             if admin {
                 button { class: "secondary", onclick: move |_| { editing_device.set(None); show_device.set(true); }, "新增电子秤" }
             }
         }
+        div { class: "master-toolbar",
+            select {
+                disabled: goods_id.is_none() || sku_loading(),
+                onchange: move |event| {
+                    selected_sku.set(event.value());
+                    editing_code.set(None);
+                    show_code_form.set(false);
+                    error.set(None);
+                },
+                option { value: "", selected: selected_sku().is_empty(), "选择该物料的 SKU…" }
+                for item in skus().iter() {
+                    option {
+                        key: "{item.id}",
+                        value: "{item.id}",
+                        selected: selected_sku() == item.id.to_string(),
+                        disabled: !item.active,
+                        "{sku_option_label(item)}"
+                        if !item.active { "（已停用）" }
+                    }
+                }
+            }
+        }
         if let Some(message) = error() { div { class: "alert error", "{message}" } }
-        p { class: "muted", "商品搜索到 {product_total()} 条；结果较多时请输入更具体的编码或名称。" }
+        p { class: "muted", "物料搜索共 {goods_total()} 条，仅显示前 25 条；请输入更具体的编码、名称或规格。" }
+        if !selected_sku_detail.is_empty() { p { class: "muted", "{selected_sku_detail}" } }
         if !admin { p { class: "muted", "电子秤设备与 PLU 维护仅管理员可用，当前为只读视图。" } }
         if !devices().is_empty() {
             div { class: "table-wrap", table { class: "data-table",
@@ -375,24 +452,34 @@ fn ScalePanel(admin: bool, on_notice: EventHandler<String>) -> Element {
                 } }
             } }
         }
-        if let Some(product_id) = product_id {
+        if let Some(sku_id) = sku_id {
             div { class: "panel-header",
-                h4 { "商品 PLU" }
+                h4 { "SKU PLU" }
                 if admin { button { class: "primary", onclick: move |_| { editing_code.set(None); show_code_form.set(true); }, "新增 PLU" } }
             }
             div { class: "table-wrap", table { class: "data-table",
-                thead { tr { th { "电子秤" } th { "PLU" } th { "SKU 关联" } th { "状态" } th { "操作" } } }
+                thead { tr { th { "电子秤" } th { "PLU" } th { "物料 / SKU" } th { "状态" } th { "操作" } } }
                 tbody {
                     if loading() { tr { td { colspan: "5", class: "muted", "加载中…" } } }
+                    if !loading() && codes().is_empty() {
+                        tr { td { colspan: "5", class: "muted", "该 SKU 暂无 PLU" } }
+                    }
                     for code in codes() {
                         tr { key: "{code.id}",
                             td { "{code.device_code} · {code.device_name}" }
                             td { strong { "{code.plu}" } }
-                            td { class: "muted", {code.sku_id.map(|id| id.to_string()).unwrap_or_else(|| "未绑定".into())} }
+                            td { class: "muted", "{code_owner_label(&code)}" }
                             td { if code.active { "启用" } else { "停用" } }
                             td { if admin { div { class: "actions",
                                 button { class: "ghost", onclick: { let value = code.clone(); move |_| { editing_code.set(Some(value.clone())); show_code_form.set(true); } }, "编辑" }
-                                button { class: "danger", onclick: { let value = code.clone(); move |_| deleting_code.set(Some(value.clone())) }, "删除" }
+                                button {
+                                    class: "danger",
+                                    onclick: {
+                                        let value = code.clone();
+                                        move |_| deleting_code.set(Some((sku_id, value.clone())))
+                                    },
+                                    "删除"
+                                }
                             } } }
                         }
                     }
@@ -400,7 +487,7 @@ fn ScalePanel(admin: bool, on_notice: EventHandler<String>) -> Element {
             } }
             if show_code_form() && admin {
                 CodeEditor {
-                    product_id,
+                    sku_id,
                     value: editing_code(),
                     devices: devices(),
                     on_close: move |_| show_code_form.set(false),
@@ -411,8 +498,10 @@ fn ScalePanel(admin: bool, on_notice: EventHandler<String>) -> Element {
                     },
                 }
             }
+        } else if goods_id.is_some() {
+            p { class: "muted", "请选择 SKU 后查看和维护 PLU；停用 SKU 不可新增或修改。" }
         } else {
-            p { class: "muted", "选择商品后查看 PLU。新增 PLU 前请先建立电子秤设备。" }
+            p { class: "muted", "请先搜索并选择物料，再选择 SKU。新增 PLU 前请先建立电子秤设备。" }
         }
         if let Some(device) = deleting_device() {
             ConfirmDialog {
@@ -440,10 +529,10 @@ fn ScalePanel(admin: bool, on_notice: EventHandler<String>) -> Element {
                 },
             }
         }
-        if let (Some(product_id), Some(code)) = (product_id, deleting_code()) {
+        if let Some((sku_id, code)) = deleting_code() {
             ConfirmDialog {
                 title: "删除 PLU".to_string(),
-                message: format!("确认删除电子秤 {} 的 PLU {} 吗？", code.device_code, code.plu),
+                message: format!("确认删除该 SKU 在电子秤 {} 的 PLU {} 吗？", code.device_code, code.plu),
                 confirm_label: "删除 PLU".to_string(),
                 busy: delete_busy(),
                 error: error(),
@@ -453,7 +542,7 @@ fn ScalePanel(admin: bool, on_notice: EventHandler<String>) -> Element {
                     delete_busy.set(true);
                     error.set(None);
                     spawn(async move {
-                        match ApiClient::new().delete_product_scale_code(product_id, code.id).await {
+                        match ApiClient::new().delete_sku_scale_code(sku_id, code.id).await {
                             Ok(()) => {
                                 deleting_code.set(None);
                                 revision.set(revision() + 1);
@@ -564,7 +653,7 @@ fn DeviceEditor(
                     Err(message) => error.set(Some(message)),
                 }
             });
-        } }
+        },
         div { class: "form-header", h4 { if id.is_some() { "编辑电子秤" } else { "新增电子秤" } } button { r#type: "button", class: "close-btn", onclick: move |_| on_close.call(()), "关闭" } }
         div { class: "form-grid",
             label { "设备编码" input { value: "{code}", oninput: move |event| code.set(event.value()) } }
@@ -578,13 +667,14 @@ fn DeviceEditor(
             if id.is_some() { label { class: "check-line", input { r#type: "checkbox", checked: active(), onchange: move |event| active.set(event.checked()) } "启用" } }
         }
         if let Some(message) = error() { div { class: "alert error", "{message}" } }
-        div { class: "form-actions", button { class: "primary", "保存设备" } }
+        div { class: "form-actions", button { r#type: "submit", class: "primary", "保存设备" } }
+        }
     }
 }
 
 #[component]
 fn CodeEditor(
-    product_id: Uuid,
+    sku_id: Uuid,
     value: Option<ProductScaleCodeDto>,
     devices: Vec<ScaleDeviceDto>,
     on_close: EventHandler<()>,
@@ -613,24 +703,86 @@ fn CodeEditor(
             spawn(async move {
                 let client = ApiClient::new();
                 let result = if let Some(code_id) = code_id {
-                    client.update_product_scale_code(product_id, code_id, UpdateProductScaleCodeRequest { plu, active: active() }).await.map(|_| ())
+                    client.update_sku_scale_code(sku_id, code_id, UpdateProductScaleCodeRequest { plu, active: active() }).await.map(|_| ())
                 } else {
-                    client.create_product_scale_code(product_id, CreateProductScaleCodeRequest { scale_device_id: device, plu }).await.map(|_| ())
+                    client.create_sku_scale_code(sku_id, CreateProductScaleCodeRequest { scale_device_id: device, plu }).await.map(|_| ())
                 };
                 match result {
                     Ok(()) => on_saved.call("PLU 已保存".into()),
                     Err(message) => error.set(Some(message)),
                 }
             });
-        } }
+        },
         div { class: "form-header", h4 { if code_id.is_some() { "编辑 PLU" } else { "新增 PLU" } } button { r#type: "button", class: "close-btn", onclick: move |_| on_close.call(()), "关闭" } }
         div { class: "form-grid",
-            label { "电子秤" select { disabled: code_id.is_some(), value: "{device_id}", onchange: move |event| device_id.set(event.value()), option { value: "", "请选择设备" } for device in devices.iter().filter(|item| item.active) { option { value: "{device.id}", "{device.code} · {device.name}" } } } }
+            label { "电子秤"
+                select {
+                    disabled: code_id.is_some(),
+                    onchange: move |event| device_id.set(event.value()),
+                    option { value: "", selected: device_id().is_empty(), "请选择设备" }
+                    for device in devices.iter().filter(|item| item.active) {
+                        option {
+                            key: "{device.id}",
+                            value: "{device.id}",
+                            selected: device_id() == device.id.to_string(),
+                            "{device.code} · {device.name}"
+                        }
+                    }
+                }
+            }
             label { "PLU" input { value: "{plu}", oninput: move |event| plu.set(event.value()) } }
             if code_id.is_some() { label { class: "check-line", input { r#type: "checkbox", checked: active(), onchange: move |event| active.set(event.checked()) } "启用" } }
         }
         if let Some(message) = error() { div { class: "alert error", "{message}" } }
-        div { class: "form-actions", button { class: "primary", "保存 PLU" } }
+        div { class: "form-actions", button { r#type: "submit", class: "primary", "保存 PLU" } }
+        }
+    }
+}
+
+fn goods_option_label(goods: &GoodsDto) -> String {
+    match goods.spec_base.as_deref().map(str::trim) {
+        Some(spec) if !spec.is_empty() => {
+            format!("{} · {} · {}", goods.goods_code, goods.name, spec)
+        }
+        _ => format!("{} · {}", goods.goods_code, goods.name),
+    }
+}
+
+fn sku_package_label(sku: &SkuDto) -> &str {
+    sku.package_spec
+        .as_deref()
+        .map(str::trim)
+        .filter(|spec| !spec.is_empty())
+        .unwrap_or("无包装规格")
+}
+
+fn sku_option_label(sku: &SkuDto) -> String {
+    format!(
+        "{} · {} · 单位 {}",
+        sku.sku_code,
+        sku_package_label(sku),
+        sku.unit_name
+    )
+}
+
+fn sku_detail_label(sku: &SkuDto) -> String {
+    format!(
+        "SKU {}；包装规格：{}；交易单位：{}；换算率：{}",
+        sku.sku_code,
+        sku_package_label(sku),
+        sku.unit_name,
+        sku.conversion_rate
+    )
+}
+
+fn code_owner_label(code: &ProductScaleCodeDto) -> String {
+    match (&code.goods_name, &code.sku_code) {
+        (Some(goods_name), Some(sku_code)) => format!("{goods_name} / {sku_code}"),
+        (None, Some(sku_code)) => sku_code.clone(),
+        _ => code
+            .sku_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "未关联 SKU".into()),
     }
 }
 
@@ -640,5 +792,35 @@ fn optional_uuid(value: &str) -> Option<Uuid> {
         None
     } else {
         Uuid::parse_str(value).ok()
+    }
+}
+
+#[cfg(test)]
+mod scale_sku_label_tests {
+    use super::*;
+
+    fn sku(package_spec: Option<String>) -> SkuDto {
+        SkuDto {
+            id: Uuid::now_v7(),
+            goods_id: Uuid::now_v7(),
+            sku_code: "10000001".into(),
+            unit_id: None,
+            unit_name: "盒".into(),
+            conversion_rate: "1".into(),
+            package_spec,
+            barcode: None,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn option_label_shows_code_package_and_unit() {
+        let label = sku_option_label(&sku(Some("500g/盒".into())));
+        assert_eq!(label, "10000001 · 500g/盒 · 单位 盒");
+    }
+
+    #[test]
+    fn missing_package_has_explicit_fallback() {
+        assert!(sku_detail_label(&sku(None)).contains("包装规格：无包装规格"));
     }
 }

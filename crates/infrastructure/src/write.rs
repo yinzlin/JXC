@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rust_decimal::{Decimal, prelude::RoundingStrategy};
@@ -14,6 +16,7 @@ use jxc_domain::*;
 
 use crate::{
     error::InfraError,
+    master_data_audit_pg::append_snapshot_audit,
     mapping::{parse_purchase_status, parse_sales_status},
     repositories::{
         catalog::{AliasRow, CategoryRow, ProductBarcodeRow, load_product_partner_link},
@@ -123,7 +126,12 @@ impl PgMasterDataWriter {
 
 #[async_trait]
 impl MasterDataWritePort for PgMasterDataWriter {
-    async fn create_product(&self, product: &Product, key: &str) -> Result<Product, AppError> {
+    async fn create_product(
+        &self,
+        product: &Product,
+        actor: UserId,
+        key: &str,
+    ) -> Result<Product, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
         let inserted = reserve_idempotency(
             &mut tx,
@@ -190,6 +198,20 @@ impl MasterDataWritePort for PgMasterDataWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(product),
+            product.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::Product,
+            product.id.as_uuid(),
+            key,
+            product.created_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(product.clone())
     }
@@ -220,13 +242,7 @@ impl MasterDataWritePort for PgMasterDataWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(row.into());
         }
-        let old_name: String =
-            sqlx::query_scalar("SELECT name FROM products WHERE tenant_id=$1 AND id=$2 FOR UPDATE")
-                .bind(product.tenant_id.as_uuid())
-                .bind(product.id.as_uuid())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(InfraError::from)?;
+        let previous = load_product_for_audit(&mut tx, product.tenant_id, product.id).await?;
         sqlx::query(
             "UPDATE products SET name=$3, specification=$4, unit=$5, active=$6, category_id=$7, purchase_allowed=$8, sales_allowed=$9, production_consumable=$10, manufactured=$11, unit_group_id=$12, reference_purchase_price=$13, reference_sale_price=$14, minimum_stock=$15, maximum_stock=$16, track_inventory=$17, allow_negative_stock=$18, tax_rate=$19, note=$20, updated_at=$21, image_url=$22 WHERE tenant_id=$1 AND id=$2",
         ).bind(product.tenant_id.as_uuid()).bind(product.id.as_uuid())
@@ -252,16 +268,39 @@ impl MasterDataWritePort for PgMasterDataWriter {
         sqlx::query("UPDATE product_units SET name=$3, updated_at=$4 WHERE tenant_id=$1 AND id=$2 AND is_base")
             .bind(product.tenant_id.as_uuid()).bind(product.base_unit_id.as_uuid())
             .bind(&product.unit).bind(product.updated_at).execute(&mut *tx).await.map_err(InfraError::from)?;
-        if old_name != product.name {
+        if previous.name != product.name {
             let alias = Alias::renamed(
                 product.tenant_id,
                 NameOwnerKind::Product,
                 product.id.as_uuid(),
-                old_name,
+                previous.name.clone(),
                 changed_by,
                 product.updated_at,
             )?;
             append_rename_alias(&mut tx, &alias).await?;
+        }
+        if let Some(actor) = changed_by {
+            let operation = if previous.active && !product.active {
+                MasterDataAuditOperation::Deactivate
+            } else if !previous.active && product.active {
+                MasterDataAuditOperation::Activate
+            } else {
+                MasterDataAuditOperation::Update
+            };
+            append_snapshot_audit(
+                &mut tx,
+                Some(&previous),
+                Some(product),
+                product.tenant_id,
+                actor,
+                operation,
+                MasterDataAuditTargetType::Product,
+                product.id.as_uuid(),
+                key,
+                product.updated_at,
+                &["created_at", "updated_at"],
+            )
+            .await?;
         }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(product.clone())
@@ -2042,6 +2081,23 @@ async fn link_product_alias_goods(tx: &mut PgConnection, alias: &Alias) -> Resul
     Ok(())
 }
 
+async fn load_product_for_audit(
+    tx: &mut PgConnection,
+    tenant_id: TenantId,
+    id: ProductId,
+) -> Result<Product, AppError> {
+    let row = sqlx::query_as::<_, ProductRow>(
+        "SELECT id, tenant_id, sku, name, specification, unit, base_unit_id, category_id, purchase_allowed, sales_allowed, production_consumable, manufactured, unit_group_id, reference_purchase_price, reference_sale_price, minimum_stock, maximum_stock, track_inventory, allow_negative_stock, tax_rate, note, active, created_at, updated_at, image_url FROM products WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?
+    .ok_or_else(|| DomainError::not_found("商品不存在或不属于当前租户"))?;
+    Ok(row.into())
+}
+
 async fn load_alias(
     tx: &mut PgConnection,
     tenant_id: TenantId,
@@ -2078,6 +2134,54 @@ async fn load_barcode(
         .transpose()
 }
 
+async fn load_primary_barcode_for_audit(
+    tx: &mut PgConnection,
+    tenant_id: TenantId,
+    product_id: ProductId,
+    excluded_id: Option<ProductBarcodeId>,
+) -> Result<Option<ProductBarcode>, AppError> {
+    let row = sqlx::query_as::<_, ProductBarcodeRow>(
+        "SELECT id, tenant_id, product_id, sku_id, code_type, code_value, is_primary, active, valid_from, valid_to, created_at, updated_at FROM product_barcodes WHERE tenant_id=$1 AND product_id=$2 AND is_primary AND ($3::uuid IS NULL OR id<>$3) LIMIT 1 FOR UPDATE",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(product_id.as_uuid())
+    .bind(excluded_id.map(|id| id.as_uuid()))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    row.map(|row| row.try_into().map_err(AppError::from))
+        .transpose()
+}
+
+async fn append_retired_primary_barcode_audit(
+    tx: &mut PgConnection,
+    previous_primary: Option<&ProductBarcode>,
+    actor: UserId,
+    key: &str,
+    created_at: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let Some(previous) = previous_primary else {
+        return Ok(());
+    };
+    let mut current = previous.clone();
+    current.is_primary = false;
+    append_snapshot_audit(
+        tx,
+        Some(previous),
+        Some(&current),
+        previous.tenant_id,
+        actor,
+        MasterDataAuditOperation::Update,
+        MasterDataAuditTargetType::ProductBarcode,
+        previous.id.as_uuid(),
+        key,
+        created_at,
+        &["created_at", "updated_at"],
+    )
+    .await?;
+    Ok(())
+}
+
 async fn ensure_product_in_tenant(
     tx: &mut PgConnection,
     tenant_id: TenantId,
@@ -2101,6 +2205,7 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
     async fn create_barcode(
         &self,
         barcode: &ProductBarcode,
+        actor: UserId,
         key: &str,
     ) -> Result<ProductBarcode, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -2121,6 +2226,17 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
             return Ok(existing);
         }
         ensure_product_in_tenant(&mut tx, barcode.tenant_id, barcode.product_id).await?;
+        let previous_primary = if barcode.is_primary {
+            load_primary_barcode_for_audit(
+                &mut tx,
+                barcode.tenant_id,
+                barcode.product_id,
+                None,
+            )
+            .await?
+        } else {
+            None
+        };
         if barcode.is_primary {
             sqlx::query(
                 "UPDATE product_barcodes SET is_primary=FALSE, updated_at=NOW() WHERE tenant_id=$1 AND product_id=$2 AND is_primary",
@@ -2151,13 +2267,39 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
+        append_retired_primary_barcode_audit(
+            &mut tx,
+            previous_primary.as_ref(),
+            actor,
+            key,
+            barcode.updated_at,
+        )
+        .await?;
+        let saved = load_barcode(&mut tx, barcode.tenant_id, barcode.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("条码写入后无法读取"))?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(&saved),
+            barcode.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::ProductBarcode,
+            barcode.id.as_uuid(),
+            key,
+            barcode.created_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(barcode.clone())
+        Ok(saved)
     }
 
     async fn update_barcode(
         &self,
         barcode: &ProductBarcode,
+        actor: UserId,
         key: &str,
     ) -> Result<ProductBarcode, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -2184,6 +2326,17 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
             return Err(jxc_domain::DomainError::validation("条码不属于该商品").into());
         }
         ensure_product_in_tenant(&mut tx, barcode.tenant_id, barcode.product_id).await?;
+        let previous_primary = if barcode.is_primary {
+            load_primary_barcode_for_audit(
+                &mut tx,
+                barcode.tenant_id,
+                barcode.product_id,
+                Some(barcode.id),
+            )
+            .await?
+        } else {
+            None
+        };
         if barcode.is_primary {
             sqlx::query(
                 "UPDATE product_barcodes SET is_primary=FALSE, updated_at=NOW() WHERE tenant_id=$1 AND product_id=$2 AND id<>$3 AND is_primary",
@@ -2213,14 +2366,47 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
         if result.rows_affected() == 0 {
             return Err(jxc_domain::DomainError::not_found("条码不存在或不属于当前租户").into());
         }
+        append_retired_primary_barcode_audit(
+            &mut tx,
+            previous_primary.as_ref(),
+            actor,
+            key,
+            barcode.updated_at,
+        )
+        .await?;
+        let saved = load_barcode(&mut tx, barcode.tenant_id, barcode.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("条码更新后无法读取"))?;
+        let operation = if current.active && !saved.active {
+            MasterDataAuditOperation::Deactivate
+        } else if !current.active && saved.active {
+            MasterDataAuditOperation::Activate
+        } else {
+            MasterDataAuditOperation::Update
+        };
+        append_snapshot_audit(
+            &mut tx,
+            Some(&current),
+            Some(&saved),
+            barcode.tenant_id,
+            actor,
+            operation,
+            MasterDataAuditTargetType::ProductBarcode,
+            barcode.id.as_uuid(),
+            key,
+            barcode.updated_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(barcode.clone())
+        Ok(saved)
     }
 
     async fn delete_barcode(
         &self,
         tenant_id: TenantId,
         barcode_id: ProductBarcodeId,
+        actor: UserId,
         key: &str,
     ) -> Result<(), AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -2237,6 +2423,9 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(());
         }
+        let previous = load_barcode(&mut tx, tenant_id, barcode_id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("条码不存在或不属于当前租户"))?;
         let result = sqlx::query("DELETE FROM product_barcodes WHERE tenant_id=$1 AND id=$2")
             .bind(tenant_id.as_uuid())
             .bind(barcode_id.as_uuid())
@@ -2246,6 +2435,20 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
         if result.rows_affected() == 0 {
             return Err(jxc_domain::DomainError::not_found("条码不存在或不属于当前租户").into());
         }
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            None,
+            tenant_id,
+            actor,
+            MasterDataAuditOperation::Delete,
+            MasterDataAuditTargetType::ProductBarcode,
+            barcode_id.as_uuid(),
+            key,
+            Utc::now(),
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(())
     }
@@ -2254,6 +2457,7 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
         &self,
         tenant_id: TenantId,
         barcodes: &[ProductBarcode],
+        actor: UserId,
         key: &str,
     ) -> Result<bool, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -2270,8 +2474,28 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(false);
         }
+        let mut previous_by_id: BTreeMap<Uuid, Option<ProductBarcode>> = BTreeMap::new();
         for barcode in barcodes {
             ensure_product_in_tenant(&mut tx, tenant_id, barcode.product_id).await?;
+            let barcode_uuid = barcode.id.as_uuid();
+            if !previous_by_id.contains_key(&barcode_uuid) {
+                let previous = load_barcode(&mut tx, tenant_id, barcode.id).await?;
+                previous_by_id.insert(barcode_uuid, previous);
+            }
+            if barcode.is_primary {
+                if let Some(previous_primary) = load_primary_barcode_for_audit(
+                    &mut tx,
+                    tenant_id,
+                    barcode.product_id,
+                    Some(barcode.id),
+                )
+                .await?
+                {
+                    previous_by_id
+                        .entry(previous_primary.id.as_uuid())
+                        .or_insert(Some(previous_primary));
+                }
+            }
             if barcode.is_primary {
                 sqlx::query(
                     "UPDATE product_barcodes SET is_primary=FALSE, updated_at=NOW() WHERE tenant_id=$1 AND product_id=$2 AND id<>$3 AND is_primary",
@@ -2302,6 +2526,35 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
             .await
             .map_err(InfraError::from)?;
         }
+        for (barcode_id, previous) in previous_by_id {
+            let saved = load_barcode(&mut tx, tenant_id, barcode_id.into())
+                .await?
+                .ok_or_else(|| AppError::conflict("条码导入后无法读取"))?;
+            let operation = match &previous {
+                None => MasterDataAuditOperation::Create,
+                Some(before) if before.active && !saved.active => {
+                    MasterDataAuditOperation::Deactivate
+                }
+                Some(before) if !before.active && saved.active => {
+                    MasterDataAuditOperation::Activate
+                }
+                Some(_) => MasterDataAuditOperation::Update,
+            };
+            append_snapshot_audit(
+                &mut tx,
+                previous.as_ref(),
+                Some(&saved),
+                tenant_id,
+                actor,
+                operation,
+                MasterDataAuditTargetType::ProductBarcode,
+                barcode_id,
+                key,
+                saved.updated_at,
+                &["created_at", "updated_at"],
+            )
+            .await?;
+        }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(true)
     }
@@ -2309,7 +2562,12 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
 
 #[async_trait]
 impl NamingWritePort for PgCatalogWriter {
-    async fn create_alias(&self, alias: &Alias, key: &str) -> Result<Alias, AppError> {
+    async fn create_alias(
+        &self,
+        alias: &Alias,
+        actor: UserId,
+        key: &str,
+    ) -> Result<Alias, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
         let inserted = reserve_idempotency(
             &mut tx,
@@ -2358,11 +2616,35 @@ impl NamingWritePort for PgCatalogWriter {
         .await
         .map_err(InfraError::from)?;
         link_product_alias_goods(&mut tx, &alias).await?;
+        if alias.owner_kind == NameOwnerKind::Product {
+            let saved = load_alias(&mut tx, alias.tenant_id, alias.owner_kind, alias.id)
+                .await?
+                .ok_or_else(|| AppError::conflict("商品别名写入后无法读取"))?;
+            append_snapshot_audit(
+                &mut tx,
+                None,
+                Some(&saved),
+                alias.tenant_id,
+                actor,
+                MasterDataAuditOperation::Create,
+                MasterDataAuditTargetType::ProductAlias,
+                alias.id.as_uuid(),
+                key,
+                alias.created_at,
+                &["created_at", "updated_at", "historical_changed_at"],
+            )
+            .await?;
+        }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(alias)
     }
 
-    async fn update_alias(&self, alias: &Alias, key: &str) -> Result<Alias, AppError> {
+    async fn update_alias(
+        &self,
+        alias: &Alias,
+        actor: UserId,
+        key: &str,
+    ) -> Result<Alias, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
         let inserted = reserve_idempotency(
             &mut tx,
@@ -2447,6 +2729,32 @@ impl NamingWritePort for PgCatalogWriter {
                 .await
                 .map_err(InfraError::from)?;
         }
+        if alias.owner_kind == NameOwnerKind::Product {
+            let saved = load_alias(&mut tx, alias.tenant_id, alias.owner_kind, alias.id)
+                .await?
+                .ok_or_else(|| AppError::conflict("商品别名更新后无法读取"))?;
+            let operation = if current.active && !saved.active {
+                MasterDataAuditOperation::Deactivate
+            } else if !current.active && saved.active {
+                MasterDataAuditOperation::Activate
+            } else {
+                MasterDataAuditOperation::Update
+            };
+            append_snapshot_audit(
+                &mut tx,
+                Some(&current),
+                Some(&saved),
+                alias.tenant_id,
+                actor,
+                operation,
+                MasterDataAuditTargetType::ProductAlias,
+                alias.id.as_uuid(),
+                key,
+                alias.updated_at,
+                &["created_at", "updated_at", "historical_changed_at"],
+            )
+            .await?;
+        }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(alias.clone())
     }
@@ -2455,6 +2763,7 @@ impl NamingWritePort for PgCatalogWriter {
         &self,
         tenant_id: TenantId,
         id: AliasId,
+        actor: UserId,
         key: &str,
     ) -> Result<(), AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -2472,11 +2781,17 @@ impl NamingWritePort for PgCatalogWriter {
             return Ok(());
         }
         let mut deleted = false;
+        let mut deleted_product_alias = None;
         for kind in [
             NameOwnerKind::Product,
             NameOwnerKind::Partner,
             NameOwnerKind::Warehouse,
         ] {
+            let previous = if kind == NameOwnerKind::Product {
+                load_alias(&mut tx, tenant_id, kind, id).await?
+            } else {
+                None
+            };
             let table = naming_tables(kind);
             let result = sqlx::query(AssertSqlSafe(format!(
                 "DELETE FROM {table} WHERE tenant_id=$1 AND id=$2 AND source='manual'"
@@ -2488,6 +2803,7 @@ impl NamingWritePort for PgCatalogWriter {
             .map_err(InfraError::from)?;
             if result.rows_affected() == 1 {
                 deleted = true;
+                deleted_product_alias = previous;
                 break;
             }
         }
@@ -2500,6 +2816,22 @@ impl NamingWritePort for PgCatalogWriter {
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;
+        if let Some(previous) = deleted_product_alias {
+            append_snapshot_audit(
+                &mut tx,
+                Some(&previous),
+                None,
+                tenant_id,
+                actor,
+                MasterDataAuditOperation::Delete,
+                MasterDataAuditTargetType::ProductAlias,
+                id.as_uuid(),
+                key,
+                Utc::now(),
+                &["created_at", "updated_at", "historical_changed_at"],
+            )
+            .await?;
+        }
         tx.commit().await.map_err(InfraError::from)?;
         Ok(())
     }
@@ -2568,6 +2900,7 @@ impl ProductPartnerLinkWritePort for PgCatalogWriter {
     async fn create(
         &self,
         link: &ProductPartnerLink,
+        actor: UserId,
         key: &str,
     ) -> Result<ProductPartnerLink, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -2605,6 +2938,20 @@ impl ProductPartnerLinkWritePort for PgCatalogWriter {
         let saved = load_product_partner_link(&mut tx, link.tenant_id, link.id)
             .await?
             .ok_or_else(|| AppError::conflict("往来单位商品写入后无法读取"))?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(&saved),
+            link.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::ProductPartnerLink,
+            link.id.as_uuid(),
+            key,
+            link.created_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(saved)
     }
@@ -2612,6 +2959,7 @@ impl ProductPartnerLinkWritePort for PgCatalogWriter {
     async fn update(
         &self,
         link: &ProductPartnerLink,
+        actor: UserId,
         key: &str,
     ) -> Result<ProductPartnerLink, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -2628,6 +2976,9 @@ impl ProductPartnerLinkWritePort for PgCatalogWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(link.clone());
         }
+        let previous = load_product_partner_link(&mut tx, link.tenant_id, link.id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("商品关系不存在或不属于当前租户"))?;
         let result = sqlx::query("UPDATE product_partner_links SET product_name=$3, product_code=$4, active=$5, updated_at=$6 WHERE tenant_id=$1 AND id=$2")
             .bind(link.tenant_id.as_uuid()).bind(link.id.as_uuid()).bind(&link.product_name)
             .bind(&link.product_code).bind(link.active).bind(link.updated_at)
@@ -2635,14 +2986,39 @@ impl ProductPartnerLinkWritePort for PgCatalogWriter {
         if result.rows_affected() != 1 {
             return Err(DomainError::not_found("商品关系不存在或不属于当前租户").into());
         }
+        let saved = load_product_partner_link(&mut tx, link.tenant_id, link.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("往来单位商品更新后无法读取"))?;
+        let operation = if previous.active && !saved.active {
+            MasterDataAuditOperation::Deactivate
+        } else if !previous.active && saved.active {
+            MasterDataAuditOperation::Activate
+        } else {
+            MasterDataAuditOperation::Update
+        };
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            Some(&saved),
+            link.tenant_id,
+            actor,
+            operation,
+            MasterDataAuditTargetType::ProductPartnerLink,
+            link.id.as_uuid(),
+            key,
+            link.updated_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(link.clone())
+        Ok(saved)
     }
 
     async fn delete(
         &self,
         tenant_id: TenantId,
         id: ProductPartnerLinkId,
+        actor: UserId,
         key: &str,
     ) -> Result<(), AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -2659,6 +3035,9 @@ impl ProductPartnerLinkWritePort for PgCatalogWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(());
         }
+        let previous = load_product_partner_link(&mut tx, tenant_id, id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("商品关系不存在或不属于当前租户"))?;
         let result = sqlx::query("DELETE FROM product_partner_links WHERE tenant_id=$1 AND id=$2")
             .bind(tenant_id.as_uuid())
             .bind(id.as_uuid())
@@ -2668,6 +3047,20 @@ impl ProductPartnerLinkWritePort for PgCatalogWriter {
         if result.rows_affected() != 1 {
             return Err(DomainError::not_found("商品关系不存在或不属于当前租户").into());
         }
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            None,
+            tenant_id,
+            actor,
+            MasterDataAuditOperation::Delete,
+            MasterDataAuditTargetType::ProductPartnerLink,
+            id.as_uuid(),
+            key,
+            Utc::now(),
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(())
     }

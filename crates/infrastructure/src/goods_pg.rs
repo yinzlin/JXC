@@ -16,7 +16,7 @@ use jxc_domain::*;
 
 use crate::{
     error::InfraError,
-    master_data_audit_pg::{append_goods_audit, append_sku_audit},
+    master_data_audit_pg::{append_goods_audit, append_sku_audit, append_snapshot_audit},
     write::reserve_idempotency,
 };
 
@@ -43,6 +43,7 @@ impl GoodsRepository for PgGoodsRepository {
     async fn create_goods_idempotent(
         &self,
         goods: &Goods,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<Goods>, DomainError> {
         goods.validate()?;
@@ -71,6 +72,20 @@ impl GoodsRepository for PgGoodsRepository {
             });
         }
         insert_goods_pg(&mut tx, goods).await?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(goods),
+            goods.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::Goods,
+            goods.id.as_uuid(),
+            idempotency_key,
+            goods.created_at,
+            &["created_at", "updated_at", "base_unit_name"],
+        )
+        .await?;
         let response_json = goods_response_json(goods).map_err(domain_app_error)?;
         save_idempotency_response_pg(&mut tx, goods.tenant_id, idempotency_key, &response_json)
             .await?;
@@ -225,6 +240,7 @@ impl GoodsRepository for PgGoodsRepository {
     async fn create_sku_idempotent(
         &self,
         sku: &Sku,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<Sku>, DomainError> {
         sku.validate()?;
@@ -252,6 +268,20 @@ impl GoodsRepository for PgGoodsRepository {
             });
         }
         insert_sku_pg(&mut tx, sku).await?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(sku),
+            sku.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::Sku,
+            sku.id.as_uuid(),
+            idempotency_key,
+            sku.created_at,
+            &["created_at", "updated_at", "unit_name"],
+        )
+        .await?;
         let response_json = sku_response_json(sku).map_err(domain_app_error)?;
         save_idempotency_response_pg(&mut tx, sku.tenant_id, idempotency_key, &response_json)
             .await?;
@@ -547,6 +577,7 @@ impl GoodsRepository for PgGoodsRepository {
         &self,
         goods: &Goods,
         sku: &Sku,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<(Goods, Sku)>, DomainError> {
         goods.validate()?;
@@ -586,6 +617,34 @@ impl GoodsRepository for PgGoodsRepository {
         }
         insert_goods_pg(&mut tx, goods).await?;
         insert_sku_pg(&mut tx, sku).await?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(goods),
+            goods.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::Goods,
+            goods.id.as_uuid(),
+            idempotency_key,
+            goods.created_at,
+            &["created_at", "updated_at", "base_unit_name"],
+        )
+        .await?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(sku),
+            sku.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::Sku,
+            sku.id.as_uuid(),
+            idempotency_key,
+            sku.created_at,
+            &["created_at", "updated_at", "unit_name"],
+        )
+        .await?;
         let response_json = goods_with_sku_response_json(goods, sku).map_err(domain_app_error)?;
         save_idempotency_response_pg(&mut tx, goods.tenant_id, idempotency_key, &response_json)
             .await?;
@@ -681,6 +740,19 @@ impl GoodsRepository for PgGoodsRepository {
             return Err(DomainError::conflict(impact.blockers().join("；")));
         }
         let now = chrono::Utc::now();
+        let moved_skus = sqlx::query(
+            "SELECT s.*, u.name AS unit_name FROM skus s \
+             LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id \
+             WHERE s.tenant_id=$1 AND s.goods_id=$2 ORDER BY s.id",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(source.as_uuid())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        .iter()
+        .map(map_sku)
+        .collect::<Result<Vec<_>, _>>()?;
         let moved_sku_count = sqlx::query(
             "UPDATE skus SET goods_id=$3,updated_at=$4 \
              WHERE tenant_id=$1 AND goods_id=$2",
@@ -711,9 +783,43 @@ impl GoodsRepository for PgGoodsRepository {
         .map_err(map_sqlx_error)?
         .rows_affected() as i64;
 
-        let mut source_goods = impact.source;
+        let previous_source = impact.source;
+        let mut source_goods = previous_source.clone();
         source_goods.merge_into(target)?;
         update_goods_pg(&mut tx, &source_goods).await?;
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous_source),
+            Some(&source_goods),
+            tenant_id,
+            actor,
+            MasterDataAuditOperation::Merge,
+            MasterDataAuditTargetType::Goods,
+            source.as_uuid(),
+            idempotency_key,
+            now,
+            &["created_at", "updated_at", "base_unit_name"],
+        )
+        .await?;
+        for previous_sku in &moved_skus {
+            let mut current_sku = previous_sku.clone();
+            current_sku.goods_id = target;
+            current_sku.updated_at = now;
+            append_snapshot_audit(
+                &mut tx,
+                Some(previous_sku),
+                Some(&current_sku),
+                tenant_id,
+                actor,
+                MasterDataAuditOperation::Merge,
+                MasterDataAuditTargetType::Sku,
+                previous_sku.id.as_uuid(),
+                idempotency_key,
+                now,
+                &["created_at", "updated_at", "unit_name"],
+            )
+            .await?;
+        }
         let target_goods = impact.target;
         let detail = serde_json::json!({
             "source_goods_code": source_goods.goods_code,

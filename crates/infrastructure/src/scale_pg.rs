@@ -5,12 +5,14 @@ use uuid::Uuid;
 
 use jxc_application::{AppError, ScaleWritePort};
 use jxc_domain::{
-    DomainError, ProductId, ProductScaleCode, ProductScaleCodeId, ScaleDevice, ScaleDeviceId,
-    ScaleRepository, ScaleRule, ScaleValueKind, TenantId, WarehouseId,
+    DomainError, MasterDataAuditOperation, MasterDataAuditTargetType, ProductId, ProductScaleCode,
+    ProductScaleCodeId, ScaleDevice, ScaleDeviceId, ScaleRepository, ScaleRule, ScaleValueKind,
+    TenantId, UserId, WarehouseId,
 };
 
 use crate::{
     error::{InfraError, database_to_domain},
+    master_data_audit_pg::append_snapshot_audit,
     write::reserve_idempotency,
 };
 
@@ -369,6 +371,7 @@ impl ScaleWritePort for PgScaleStore {
     async fn create_product_scale_code(
         &self,
         code: &ProductScaleCode,
+        actor: UserId,
         key: &str,
     ) -> Result<ProductScaleCode, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -405,6 +408,20 @@ impl ScaleWritePort for PgScaleStore {
         let saved = load_scale_code(&mut *tx, code.tenant_id, code.id)
             .await?
             .ok_or_else(|| AppError::conflict("电子秤 PLU 写入后无法读取"))?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(&saved),
+            code.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::ProductScaleCode,
+            code.id.as_uuid(),
+            key,
+            code.created_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(saved)
     }
@@ -412,6 +429,7 @@ impl ScaleWritePort for PgScaleStore {
     async fn update_product_scale_code(
         &self,
         code: &ProductScaleCode,
+        actor: UserId,
         key: &str,
     ) -> Result<ProductScaleCode, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -431,6 +449,9 @@ impl ScaleWritePort for PgScaleStore {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(existing);
         }
+        let previous = load_scale_code(&mut tx, code.tenant_id, code.id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("电子秤 PLU 不存在"))?;
         let result = sqlx::query(
             "UPDATE product_scale_codes SET plu=$3, active=$4, updated_at=$5 WHERE tenant_id=$1 AND id=$2",
         )
@@ -445,14 +466,39 @@ impl ScaleWritePort for PgScaleStore {
         if result.rows_affected() == 0 {
             return Err(DomainError::not_found("电子秤 PLU 不存在").into());
         }
+        let saved = load_scale_code(&mut tx, code.tenant_id, code.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("电子秤 PLU 更新后无法读取"))?;
+        let operation = if previous.active && !saved.active {
+            MasterDataAuditOperation::Deactivate
+        } else if !previous.active && saved.active {
+            MasterDataAuditOperation::Activate
+        } else {
+            MasterDataAuditOperation::Update
+        };
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            Some(&saved),
+            code.tenant_id,
+            actor,
+            operation,
+            MasterDataAuditTargetType::ProductScaleCode,
+            code.id.as_uuid(),
+            key,
+            code.updated_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(code.clone())
+        Ok(saved)
     }
 
     async fn delete_product_scale_code(
         &self,
         tenant_id: TenantId,
         code_id: ProductScaleCodeId,
+        actor: UserId,
         key: &str,
     ) -> Result<(), AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -469,6 +515,9 @@ impl ScaleWritePort for PgScaleStore {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(());
         }
+        let previous = load_scale_code(&mut tx, tenant_id, code_id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("电子秤 PLU 不存在"))?;
         let result = sqlx::query("DELETE FROM product_scale_codes WHERE tenant_id=$1 AND id=$2")
             .bind(tenant_id.as_uuid())
             .bind(code_id.as_uuid())
@@ -478,6 +527,20 @@ impl ScaleWritePort for PgScaleStore {
         if result.rows_affected() == 0 {
             return Err(DomainError::not_found("电子秤 PLU 不存在").into());
         }
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            None,
+            tenant_id,
+            actor,
+            MasterDataAuditOperation::Delete,
+            MasterDataAuditTargetType::ProductScaleCode,
+            code_id.as_uuid(),
+            key,
+            Utc::now(),
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(())
     }

@@ -26,6 +26,11 @@ pub struct UpdateGoodsRequest {
     pub base_unit_name: String,
     #[serde(default)]
     pub category_id: Option<Uuid>,
+    /// None 表示本次不修改；Some(None) 表示清空参考价。
+    #[serde(default)]
+    pub reference_purchase_price: Option<Option<rust_decimal::Decimal>>,
+    #[serde(default)]
+    pub reference_sale_price: Option<Option<rust_decimal::Decimal>>,
     #[serde(default)]
     pub flags: GoodsFlagsDto,
     pub active: bool,
@@ -107,6 +112,8 @@ pub struct GoodsDto {
     pub base_unit_id: Option<Uuid>,
     pub base_unit_name: String,
     pub category_id: Option<Uuid>,
+    pub reference_purchase_price: Option<rust_decimal::Decimal>,
+    pub reference_sale_price: Option<rust_decimal::Decimal>,
     pub flags: GoodsFlagsDto,
     pub active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

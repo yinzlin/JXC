@@ -156,7 +156,10 @@ impl PriceStrategyService {
             effective_to,
             request.remark.clone(),
         )?;
-        let saved = self.writer.create_strategy(&strategy, key).await?;
+        let saved = self
+            .writer
+            .create_strategy(&strategy, actor.user_id, key)
+            .await?;
         Ok(self.to_dto(actor.tenant_id, saved).await?)
     }
 
@@ -201,7 +204,10 @@ impl PriceStrategyService {
             request.remark.clone(),
             request.active,
         )?;
-        let saved = self.writer.update_strategy(&strategy, key).await?;
+        let saved = self
+            .writer
+            .update_strategy(&strategy, actor.user_id, key)
+            .await?;
         Ok(self.to_dto(actor.tenant_id, saved).await?)
     }
 
@@ -215,7 +221,7 @@ impl PriceStrategyService {
             .await?
             .ok_or_else(|| DomainError::not_found("价格策略不存在"))?;
         self.writer
-            .delete_strategy(actor.tenant_id, strategy_id, key)
+            .delete_strategy(actor.tenant_id, strategy_id, actor.user_id, key)
             .await?;
         Ok(())
     }

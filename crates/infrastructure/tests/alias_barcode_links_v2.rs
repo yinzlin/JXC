@@ -27,7 +27,7 @@ async fn fixture() -> (sqlx::SqlitePool, TenantId, ProductId) {
     let product =
         Product::new(tenant, "OLD-001".into(), "旧商品".into(), None, "件".into()).unwrap();
     SqliteMasterDataWriter::new(pool.clone())
-        .create_product(&product, "legacy-product-for-links")
+        .create_product(&product, UserId::new(), "legacy-product-for-links")
         .await
         .unwrap();
     (pool, tenant, product.id)
@@ -47,13 +47,13 @@ async fn binding_backfills_existing_and_new_alias_barcode_links() {
     )
     .unwrap();
     writer
-        .create_alias(&old_alias, "alias-before-bind")
+        .create_alias(&old_alias, UserId::new(), "alias-before-bind")
         .await
         .unwrap();
     let old_barcode =
         ProductBarcode::new(tenant, product, BarcodeType::Ean13, "6901234567892".into()).unwrap();
     writer
-        .create_barcode(&old_barcode, "barcode-before-bind")
+        .create_barcode(&old_barcode, UserId::new(), "barcode-before-bind")
         .await
         .unwrap();
 
@@ -111,13 +111,13 @@ async fn binding_backfills_existing_and_new_alias_barcode_links() {
     )
     .unwrap();
     writer
-        .create_alias(&new_alias, "alias-after-bind")
+        .create_alias(&new_alias, UserId::new(), "alias-after-bind")
         .await
         .unwrap();
     let new_barcode =
         ProductBarcode::new(tenant, product, BarcodeType::Ean8, "96385074".into()).unwrap();
     writer
-        .create_barcode(&new_barcode, "barcode-after-bind")
+        .create_barcode(&new_barcode, UserId::new(), "barcode-after-bind")
         .await
         .unwrap();
     let new_alias = catalog.alias(tenant, new_alias.id).await.unwrap().unwrap();
@@ -162,7 +162,7 @@ async fn binding_backfills_existing_and_new_alias_barcode_links() {
     )
     .unwrap();
     writer
-        .create_alias(&partner_alias, "partner-alias-link")
+        .create_alias(&partner_alias, UserId::new(), "partner-alias-link")
         .await
         .unwrap();
     let partner_alias = catalog

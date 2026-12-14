@@ -13,6 +13,7 @@ pub enum MasterDataAuditOperation {
     Activate,
     Merge,
     Bind,
+    Delete,
 }
 
 impl MasterDataAuditOperation {
@@ -24,6 +25,7 @@ impl MasterDataAuditOperation {
             Self::Activate => "activate",
             Self::Merge => "merge",
             Self::Bind => "bind",
+            Self::Delete => "delete",
         }
     }
 
@@ -35,6 +37,7 @@ impl MasterDataAuditOperation {
             "activate" => Self::Activate,
             "merge" => Self::Merge,
             "bind" => Self::Bind,
+            "delete" => Self::Delete,
             _ => return None,
         })
     }
@@ -50,6 +53,7 @@ pub enum MasterDataAuditTargetType {
     ProductAlias,
     ProductPartnerLink,
     PriceStrategy,
+    ProductScaleCode,
 }
 
 impl MasterDataAuditTargetType {
@@ -62,6 +66,7 @@ impl MasterDataAuditTargetType {
             Self::ProductAlias => "product_alias",
             Self::ProductPartnerLink => "product_partner_link",
             Self::PriceStrategy => "price_strategy",
+            Self::ProductScaleCode => "product_scale_code",
         }
     }
 
@@ -74,6 +79,7 @@ impl MasterDataAuditTargetType {
             "product_alias" => Self::ProductAlias,
             "product_partner_link" => Self::ProductPartnerLink,
             "price_strategy" => Self::PriceStrategy,
+            "product_scale_code" => Self::ProductScaleCode,
             _ => return None,
         })
     }
@@ -131,6 +137,13 @@ pub fn sku_audit_values(sku: &crate::Sku) -> serde_json::Map<String, Value> {
     values.clone()
 }
 
+pub fn sanitize_image_audit_value(value: Value) -> Value {
+    match value {
+        Value::String(value) => image_audit_value(Some(&value)),
+        other => other,
+    }
+}
+
 fn image_audit_value(image_url: Option<&str>) -> Value {
     match image_url.map(str::trim).filter(|value| !value.is_empty()) {
         None => Value::Null,
@@ -169,6 +182,26 @@ mod tests {
         assert_eq!(image_audit_value(Some("  ")), Value::Null);
         assert_eq!(image_audit_value(None), Value::Null);
     }
+}
+
+/// 将实体序列化为可比较字段；调用方负责剔除时间戳和脱敏大字段。
+pub fn audit_entity_values<T: Serialize>(
+    entity: &T,
+    removed_fields: &[&str],
+) -> serde_json::Map<String, Value> {
+    let mut value = serde_json::to_value(entity).expect("master data serialization cannot fail");
+    let values = value.as_object_mut().expect("master data must be object");
+    for field in removed_fields {
+        values.remove(*field);
+    }
+    for nested in ["flags", "attributes"] {
+        if let Some(Value::Object(fields)) = values.remove(nested) {
+            for (field, value) in fields {
+                values.insert(field, value);
+            }
+        }
+    }
+    values.clone()
 }
 
 pub fn changed_fields(

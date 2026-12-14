@@ -203,7 +203,12 @@ async fn simple_create_is_atomic_search_paginates_and_goods_deactivation_keeps_s
     )
     .unwrap();
     repository
-        .create_goods_with_default_sku_idempotent(&second, &second_sku, "simple-create-key-0002")
+        .create_goods_with_default_sku_idempotent(
+            &second,
+            &second_sku,
+            UserId::new(),
+            "simple-create-key-0002",
+        )
         .await
         .unwrap();
     let replay = repository
@@ -213,6 +218,7 @@ async fn simple_create_is_atomic_search_paginates_and_goods_deactivation_keeps_s
                 ..second.clone()
             },
             &second_sku,
+            UserId::new(),
             "simple-create-key-0002",
         )
         .await
@@ -476,7 +482,7 @@ async fn open_legacy_purchase_and_sales_orders_block_only_bound_sku() {
     )
     .unwrap();
     writer
-        .create_product(&product, "legacy-product-create-0001")
+        .create_product(&product, UserId::new(), "legacy-product-create-0001")
         .await
         .unwrap();
 
@@ -918,7 +924,7 @@ async fn sku_scan_distinguishes_unique_ambiguous_and_unbound_legacy_products() {
     )
     .unwrap();
     writer
-        .create_product(&product, "scan-unbound-product-create")
+        .create_product(&product, UserId::new(), "scan-unbound-product-create")
         .await
         .unwrap();
     sqlx::query(
@@ -1046,7 +1052,7 @@ async fn legacy_product_bridge_is_idempotent_conflict_safe_and_backfills_master_
     )
     .unwrap();
     SqliteMasterDataWriter::new(pool.clone())
-        .create_product(&existing_product, "bridge-existing-product-create")
+        .create_product(&existing_product, actor, "bridge-existing-product-create")
         .await
         .unwrap();
     let conflict_sku = Sku::new(
@@ -1127,7 +1133,11 @@ async fn alias_aggregation_and_barcode_binding_follow_current_sku_scope() {
     )
     .unwrap();
     SqliteMasterDataWriter::new(pool.clone())
-        .create_product(&other_product, "other-legacy-product-create")
+        .create_product(
+            &other_product,
+            parse_test_id::<UserId>(&actor),
+            "other-legacy-product-create",
+        )
         .await
         .unwrap();
     let other_legacy_sku = Sku::new(
@@ -1224,7 +1234,11 @@ async fn alias_aggregation_and_barcode_binding_follow_current_sku_scope() {
     )
     .unwrap();
     jxc_infrastructure::SqliteCatalogWriter::new(pool.clone())
-        .create_barcode(&barcode, "bridge-barcode-create-key")
+        .create_barcode(
+            &barcode,
+            parse_test_id::<UserId>(&actor),
+            "bridge-barcode-create-key",
+        )
         .await
         .unwrap();
     let stored: Option<String> =
@@ -1249,7 +1263,11 @@ async fn alias_aggregation_and_barcode_binding_follow_current_sku_scope() {
     )
     .unwrap();
     let saved = SqlitePriceStrategyWriter::new(pool.clone())
-        .create_strategy(&strategy, "bridge-price-strategy-create-key")
+        .create_strategy(
+            &strategy,
+            parse_test_id::<UserId>(&actor),
+            "bridge-price-strategy-create-key",
+        )
         .await
         .unwrap();
     assert_eq!(saved.sku_id, Some(sku.id));

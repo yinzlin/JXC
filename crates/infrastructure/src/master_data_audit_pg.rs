@@ -1,5 +1,7 @@
 use chrono::{DateTime, Utc};
 use jxc_domain::*;
+use serde::Serialize;
+use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
@@ -63,6 +65,60 @@ fn operation_for_active_change(
         (false, true) => MasterDataAuditOperation::Activate,
         _ => MasterDataAuditOperation::Update,
     }
+}
+
+pub(crate) async fn append_snapshot_audit<T: Serialize>(
+    tx: &mut PgConnection,
+    previous: Option<&T>,
+    current: Option<&T>,
+    tenant_id: TenantId,
+    actor: UserId,
+    operation: MasterDataAuditOperation,
+    target_type: MasterDataAuditTargetType,
+    target_id: Uuid,
+    idempotency_key: &str,
+    created_at: DateTime<Utc>,
+    removed_fields: &[&str],
+) -> Result<(), DomainError> {
+    let mut before = previous.map(|value| audit_entity_values(value, removed_fields));
+    let mut after = current.map(|value| audit_entity_values(value, removed_fields));
+    for values in [before.as_mut(), after.as_mut()].into_iter().flatten() {
+        if let Some(image) = values.get_mut("image_url") {
+            *image = sanitize_image_audit_value(image.clone());
+        }
+    }
+    let changes = match (&before, &after) {
+        (Some(before), Some(after)) => changed_fields(before, after),
+        (Some(before), None) => before
+            .iter()
+            .map(|(field, value)| MasterDataAuditFieldChange {
+                field: field.clone(),
+                before: value.clone(),
+                after: Value::Null,
+            })
+            .collect(),
+        (None, Some(after)) => after
+            .iter()
+            .map(|(field, value)| MasterDataAuditFieldChange {
+                field: field.clone(),
+                before: Value::Null,
+                after: value.clone(),
+            })
+            .collect(),
+        (None, None) => Vec::new(),
+    };
+    append_changes(
+        tx,
+        tenant_id,
+        actor,
+        operation,
+        target_type,
+        target_id,
+        &changes,
+        idempotency_key,
+        created_at,
+    )
+    .await
 }
 
 async fn append_changes(

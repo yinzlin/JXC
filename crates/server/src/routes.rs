@@ -68,6 +68,14 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
             "/v2/skus/{id}/deactivation-impact",
             get(sku_deactivation_impact),
         )
+        .route(
+            "/v2/skus/{id}/scale-codes",
+            get(list_sku_scale_codes).post(create_sku_scale_code),
+        )
+        .route(
+            "/v2/skus/{id}/scale-codes/{code_id}",
+            put(update_sku_scale_code).delete(delete_sku_scale_code),
+        )
         .route("/v2/units", get(list_units).post(create_unit))
         .route(
             "/v2/external-mappings",

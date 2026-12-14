@@ -14,6 +14,7 @@ const TARGET_TYPES: &[(&str, &str)] = &[
     ("product_alias", "旧商品别名"),
     ("product_partner_link", "商品往来关系"),
     ("price_strategy", "价格策略"),
+    ("product_scale_code", "电子秤 PLU"),
 ];
 
 #[component]
@@ -277,6 +278,7 @@ fn operation_label(value: &str) -> &'static str {
         "activate" => "启用",
         "merge" => "合并",
         "bind" => "绑定",
+        "delete" => "删除",
         _ => "未知操作",
     }
 }
@@ -327,6 +329,29 @@ fn field_label(value: &str) -> String {
         "barcode" => "条码",
         "is_enabled" => "启用状态",
         "unit_name" => "单位名称",
+        "sku_id" => "SKU ID",
+        "product_id" => "旧商品 ID",
+        "partner_id" => "往来单位 ID",
+        "partner_role" => "往来单位角色",
+        "product_name" => "往来单位商品名称",
+        "product_code" => "往来单位商品编码",
+        "owner_kind" => "别名归属类型",
+        "owner_id" => "别名归属 ID",
+        "alias_type" => "别名类型",
+        "sort_order" => "排序",
+        "source" => "来源",
+        "code_type" => "条码类型",
+        "code_value" => "条码值",
+        "is_primary" => "主条码",
+        "valid_from" => "生效日期",
+        "valid_to" => "失效日期",
+        "kind" => "策略类型",
+        "price" => "价格",
+        "effective_from" => "生效时间",
+        "effective_to" => "失效时间",
+        "remark" => "备注",
+        "scale_device_id" => "电子秤 ID",
+        "plu" => "PLU",
         other => return other.to_string(),
     };
     format!("{label}（{value}）")

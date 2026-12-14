@@ -44,7 +44,7 @@ impl GoodsService {
         let goods = self.new_goods(actor.tenant_id, request).await?;
         let result = self
             .goods
-            .create_goods_idempotent(&goods, idempotency_key)
+            .create_goods_idempotent(&goods, actor.user_id, idempotency_key)
             .await?;
         if let Some(json) = result.response_json {
             return serde_json::from_str(&json)
@@ -77,7 +77,7 @@ impl GoodsService {
         sku.unit_id = goods.base_unit_id;
         let result = self
             .goods
-            .create_goods_with_default_sku_idempotent(&goods, &sku, idempotency_key)
+            .create_goods_with_default_sku_idempotent(&goods, &sku, actor.user_id, idempotency_key)
             .await?;
         if let Some(json) = result.response_json {
             return serde_json::from_str(&json)
@@ -200,6 +200,31 @@ impl GoodsService {
         goods.spec_base = request.spec_base;
         goods.image_url = request.image_url;
         goods.category_id = request.category_id.map(Into::into);
+        if request.reference_purchase_price.is_some() || request.reference_sale_price.is_some() {
+            crate::require_admin(actor.role)?;
+        }
+        if let Some(price) = request.reference_purchase_price {
+            goods.reference_purchase_price = price
+                .map(|value| {
+                    if value.is_sign_negative() {
+                        return Err(DomainError::validation("参考进价不能为负数"));
+                    }
+                    Price6::from_decimal(value)
+                })
+                .transpose()
+                .map_err(AppError::from)?;
+        }
+        if let Some(price) = request.reference_sale_price {
+            goods.reference_sale_price = price
+                .map(|value| {
+                    if value.is_sign_negative() {
+                        return Err(DomainError::validation("参考售价不能为负数"));
+                    }
+                    Price6::from_decimal(value)
+                })
+                .transpose()
+                .map_err(AppError::from)?;
+        }
         goods.flags = flags_from_dto(request.flags);
         goods.active = request.active;
         let unit = self
@@ -447,7 +472,7 @@ impl GoodsService {
         sku.unit_name = unit.name;
         let result = self
             .goods
-            .create_sku_idempotent(&sku, idempotency_key)
+            .create_sku_idempotent(&sku, actor.user_id, idempotency_key)
             .await?;
         if let Some(json) = result.response_json {
             return serde_json::from_str(&json)
@@ -842,6 +867,10 @@ fn goods_dto(goods: &Goods) -> GoodsDto {
         base_unit_id: goods.base_unit_id.map(|id| id.as_uuid()),
         base_unit_name: goods.base_unit_name.clone(),
         category_id: goods.category_id.map(|id| id.as_uuid()),
+        reference_purchase_price: goods
+            .reference_purchase_price
+            .map(|value| value.to_decimal()),
+        reference_sale_price: goods.reference_sale_price.map(|value| value.to_decimal()),
         flags: GoodsFlagsDto {
             has_batch: goods.flags.has_batch,
             has_expire: goods.flags.has_expire,

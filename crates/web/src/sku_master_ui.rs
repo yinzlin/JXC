@@ -27,6 +27,7 @@ pub fn SkuMasterDialog(
     user: CurrentUser,
     on_close: EventHandler<()>,
     on_notice: EventHandler<String>,
+    on_goods_saved: EventHandler<GoodsDto>,
 ) -> Element {
     let mut tab = use_signal(|| MasterTab::Basic);
     let mut legacy = use_signal(|| None::<SkuLegacyProductDto>);
@@ -126,21 +127,14 @@ pub fn SkuMasterDialog(
                 } else {
                     match tab() {
                         MasterTab::Basic => rsx! {
-                            if let Some(item) = product() {
-                                SkuLegacyProductEditor {
-                                    item,
-                                    categories: categories(),
-                                    admin: user.is_admin(),
-                                    on_saved: move |saved| {
-                                        product.set(Some(saved));
-                                        on_notice.call("SKU 图片与参考价已保存".into());
-                                    },
-                                }
-                            } else {
-                                div { class: "empty",
-                                    p { "图片和参考价需要旧商品资料载体。" }
-                                    if can_write { button { class: "primary", onclick: ensure_product, "建立载体并维护" } }
-                                }
+                            SkuGoodsReferenceEditor {
+                                item: goods.clone(),
+                                categories: categories(),
+                                admin: user.is_admin(),
+                                on_saved: move |saved| {
+                                    on_goods_saved.call(saved);
+                                    on_notice.call("物料图片、分类与参考价已保存".into());
+                                },
                             }
                         },
                         MasterTab::Aliases => rsx! {
@@ -197,26 +191,24 @@ pub fn SkuMasterDialog(
 }
 
 #[component]
-fn SkuLegacyProductEditor(
-    item: ProductDto,
+fn SkuGoodsReferenceEditor(
+    item: GoodsDto,
     categories: Vec<CategoryDto>,
     admin: bool,
-    on_saved: EventHandler<ProductDto>,
+    on_saved: EventHandler<GoodsDto>,
 ) -> Element {
     let image_url = use_signal(|| item.image_url.clone().unwrap_or_default());
     let mut purchase_price = use_signal(|| {
-        item.attributes
-            .reference_purchase_price
+        item.reference_purchase_price
             .map(|value| value.normalize().to_string())
             .unwrap_or_default()
     });
     let mut sale_price = use_signal(|| {
-        item.attributes
-            .reference_sale_price
+        item.reference_sale_price
             .map(|value| value.normalize().to_string())
             .unwrap_or_default()
     });
-    let mut specification = use_signal(|| item.specification.clone().unwrap_or_default());
+    let mut specification = use_signal(|| item.spec_base.clone().unwrap_or_default());
     let mut category_id = use_signal(|| {
         item.category_id
             .map(|id| id.to_string())
@@ -224,12 +216,16 @@ fn SkuLegacyProductEditor(
     });
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
-    let product_id = item.id;
+    let goods_id = item.id;
 
     rsx! {
         form { class: "sku-legacy-editor",
             onsubmit: move |event| {
                 event.prevent_default();
+                if !admin {
+                    error.set(Some("仅管理员可以修改图片、分类和参考价".into()));
+                    return;
+                }
                 let purchase = match parse_price_field("参考进价", &purchase_price()) {
                     Ok(value) => value,
                     Err(message) => { error.set(Some(message)); return; }
@@ -238,21 +234,21 @@ fn SkuLegacyProductEditor(
                     Ok(value) => value,
                     Err(message) => { error.set(Some(message)); return; }
                 };
-                let mut attributes = item.attributes.clone();
-                attributes.reference_purchase_price = purchase;
-                attributes.reference_sale_price = sale;
-                let request = UpdateProductRequest {
+                let request = UpdateGoodsRequest {
                     name: item.name.clone(),
-                    specification: optional(specification()),
-                    unit: item.unit.clone(),
-                    active: item.active,
+                    spec_base: optional(specification()),
                     image_url: optional(image_url()),
+                    base_unit_id: item.base_unit_id,
+                    base_unit_name: item.base_unit_name.clone(),
                     category_id: optional_uuid(&category_id()),
-                    attributes: Some(attributes),
+                    reference_purchase_price: Some(purchase),
+                    reference_sale_price: Some(sale),
+                    flags: item.flags,
+                    active: item.active,
                 };
                 busy.set(true);
                 spawn(async move {
-                    match ApiClient::new().update_product(product_id, request).await {
+                    match ApiClient::new().update_goods(goods_id, request).await {
                         Ok(saved) => on_saved.call(saved),
                         Err(message) => error.set(Some(message)),
                     }
@@ -270,7 +266,7 @@ fn SkuLegacyProductEditor(
             if admin {
                 div { class: "form-actions", button { class: "primary", disabled: busy(), if busy() { "保存中…" } else { "保存图片与参考价" } } }
             } else {
-                p { class: "muted", "图片、规格、分类和参考价仅管理员可修改；当前为只读查看。" }
+                p { class: "muted", "图片、规格、分类和参考价保存到当前物料；仅管理员可修改参考价，其他字段按物料写权限控制。当前表单为只读。" }
             }
         }
     }

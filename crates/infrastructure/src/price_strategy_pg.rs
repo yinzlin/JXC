@@ -10,12 +10,14 @@ use uuid::Uuid;
 
 use jxc_application::{AppError, PriceStrategyWritePort};
 use jxc_domain::{
-    DomainError, Page, Pagination, PartnerId, PartnerRole, PriceStrategy, PriceStrategyId,
-    PriceStrategyKind, PriceStrategyRepository, ProductId, SkuId, TenantId,
+    DomainError, MasterDataAuditOperation, MasterDataAuditTargetType, Page, Pagination, PartnerId,
+    PartnerRole, PriceStrategy, PriceStrategyId, PriceStrategyKind, PriceStrategyRepository,
+    ProductId, SkuId, TenantId, UserId,
 };
 
 use crate::{
     error::{InfraError, database_to_domain},
+    master_data_audit_pg::append_snapshot_audit,
     write::reserve_idempotency,
 };
 
@@ -275,6 +277,7 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
     async fn create_strategy(
         &self,
         strategy: &PriceStrategy,
+        actor: UserId,
         key: &str,
     ) -> Result<PriceStrategy, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -319,6 +322,20 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
         let saved = load_strategy(&mut *tx, strategy.tenant_id, strategy.id)
             .await?
             .ok_or_else(|| AppError::conflict("价格策略写入后无法读取"))?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(&saved),
+            strategy.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::PriceStrategy,
+            strategy.id.as_uuid(),
+            key,
+            strategy.created_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(saved)
     }
@@ -326,6 +343,7 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
     async fn update_strategy(
         &self,
         strategy: &PriceStrategy,
+        actor: UserId,
         key: &str,
     ) -> Result<PriceStrategy, AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -345,6 +363,9 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(saved);
         }
+        let previous = load_strategy(&mut *tx, strategy.tenant_id, strategy.id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("价格策略不存在"))?;
         let result = sqlx::query(
             "UPDATE price_strategies SET price=$1, effective_from=$2, effective_to=$3, remark=$4, active=$5, updated_at=$6 WHERE tenant_id=$7 AND id=$8",
         )
@@ -362,14 +383,39 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
         if result.rows_affected() == 0 {
             return Err(DomainError::not_found("价格策略不存在").into());
         }
+        let saved = load_strategy(&mut *tx, strategy.tenant_id, strategy.id)
+            .await?
+            .ok_or_else(|| AppError::conflict("价格策略更新后无法读取"))?;
+        let operation = if previous.active && !saved.active {
+            MasterDataAuditOperation::Deactivate
+        } else if !previous.active && saved.active {
+            MasterDataAuditOperation::Activate
+        } else {
+            MasterDataAuditOperation::Update
+        };
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            Some(&saved),
+            strategy.tenant_id,
+            actor,
+            operation,
+            MasterDataAuditTargetType::PriceStrategy,
+            strategy.id.as_uuid(),
+            key,
+            strategy.updated_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
-        Ok(strategy.clone())
+        Ok(saved)
     }
 
     async fn delete_strategy(
         &self,
         tenant_id: TenantId,
         id: PriceStrategyId,
+        actor: UserId,
         key: &str,
     ) -> Result<(), AppError> {
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
@@ -386,6 +432,9 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(());
         }
+        let previous = load_strategy(&mut *tx, tenant_id, id)
+            .await?
+            .ok_or_else(|| DomainError::not_found("价格策略不存在"))?;
         let result = sqlx::query("DELETE FROM price_strategies WHERE tenant_id=$1 AND id=$2")
             .bind(tenant_id.as_uuid())
             .bind(id.as_uuid())
@@ -395,6 +444,20 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
         if result.rows_affected() == 0 {
             return Err(DomainError::not_found("价格策略不存在").into());
         }
+        append_snapshot_audit(
+            &mut tx,
+            Some(&previous),
+            None,
+            tenant_id,
+            actor,
+            MasterDataAuditOperation::Delete,
+            MasterDataAuditTargetType::PriceStrategy,
+            id.as_uuid(),
+            key,
+            Utc::now(),
+            &["created_at", "updated_at"],
+        )
+        .await?;
         tx.commit().await.map_err(InfraError::from)?;
         Ok(())
     }

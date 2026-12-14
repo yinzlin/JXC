@@ -24,6 +24,7 @@ pub trait GoodsRepository: Send + Sync {
     async fn create_goods_idempotent(
         &self,
         goods: &Goods,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<Goods>, crate::DomainError>;
     async fn update_goods(&self, goods: &Goods) -> Result<(), crate::DomainError>;
@@ -61,6 +62,7 @@ pub trait GoodsRepository: Send + Sync {
         &self,
         goods: &Goods,
         sku: &Sku,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<(Goods, Sku)>, crate::DomainError>;
     async fn deactivation_impact(
@@ -92,6 +94,7 @@ pub trait GoodsRepository: Send + Sync {
     async fn create_sku_idempotent(
         &self,
         sku: &Sku,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<Sku>, crate::DomainError>;
     async fn update_sku(&self, sku: &Sku) -> Result<(), crate::DomainError>;

@@ -28,7 +28,7 @@ impl MasterDataAuditService {
             .map(|value| {
                 MasterDataAuditTargetType::parse(value).ok_or_else(|| {
                     AppError::validation(
-                        "target_type 必须是 goods、sku、product、product_barcode、product_alias、product_partner_link 或 price_strategy",
+                        "target_type 必须是 goods、sku、product、product_barcode、product_alias、product_partner_link、price_strategy 或 product_scale_code",
                     )
                 })
             })

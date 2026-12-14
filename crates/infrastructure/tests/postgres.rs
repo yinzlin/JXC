@@ -8,17 +8,18 @@ use jxc_application::MasterDataWritePort;
 use jxc_application::{
     ActorContext, CatalogService, DefaultDocumentNumberGenerator, DefaultPriceStrategy,
     DocumentNumberGenerator, InventoryService, MasterDataService, PriceStrategy,
-    PriceStrategyWritePort, ProductPartnerLinkWritePort, PurchaseService, SalesService,
-    ScaleWritePort,
+    PriceStrategyWritePort, ProductBarcodeWritePort, ProductPartnerLinkWritePort, PurchaseService,
+    SalesService, ScaleWritePort,
 };
 use jxc_contracts::*;
 use jxc_domain::PriceStrategy as PriceStrategyEntity;
 use jxc_domain::{
-    CatalogRepository, DeactivationTarget, DomainError, Goods, GoodsFlags, GoodsId,
+    BarcodeType, CatalogRepository, DeactivationTarget, DomainError, Goods, GoodsFlags, GoodsId,
     GoodsRepository, MasterDataAuditOperation, MasterDataAuditTargetType, NameOwnerKind, Page,
     Pagination, PartnerKind, PartnerRole, Price6, PriceStrategyKind, PriceStrategyRepository,
-    Product, ProductId, ProductPartnerLink, ProductScaleCode, Qty4, Rate6, Role, ScaleRepository,
-    Sku, TenantId, UnitId, UserId, WarehouseId,
+    Product, ProductBarcode, ProductId, ProductPartnerLink, ProductScaleCode, Qty4, Rate6, Role,
+    ScaleDevice, ScaleRepository, ScaleRule, ScaleValueKind, Sku, TenantId, UnitId, UserId,
+    WarehouseId,
 };
 use jxc_infrastructure::repositories::catalog::PgCatalogRepository;
 use jxc_infrastructure::{
@@ -345,7 +346,12 @@ async fn goods_simple_create_idempotent_search_and_deactivation_match_sqlite() {
     )
     .unwrap();
     let saved = repo
-        .create_goods_with_default_sku_idempotent(&goods, &sku, "pg-simple-create-key-0001")
+        .create_goods_with_default_sku_idempotent(
+            &goods,
+            &sku,
+            UserId::new(),
+            "pg-simple-create-key-0001",
+        )
         .await
         .unwrap();
     let saved_goods = saved.value.0;
@@ -358,6 +364,7 @@ async fn goods_simple_create_idempotent_search_and_deactivation_match_sqlite() {
                 ..goods.clone()
             },
             &sku,
+            UserId::new(),
             "pg-simple-create-key-0001",
         )
         .await
@@ -565,6 +572,187 @@ async fn master_data_audit_persists_jsonb_diffs_and_rejects_mutation() {
 
 #[tokio::test]
 #[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn legacy_batch_and_scale_audits_share_idempotency_key_across_targets() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let actor = UserId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 统一旧主数据审计')")
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES ($1,$2,'audit-legacy-admin','unused','PG 旧资料审计','admin',TRUE)",
+    )
+    .bind(actor.as_uuid())
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let product = Product::new(
+        tenant,
+        "PG-AUDIT-LEGACY".into(),
+        "PG 审计旧商品".into(),
+        None,
+        "件".into(),
+    )
+    .unwrap();
+    PgMasterDataWriter::new(pool.clone())
+        .create_product(&product, actor, "pg-audit-product-create-0001")
+        .await
+        .unwrap();
+
+    let mut first = ProductBarcode::new(
+        tenant,
+        product.id,
+        BarcodeType::Supplier,
+        "PG-PRIMARY-OLD".into(),
+    )
+    .unwrap();
+    first
+        .update(BarcodeType::Supplier, first.code_value.clone(), true, true)
+        .unwrap();
+    let catalog = PgCatalogWriter::new(pool.clone());
+    catalog
+        .create_barcode(&first, actor, "pg-audit-primary-create-0001")
+        .await
+        .unwrap();
+    let mut imported = ProductBarcode::new(
+        tenant,
+        product.id,
+        BarcodeType::Supplier,
+        "PG-PRIMARY-IMPORT".into(),
+    )
+    .unwrap();
+    imported
+        .update(
+            BarcodeType::Supplier,
+            imported.code_value.clone(),
+            true,
+            true,
+        )
+        .unwrap();
+    assert!(
+        catalog
+            .import_barcodes(
+                tenant,
+                std::slice::from_ref(&imported),
+                actor,
+                "pg-audit-primary-import-0001",
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !catalog
+            .import_barcodes(
+                tenant,
+                std::slice::from_ref(&imported),
+                actor,
+                "pg-audit-primary-import-0001",
+            )
+            .await
+            .unwrap()
+    );
+    let first_change: serde_json::Value = sqlx::query_scalar(
+        "SELECT diff_content FROM master_data_audit_log \
+         WHERE tenant_id=$1 AND target_type='product_barcode' AND target_id=$2 \
+           AND idempotency_key='pg-audit-primary-import-0001' AND operate_type='update'",
+    )
+    .bind(tenant.as_uuid())
+    .bind(first.id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        first_change["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["field"] == "is_primary")
+    );
+    let batch_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM master_data_audit_log \
+         WHERE tenant_id=$1 AND idempotency_key='pg-audit-primary-import-0001'",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(batch_rows, 2, "同键可记录多个目标，重放不新增");
+
+    let device = ScaleDevice::new(
+        tenant,
+        None,
+        "PG-AUDIT-SCALE".into(),
+        "PG 审计秤".into(),
+        ScaleRule {
+            prefix: "22".into(),
+            plu_length: 5,
+            value_kind: ScaleValueKind::Weight,
+            value_digits: 5,
+            value_decimal_places: 3,
+            check_digit: false,
+        },
+    )
+    .unwrap();
+    let scale = PgScaleStore::new(pool.clone());
+    scale
+        .create_device(&device, "pg-audit-scale-device-0001")
+        .await
+        .unwrap();
+    let code = ProductScaleCode::new(tenant, device.id, product.id, "00042".into()).unwrap();
+    scale
+        .create_product_scale_code(&code, actor, "pg-audit-plu-create-0001")
+        .await
+        .unwrap();
+    scale
+        .delete_product_scale_code(tenant, code.id, actor, "pg-audit-plu-delete-0001")
+        .await
+        .unwrap();
+    let operations: Vec<String> = sqlx::query_scalar(
+        "SELECT operate_type FROM master_data_audit_log \
+         WHERE tenant_id=$1 AND target_type='product_scale_code' AND target_id=$2 \
+         ORDER BY created_at,id",
+    )
+    .bind(tenant.as_uuid())
+    .bind(code.id.as_uuid())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operations, vec!["create", "delete"]);
+    let deletion: serde_json::Value = sqlx::query_scalar(
+        "SELECT diff_content FROM master_data_audit_log \
+         WHERE tenant_id=$1 AND target_type='product_scale_code' AND target_id=$2 \
+           AND operate_type='delete'",
+    )
+    .bind(tenant.as_uuid())
+    .bind(code.id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let changes = deletion["changes"].as_array().unwrap();
+    assert!(!changes.is_empty());
+    assert!(changes.iter().all(|change| change["after"].is_null()));
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
 async fn goods_merge_and_scan_match_sqlite_transaction_semantics() {
     let pool = PgPool::connect(&database_url()).await.unwrap();
     sqlx::query("DROP SCHEMA public CASCADE")
@@ -722,7 +910,7 @@ async fn alias_and_barcode_links_backfill_and_enforce_tenant_fk() {
     )
     .unwrap();
     PgMasterDataWriter::new(pool.clone())
-        .create_product(&product_entity, "pg-product-for-alias-links")
+        .create_product(&product_entity, UserId::new(), "pg-product-for-alias-links")
         .await
         .unwrap();
     let product = product_entity.id;
@@ -1011,7 +1199,7 @@ async fn partner_scale_price_links_backfill_and_enforce_tenant_fk() {
     )
     .unwrap();
     PgMasterDataWriter::new(pool.clone())
-        .create_product(&product_entity, "pg-product-for-three-links")
+        .create_product(&product_entity, UserId::new(), "pg-product-for-three-links")
         .await
         .unwrap();
     let product = product_entity.id;
@@ -1154,7 +1342,7 @@ async fn partner_scale_price_links_backfill_and_enforce_tenant_fk() {
     )
     .unwrap();
     let saved_link = PgCatalogWriter::new(pool.clone())
-        .create(&new_link, "pg-partner-link-after-binding")
+        .create(&new_link, UserId::new(), "pg-partner-link-after-binding")
         .await
         .unwrap();
     assert_eq!(saved_link.goods_id, Some(goods.id));
@@ -1170,7 +1358,7 @@ async fn partner_scale_price_links_backfill_and_enforce_tenant_fk() {
         ProductScaleCode::new(tenant, second_device_id.into(), product, "40002".into()).unwrap();
     let scale = PgScaleStore::new(pool.clone());
     let saved_code = scale
-        .create_product_scale_code(&new_code, "pg-scale-code-after-binding")
+        .create_product_scale_code(&new_code, UserId::new(), "pg-scale-code-after-binding")
         .await
         .unwrap();
     assert_eq!(saved_code.sku_id, Some(sku.id));
@@ -1194,7 +1382,11 @@ async fn partner_scale_price_links_backfill_and_enforce_tenant_fk() {
     )
     .unwrap();
     let saved_strategy = PgPriceStrategyWriter::new(pool.clone())
-        .create_strategy(&new_strategy, "pg-price-strategy-after-binding")
+        .create_strategy(
+            &new_strategy,
+            UserId::new(),
+            "pg-price-strategy-after-binding",
+        )
         .await
         .unwrap();
     assert_eq!(saved_strategy.sku_id, Some(sku.id));
@@ -1306,7 +1498,7 @@ async fn default_product_sku_is_idempotent_and_backfills_goods_image() {
     )
     .unwrap();
     PgMasterDataWriter::new(pool.clone())
-        .create_product(&product, "pg-product-for-default-sku")
+        .create_product(&product, UserId::new(), "pg-product-for-default-sku")
         .await
         .unwrap();
     sqlx::query(

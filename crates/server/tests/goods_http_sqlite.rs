@@ -11,7 +11,7 @@ use std::{
 
 use jxc_contracts::{
     ApiResponse, GoodsDto, GoodsWithDefaultSkuDto, LoginRequest, LoginResponse,
-    MasterDataAuditLogDto, Page, SkuDto, SkuLegacyProductDto,
+    MasterDataAuditLogDto, Page, ProductScaleCodeDto, ScaleDeviceDto, SkuDto, SkuLegacyProductDto,
 };
 use reqwest::{
     Method, StatusCode,
@@ -608,6 +608,195 @@ fn goods_and_sku_http_workflow_idempotency_search_permissions_and_deactivation()
 }
 
 #[test]
+fn sku_scale_code_http_creates_legacy_binding_and_audits_plu() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let created = create_simple(
+        &server,
+        &admin,
+        "HTTP-SCALE-SKU",
+        "http-scale-sku-create-0001",
+    );
+
+    let device: ScaleDeviceDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/scale-devices",
+        "http-scale-device-create-0001",
+        json!({
+            "code": "HTTP-SCALE-1",
+            "name": "HTTP 审计秤",
+            "barcode_prefix": "22",
+            "plu_length": 5,
+            "value_kind": "weight",
+            "value_digits": 5,
+            "value_decimal_places": 3,
+            "check_digit": false
+        }),
+    );
+    let path = format!("/api/v2/skus/{}/scale-codes", created.sku.id);
+    let mut code: ProductScaleCodeDto = server.write(
+        &admin,
+        Method::POST,
+        &path,
+        "http-sku-plu-create-0001",
+        json!({"scale_device_id": device.id, "plu": "42"}),
+    );
+    assert_eq!(code.plu, "00042");
+    assert_eq!(code.sku_id, Some(created.sku.id));
+    assert_eq!(code.sku_code.as_deref(), Some("HTTP-SCALE-SKU-DEFAULT"));
+    assert_eq!(code.goods_name.as_deref(), Some("HTTP-SCALE-SKU 物料"));
+
+    let legacy: SkuLegacyProductDto = decode(server.get(
+        &admin,
+        &format!("/api/v2/skus/{}/legacy-product", created.sku.id),
+    ));
+    assert!(legacy.bound, "first PLU save must explicitly create bridge");
+
+    let list: Vec<ProductScaleCodeDto> = decode(server.get(&admin, &path));
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, code.id);
+
+    code = server.write(
+        &admin,
+        Method::PUT,
+        &format!("{path}/{}", code.id),
+        "http-sku-plu-update-0001",
+        json!({"plu": "43", "active": false}),
+    );
+    assert_eq!(code.plu, "00043");
+    assert!(!code.active);
+    server.write::<serde_json::Value>(
+        &admin,
+        Method::DELETE,
+        &format!("{path}/{}", code.id),
+        "http-sku-plu-delete-0001",
+        json!({}),
+    );
+    let after_delete: Vec<ProductScaleCodeDto> = decode(server.get(&admin, &path));
+    assert!(after_delete.is_empty());
+
+    let page: Page<MasterDataAuditLogDto> = decode(server.get(
+        &admin,
+        &format!(
+            "/api/v2/master-data-audits?target_type=product_scale_code&target_id={}&limit=20&offset=0",
+            code.id
+        ),
+    ));
+    assert_eq!(page.total, 3, "create, update/deactivate, delete");
+    assert!(page.items.iter().any(|log| log.operate_type == "create"));
+    assert!(
+        page.items
+            .iter()
+            .any(|log| log.operate_type == "deactivate")
+    );
+    assert!(page.items.iter().any(|log| log.operate_type == "delete"));
+    assert_eq!(
+        page.items[0].operator_user_id,
+        Some(login.user.id),
+        "audit must use authenticated actor"
+    );
+}
+
+#[test]
+fn goods_reference_prices_save_to_new_model_and_require_admin() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let created = create_simple(
+        &server,
+        &admin,
+        "HTTP-REF-PRICE",
+        "http-ref-price-create-0001",
+    );
+    let request = json!({
+        "name": created.goods.name,
+        "spec_base": created.goods.spec_base,
+        "base_unit_id": created.goods.base_unit_id,
+        "base_unit_name": created.goods.base_unit_name,
+        "category_id": created.goods.category_id,
+        "reference_purchase_price": "12.340000",
+        "reference_sale_price": "15.670000",
+        "flags": created.goods.flags,
+        "active": true
+    });
+    let updated: GoodsDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/v2/goods/{}", created.goods.id),
+        "http-ref-price-update-0001",
+        request.clone(),
+    );
+    assert_eq!(
+        updated.reference_purchase_price.unwrap().to_string(),
+        "12.340000"
+    );
+    assert_eq!(
+        updated.reference_sale_price.unwrap().to_string(),
+        "15.670000"
+    );
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    runtime.block_on(async {
+        let password_hash: String =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+             VALUES (?1,?2,'ref-sales',?3,'参考价销售员','sales',1)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(login.user.tenant_id.to_string())
+        .bind(password_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    });
+    let sales = server.client();
+    server.login(&sales, "ref-sales");
+    let response = server.write_response(
+        &sales,
+        Method::PUT,
+        &format!("/api/v2/goods/{}", created.goods.id),
+        "http-ref-price-sales-0001",
+        request,
+    );
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let audit: Page<MasterDataAuditLogDto> = decode(server.get(
+        &admin,
+        &format!(
+            "/api/v2/master-data-audits?target_type=goods&target_id={}&limit=20&offset=0",
+            created.goods.id
+        ),
+    ));
+    let price_log = audit
+        .items
+        .iter()
+        .find(|log| {
+            log.changes
+                .iter()
+                .any(|change| change.field == "reference_purchase_price")
+        })
+        .unwrap();
+    let change = price_log
+        .changes
+        .iter()
+        .find(|change| change.field == "reference_purchase_price")
+        .unwrap();
+    assert_eq!(change.after, json!("12.340000"));
+}
+
+#[test]
 fn master_data_audit_http_requires_admin_and_returns_field_diffs() {
     let server = TestServer::start();
     let admin = server.client();
@@ -647,9 +836,13 @@ fn master_data_audit_http_requires_admin_and_returns_field_diffs() {
         created.goods.id, login.user.id
     );
     let page: Page<MasterDataAuditLogDto> = decode(server.get(&admin, &path));
-    assert_eq!(page.total, 1);
-    assert_eq!(page.items.len(), 1);
-    let log = &page.items[0];
+    assert_eq!(page.total, 2, "create and update");
+    assert_eq!(page.items.len(), 2);
+    let log = page
+        .items
+        .iter()
+        .find(|item| item.operate_type == "update")
+        .unwrap();
     assert_eq!(log.operate_type, "update");
     assert_eq!(log.target_type, "goods");
     assert_eq!(log.target_code.as_deref(), Some("HTTP-AUDIT-1"));

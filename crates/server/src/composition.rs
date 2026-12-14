@@ -471,6 +471,7 @@ async fn assemble_state(
             repositories.scale,
             writers.scale,
             repositories.products.clone(),
+            repositories.goods.clone(),
             repositories.warehouses.clone(),
             repositories.catalog.clone(),
         )),

@@ -175,6 +175,7 @@ pub trait MasterDataWritePort: Send + Sync {
     async fn create_product(
         &self,
         product: &Product,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<Product, AppError>;
     async fn update_product(
@@ -252,12 +253,23 @@ pub trait ProductUnitWritePort: Send + Sync {
 
 #[async_trait]
 pub trait NamingWritePort: Send + Sync {
-    async fn create_alias(&self, alias: &Alias, idempotency_key: &str) -> Result<Alias, AppError>;
-    async fn update_alias(&self, alias: &Alias, idempotency_key: &str) -> Result<Alias, AppError>;
+    async fn create_alias(
+        &self,
+        alias: &Alias,
+        actor: UserId,
+        idempotency_key: &str,
+    ) -> Result<Alias, AppError>;
+    async fn update_alias(
+        &self,
+        alias: &Alias,
+        actor: UserId,
+        idempotency_key: &str,
+    ) -> Result<Alias, AppError>;
     async fn delete_alias(
         &self,
         tenant_id: TenantId,
         id: AliasId,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<(), AppError>;
     async fn set_display_alias(
@@ -275,23 +287,27 @@ pub trait ProductBarcodeWritePort: Send + Sync {
     async fn create_barcode(
         &self,
         barcode: &ProductBarcode,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<ProductBarcode, AppError>;
     async fn update_barcode(
         &self,
         barcode: &ProductBarcode,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<ProductBarcode, AppError>;
     async fn delete_barcode(
         &self,
         tenant_id: TenantId,
         barcode_id: jxc_domain::ProductBarcodeId,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<(), AppError>;
     async fn import_barcodes(
         &self,
         tenant_id: TenantId,
         barcodes: &[ProductBarcode],
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<bool, AppError>;
 }
@@ -317,17 +333,20 @@ pub trait ScaleWritePort: Send + Sync {
     async fn create_product_scale_code(
         &self,
         code: &ProductScaleCode,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<ProductScaleCode, AppError>;
     async fn update_product_scale_code(
         &self,
         code: &ProductScaleCode,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<ProductScaleCode, AppError>;
     async fn delete_product_scale_code(
         &self,
         tenant_id: TenantId,
         code_id: jxc_domain::ProductScaleCodeId,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<(), AppError>;
 }
@@ -337,17 +356,20 @@ pub trait ProductPartnerLinkWritePort: Send + Sync {
     async fn create(
         &self,
         link: &ProductPartnerLink,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<ProductPartnerLink, AppError>;
     async fn update(
         &self,
         link: &ProductPartnerLink,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<ProductPartnerLink, AppError>;
     async fn delete(
         &self,
         tenant_id: TenantId,
         id: ProductPartnerLinkId,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<(), AppError>;
 }
@@ -367,17 +389,20 @@ pub trait PriceStrategyWritePort: Send + Sync {
     async fn create_strategy(
         &self,
         strategy: &jxc_domain::PriceStrategy,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<jxc_domain::PriceStrategy, AppError>;
     async fn update_strategy(
         &self,
         strategy: &jxc_domain::PriceStrategy,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<jxc_domain::PriceStrategy, AppError>;
     async fn delete_strategy(
         &self,
         tenant_id: TenantId,
         id: jxc_domain::PriceStrategyId,
+        actor: UserId,
         idempotency_key: &str,
     ) -> Result<(), AppError>;
 }
