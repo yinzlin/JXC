@@ -20,7 +20,7 @@ use crate::{
     opening_ui::OpeningPage,
     orders::OrdersPage,
     price_strategy_ui::PriceStrategyPage,
-    product_links_ui::ProductLinksPage,
+    product_links_ui::{ProductLinksPage, ScalePluPage},
     stock_bills_ui::StockBillsPage,
 };
 
@@ -459,6 +459,9 @@ pub fn AppShell(
                         },
                         Page::ProductLinks => rsx! {
                             ProductLinksPage { key: "{page:?}", user: user.clone(), on_notice }
+                        },
+                        Page::ScalePlu => rsx! {
+                            ScalePluPage { key: "{page:?}", user: user.clone(), on_notice }
                         },
                         Page::PriceStrategies => rsx! {
                             PriceStrategyPage { key: "{page:?}", user: user.clone(), on_notice }
@@ -958,13 +961,21 @@ fn navigation_groups(user: &CurrentUser) -> Vec<NavGroup> {
                 label: "商品关联",
                 icon: "⇄",
             },
-            NavItem {
-                group_id: "master-data",
-                page: Page::PriceStrategies,
-                label: "价格策略",
-                icon: "¥",
-            },
         ];
+        if user.is_admin() {
+            items.push(NavItem {
+                group_id: "master-data",
+                page: Page::ScalePlu,
+                label: "电子秤与 PLU",
+                icon: "⚖",
+            });
+        }
+        items.push(NavItem {
+            group_id: "master-data",
+            page: Page::PriceStrategies,
+            label: "价格策略",
+            icon: "¥",
+        });
         if user.is_admin() {
             items.push(NavItem {
                 group_id: "master-data",
@@ -1191,6 +1202,7 @@ mod tests {
                 Page::Warehouses,
                 Page::Partners,
                 Page::ProductLinks,
+                Page::ScalePlu,
                 Page::PriceStrategies,
                 Page::MasterDataAudits,
                 Page::Opening,
@@ -1206,6 +1218,10 @@ mod tests {
             .map(|item| item.page)
             .collect();
         assert!(!sales_pages.contains(&Page::MasterDataAudits));
+        assert!(
+            !sales_pages.contains(&Page::ScalePlu),
+            "电子秤设备和 PLU 入口仅管理员可见，与后端 403 保持一致"
+        );
     }
 }
 

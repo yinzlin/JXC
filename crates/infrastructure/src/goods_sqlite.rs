@@ -1068,7 +1068,7 @@ impl GoodsRepository for SqliteGoodsRepository {
         &self,
         tenant_id: TenantId,
         product_ids: &[ProductId],
-    ) -> Result<Vec<(ProductId, Option<String>)>, DomainError> {
+    ) -> Result<Vec<(ProductId, Option<String>, Option<CategoryId>)>, DomainError> {
         if product_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1077,7 +1077,7 @@ impl GoodsRepository for SqliteGoodsRepository {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT b.product_id,g.spec_base FROM product_sku_bindings b \
+            "SELECT b.product_id,g.spec_base,g.category_id FROM product_sku_bindings b \
              JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
              JOIN goods g ON g.tenant_id=s.tenant_id AND g.id=s.goods_id \
              WHERE b.tenant_id=?1 AND b.product_id IN ({placeholders})"
@@ -1093,6 +1093,11 @@ impl GoodsRepository for SqliteGoodsRepository {
                 Ok((
                     parse_id(&support::text(row, "product_id")?)?,
                     support::optional_text(row, "spec_base")?,
+                    support::optional_text(row, "category_id")?
+                        .as_deref()
+                        .map(parse_id::<Uuid>)
+                        .transpose()?
+                        .map(CategoryId::from),
                 ))
             })
             .collect()

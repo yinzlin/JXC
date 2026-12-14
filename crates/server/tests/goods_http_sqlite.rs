@@ -910,6 +910,155 @@ fn legacy_product_update_explicitly_syncs_bound_goods_and_uses_sku_plu_scope() {
 }
 
 #[test]
+fn legacy_product_category_filter_uses_bound_goods_and_descendants() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let old_category: jxc_contracts::CategoryDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/product-categories",
+        "http-category-old",
+        json!({"kind":"product","code":"OLD-CAT","name":"旧商品分类"}),
+    );
+    let goods_category: jxc_contracts::CategoryDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/product-categories",
+        "http-category-goods-parent",
+        json!({"kind":"product","code":"GOODS-PARENT","name":"物料父分类"}),
+    );
+    let child_category: jxc_contracts::CategoryDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/product-categories",
+        "http-category-goods-child",
+        json!({
+            "kind":"product","parent_id":goods_category.id,
+            "code":"GOODS-CHILD","name":"物料子分类"
+        }),
+    );
+
+    let create_product = |code: &str, category_id: Uuid, key: &str| {
+        let product: jxc_contracts::ProductDto = server.write(
+            &admin,
+            Method::POST,
+            "/api/products",
+            key,
+            json!({
+                "sku": code, "name": code, "specification": "旧规格",
+                "unit": "件", "category_id": category_id
+            }),
+        );
+        product
+    };
+    let bound = create_product("HTTP-CAT-BOUND", old_category.id, "http-cat-bound-product");
+    let unbound = create_product(
+        "HTTP-CAT-UNBOUND",
+        old_category.id,
+        "http-cat-unbound-product",
+    );
+    let cleared = create_product(
+        "HTTP-CAT-CLEARED",
+        old_category.id,
+        "http-cat-cleared-product",
+    );
+    for (product, key) in [
+        (&bound, "http-cat-bound-ensure"),
+        (&cleared, "http-cat-cleared-ensure"),
+    ] {
+        let binding: jxc_contracts::ProductSkuBindingDto = server.write(
+            &admin,
+            Method::POST,
+            "/api/v2/product-sku-bindings/ensure-default",
+            key,
+            json!({"product_id": product.id}),
+        );
+        let sku: SkuDto = decode(server.get(&admin, &format!("/api/v2/skus/{}", binding.sku_id)));
+        let goods: GoodsDto =
+            decode(server.get(&admin, &format!("/api/v2/goods/{}", sku.goods_id)));
+        let category_id = if product.id == bound.id {
+            Some(child_category.id)
+        } else {
+            None
+        };
+        let _: GoodsDto = server.write(
+            &admin,
+            Method::PUT,
+            &format!("/api/v2/goods/{}", goods.id),
+            &format!("{key}-category"),
+            json!({
+                "name": goods.name, "spec_base": goods.spec_base,
+                "image_url": goods.image_url, "base_unit_id": goods.base_unit_id,
+                "base_unit_name": goods.base_unit_name, "category_id": category_id,
+                "reference_purchase_price": goods.reference_purchase_price,
+                "reference_sale_price": goods.reference_sale_price,
+                "flags": goods.flags, "active": goods.active
+            }),
+        );
+    }
+
+    let old_filter: Page<jxc_contracts::ProductDto> = decode(server.get(
+        &admin,
+        &format!(
+            "/api/products?category_id={}&include_descendants=false&limit=20&offset=0",
+            old_category.id
+        ),
+    ));
+    assert_eq!(old_filter.total, 1, "只有未绑定商品仍按旧分类筛选");
+    assert_eq!(old_filter.items[0].id, unbound.id);
+
+    let child_filter: Page<jxc_contracts::ProductDto> = decode(server.get(
+        &admin,
+        &format!(
+            "/api/products?category_id={}&include_descendants=false&limit=20&offset=0",
+            child_category.id
+        ),
+    ));
+    assert_eq!(child_filter.total, 1);
+    assert_eq!(child_filter.items[0].id, bound.id);
+    assert_eq!(child_filter.items[0].category_id, Some(child_category.id));
+
+    let parent_filter: Page<jxc_contracts::ProductDto> = decode(server.get(
+        &admin,
+        &format!(
+            "/api/products?category_id={}&include_descendants=true&limit=20&offset=0",
+            goods_category.id
+        ),
+    ));
+    assert_eq!(parent_filter.total, 1);
+    assert_eq!(parent_filter.items[0].id, bound.id);
+
+    let cleared_filter: Page<jxc_contracts::ProductDto> = decode(server.get(
+        &admin,
+        &format!(
+            "/api/products?category_id={}&include_descendants=false&limit=20&offset=0",
+            old_category.id
+        ),
+    ));
+    assert!(
+        cleared_filter
+            .items
+            .iter()
+            .all(|item| item.id != cleared.id),
+        "已绑定但 goods.category_id=NULL 时不得回退旧分类"
+    );
+
+    let delete_response = server.write_response(
+        &admin,
+        Method::DELETE,
+        &format!("/api/product-categories/{}", child_category.id),
+        "http-cat-delete-goods-reference",
+        json!({}),
+    );
+    assert_eq!(
+        delete_response.status(),
+        StatusCode::BAD_REQUEST,
+        "物料仍引用分类时应返回业务校验错误"
+    );
+}
+
+#[test]
 fn goods_reference_prices_save_to_new_model_and_require_admin() {
     let server = TestServer::start();
     let admin = server.client();

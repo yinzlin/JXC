@@ -310,6 +310,7 @@ impl MasterDataService {
                 .find_goods_specs_for_products(actor.tenant_id, &product_ids)
                 .await?
                 .into_iter()
+                .map(|(product_id, spec, category_id)| (product_id, (spec, category_id)))
                 .collect::<HashMap<_, _>>()
         } else {
             HashMap::new()
@@ -317,10 +318,11 @@ impl MasterDataService {
         let mut items = Vec::with_capacity(page.items.len());
         for product in page.items {
             // contains_key 表示存在绑定；绑定物料的 spec_base 为 NULL 时也必须覆盖旧商品规格。
-            let shared_spec = shared_specs.get(&product.id).cloned();
+            let shared = shared_specs.get(&product.id).cloned();
             let mut dto = self.product_response(product).await?;
-            if let Some(shared_spec) = shared_spec {
+            if let Some((shared_spec, shared_category)) = shared {
                 dto.specification = shared_spec;
+                dto.category_id = shared_category.map(|id| id.as_uuid());
             }
             // 列表不返回图片：本地图片以 data URL 存储时体积较大，只在商品详情中按需返回。
             dto.image_url = None;

@@ -6,15 +6,8 @@ use uuid::Uuid;
 
 use crate::{api::ApiClient, catalog_ui::ConfirmDialog};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LinkTab {
-    SkuBindings,
-    ScalePlu,
-}
-
 #[component]
 pub fn ProductLinksPage(user: CurrentUser, on_notice: EventHandler<String>) -> Element {
-    let mut tab = use_signal(|| LinkTab::SkuBindings);
     let can_bind =
         user.can_manage_purchase() || user.can_manage_sales() || user.can_manage_inventory();
     rsx! {
@@ -22,20 +15,29 @@ pub fn ProductLinksPage(user: CurrentUser, on_notice: EventHandler<String>) -> E
             div { class: "panel-header",
                 div {
                     h3 { "商品关联" }
-                    span { class: "muted", "维护旧商品与物料/SKU 的对应关系，以及电子秤 PLU；历史单据仍保留原商品快照" }
+                    span { class: "muted", "维护旧商品与物料/SKU 的对应关系；历史单据仍保留原商品快照。电子秤设备与 PLU 已移至“电子秤与 PLU”独立页面。" }
                 }
             }
-            div { class: "tabs",
-                button { class: if tab() == LinkTab::SkuBindings { "active" } else { "" }, onclick: move |_| tab.set(LinkTab::SkuBindings), "商品—SKU 绑定" }
-                button { class: if tab() == LinkTab::ScalePlu { "active" } else { "" }, onclick: move |_| tab.set(LinkTab::ScalePlu), "电子秤 PLU" }
+            BindingPanel { can_bind, on_notice }
+        }
+    }
+}
+
+#[component]
+pub fn ScalePluPage(user: CurrentUser, on_notice: EventHandler<String>) -> Element {
+    let admin = user.is_admin();
+    rsx! {
+        div {
+            div { class: "panel-header",
+                div {
+                    h3 { "电子秤与 PLU" }
+                    span { class: "muted", "按物料和 SKU 维护电子秤 PLU；所有读写均使用 SKU 新模型，旧商品 URL 仅作为外部客户端兼容入口。" }
+                }
             }
-            match tab() {
-                LinkTab::SkuBindings => rsx! {
-                    BindingPanel { can_bind, on_notice }
-                },
-                LinkTab::ScalePlu => rsx! {
-                    ScalePanel { admin: user.is_admin(), on_notice }
-                },
+            if admin {
+                ScalePanel { admin, on_notice }
+            } else {
+                div { class: "alert error", "电子秤设备与 PLU 仅管理员可维护和查看。" }
             }
         }
     }

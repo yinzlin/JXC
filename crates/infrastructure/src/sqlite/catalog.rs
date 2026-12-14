@@ -174,6 +174,43 @@ fn category_predicate(
     }
 }
 
+fn product_category_predicate(
+    query: &mut QueryBuilder<Sqlite>,
+    tenant_id: TenantId,
+    category_id: Option<CategoryId>,
+    include_descendants: bool,
+) {
+    let Some(category_id) = category_id else {
+        return;
+    };
+    // 已绑定商品以 goods.category_id 为准；未绑定商品才回退旧商品分类。
+    query.push(
+        " AND CASE WHEN EXISTS (SELECT 1 FROM product_sku_bindings b \
+                 WHERE b.tenant_id=p.tenant_id AND b.product_id=p.id) \
+             THEN (SELECT g.category_id FROM product_sku_bindings b \
+                   JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+                   JOIN goods g ON g.tenant_id=s.tenant_id AND g.id=s.goods_id \
+                  WHERE b.tenant_id=p.tenant_id AND b.product_id=p.id) \
+             ELSE p.category_id END",
+    );
+    if include_descendants {
+        query.push(" IN (WITH RECURSIVE tree(id) AS (SELECT id FROM product_categories ");
+        query.push("WHERE tenant_id=");
+        query.push_bind(tenant_id.to_string());
+        query.push(" AND id=");
+        query.push_bind(category_id.to_string());
+        query.push(
+            " UNION SELECT c.id FROM product_categories c \
+                     JOIN tree t ON c.parent_id=t.id WHERE c.tenant_id=",
+        );
+        query.push_bind(tenant_id.to_string());
+        query.push(") SELECT id FROM tree)");
+    } else {
+        query.push(" = ");
+        query.push_bind(category_id.to_string());
+    }
+}
+
 fn name_predicate(
     query: &mut QueryBuilder<Sqlite>,
     query_value: &CatalogQuery,
@@ -680,11 +717,9 @@ impl CatalogRepository for SqliteCatalogRepository {
         let mut count =
             QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM products p WHERE p.tenant_id=");
         count.push_bind(tenant_id.to_string());
-        category_predicate(
+        product_category_predicate(
             &mut count,
             tenant_id,
-            "product_categories",
-            "p.category_id",
             query_value.category_id,
             query_value.include_descendants,
         );
@@ -705,11 +740,9 @@ impl CatalogRepository for SqliteCatalogRepository {
             "SELECT {columns} FROM products p WHERE p.tenant_id="
         ));
         query.push_bind(tenant_id.to_string());
-        category_predicate(
+        product_category_predicate(
             &mut query,
             tenant_id,
-            "product_categories",
-            "p.category_id",
             query_value.category_id,
             query_value.include_descendants,
         );

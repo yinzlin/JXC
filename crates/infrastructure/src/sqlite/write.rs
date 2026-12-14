@@ -1800,7 +1800,19 @@ impl CategoryWritePort for SqliteCatalogWriter {
         .fetch_one(&mut *tx)
         .await
         .map_err(InfraError::from)?;
-        if references > 0 {
+        let goods_references = if kind == CategoryKind::Product {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM goods WHERE tenant_id=?1 AND category_id=?2",
+            )
+            .bind(tenant_id.to_string())
+            .bind(id.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(InfraError::from)?
+        } else {
+            0
+        };
+        if references + goods_references > 0 {
             return Err(DomainError::validation("分类仍被基础资料引用，不能删除").into());
         }
         let table = category_table(kind);

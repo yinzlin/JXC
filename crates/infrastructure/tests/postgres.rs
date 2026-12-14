@@ -5,22 +5,23 @@ mod support;
 use std::sync::Arc;
 
 use chrono::Utc;
-use jxc_application::MasterDataWritePort;
 use jxc_application::{
     ActorContext, CatalogService, DefaultDocumentNumberGenerator, DefaultPriceStrategy,
     DocumentNumberGenerator, InventoryService, MasterDataService, PriceStrategy,
     PriceStrategyWritePort, ProductBarcodeWritePort, ProductPartnerLinkWritePort, PurchaseService,
     SalesService, ScaleWritePort,
 };
+use jxc_application::{CategoryWritePort, MasterDataWritePort};
 use jxc_contracts::*;
 use jxc_domain::PriceStrategy as PriceStrategyEntity;
 use jxc_domain::{
-    BarcodeType, CatalogRepository, DeactivationTarget, DomainError, Goods, GoodsFlags, GoodsId,
-    GoodsRepository, GoodsSyncField, MasterDataAuditOperation, MasterDataAuditTargetType,
-    NameOwnerKind, Page, Pagination, PartnerKind, PartnerRole, Price6, PriceStrategyKind,
-    PriceStrategyRepository, Product, ProductBarcode, ProductId, ProductPartnerLink,
-    ProductScaleCode, Qty4, Rate6, Role, ScaleDevice, ScaleRepository, ScaleRule, ScaleValueKind,
-    Sku, TenantId, UnitId, UserId, WarehouseId,
+    BarcodeType, CatalogQuery, CatalogRepository, Category, CategoryKind, DeactivationTarget,
+    DomainError, Goods, GoodsFlags, GoodsId, GoodsRepository, GoodsSyncField,
+    MasterDataAuditOperation, MasterDataAuditTargetType, NameOwnerKind, Page, Pagination,
+    PartnerKind, PartnerRole, Price6, PriceStrategyKind, PriceStrategyRepository, Product,
+    ProductBarcode, ProductId, ProductPartnerLink, ProductScaleCode, Qty4, Rate6, Role,
+    ScaleDevice, ScaleRepository, ScaleRule, ScaleValueKind, Sku, TenantId, UnitId, UserId,
+    WarehouseId,
 };
 use jxc_infrastructure::repositories::catalog::PgCatalogRepository;
 use jxc_infrastructure::{
@@ -673,6 +674,178 @@ async fn master_data_audit_persists_jsonb_diffs_and_rejects_mutation() {
     .await
     .unwrap();
     assert_eq!(clear_audits, 1);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn product_category_search_uses_bound_goods_without_null_fallback() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let actor = UserId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 商品分类筛选')")
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES ($1,$2,'category-admin','unused','分类管理员','admin',TRUE)",
+    )
+    .bind(actor.as_uuid())
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let old_category = Category::new(
+        tenant,
+        CategoryKind::Product,
+        None,
+        "PG-OLD-CAT".into(),
+        "PG 旧分类".into(),
+        0,
+    )
+    .unwrap();
+    let parent = Category::new(
+        tenant,
+        CategoryKind::Product,
+        None,
+        "PG-GOODS-PARENT".into(),
+        "PG 物料父分类".into(),
+        0,
+    )
+    .unwrap();
+    let child = Category::new(
+        tenant,
+        CategoryKind::Product,
+        Some(parent.id),
+        "PG-GOODS-CHILD".into(),
+        "PG 物料子分类".into(),
+        0,
+    )
+    .unwrap();
+    let writer = PgCatalogWriter::new(pool.clone());
+    for category in [&old_category, &parent, &child] {
+        CategoryWritePort::create(&writer, category, &format!("pg-cat-{}", category.id))
+            .await
+            .unwrap();
+    }
+
+    let master_writer = PgMasterDataWriter::new(pool.clone());
+    let mut legacy = Vec::new();
+    for code in ["PG-CAT-BOUND", "PG-CAT-UNBOUND", "PG-CAT-CLEARED"] {
+        let product = Product::new_with_category(
+            tenant,
+            code.into(),
+            code.into(),
+            Some("旧规格".into()),
+            "件".into(),
+            Some(old_category.id),
+        )
+        .unwrap();
+        master_writer
+            .create_product(&product, actor, &format!("pg-cat-product-{code}"))
+            .await
+            .unwrap();
+        legacy.push(product);
+    }
+
+    let goods_repo = PgGoodsRepository::new(pool.clone());
+    for (index, product) in legacy.iter().enumerate() {
+        if index == 1 {
+            continue;
+        }
+        let mut goods = Goods::new(
+            tenant,
+            format!("G-{index}"),
+            format!("物料 {index}"),
+            None,
+            "件",
+            if index == 0 { Some(child.id) } else { None },
+            GoodsFlags::default(),
+        )
+        .unwrap();
+        let unit_id = UnitId::new();
+        sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES ($1,$2,$3,'件')")
+            .bind(unit_id.as_uuid())
+            .bind(tenant.as_uuid())
+            .bind(format!("U-{index}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        goods.base_unit_id = Some(unit_id);
+        goods_repo.create_goods(&goods).await.unwrap();
+        let sku = Sku::new(
+            tenant,
+            goods.id,
+            format!("SKU-{index}"),
+            "件",
+            Rate6::from_raw(1_000_000),
+            None,
+            None,
+        )
+        .unwrap();
+        goods_repo.create_sku(&sku).await.unwrap();
+        goods_repo
+            .bind_product_sku(tenant, product.id, sku.id, Utc::now())
+            .await
+            .unwrap();
+    }
+
+    let catalog = PgCatalogRepository::new(pool.clone());
+    let search = |category_id, include_descendants| {
+        let catalog = &catalog;
+        async move {
+            catalog
+                .search_products(
+                    tenant,
+                    &CatalogQuery {
+                        keyword: None,
+                        category_id: Some(category_id),
+                        include_descendants,
+                        roles: None,
+                    },
+                    Pagination {
+                        limit: 20,
+                        offset: 0,
+                    },
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let old_page = search(old_category.id, false).await;
+    assert_eq!(old_page.total, 1);
+    assert_eq!(old_page.items[0].id, legacy[1].id);
+    let child_page = search(child.id, false).await;
+    assert_eq!(child_page.total, 1);
+    assert_eq!(child_page.items[0].id, legacy[0].id);
+    let parent_page = search(parent.id, true).await;
+    assert_eq!(parent_page.total, 1);
+    assert_eq!(parent_page.items[0].id, legacy[0].id);
+
+    let delete = CategoryWritePort::delete(
+        &writer,
+        tenant,
+        CategoryKind::Product,
+        child.id,
+        "pg-cat-delete-goods-reference",
+    )
+    .await;
+    assert!(delete.is_err(), "goods.category_id 也应阻止删除分类");
     pool.close().await;
 }
 
@@ -1447,10 +1620,14 @@ async fn partner_scale_price_links_backfill_and_enforce_tenant_fk() {
         Some("PG-THREE-NEW".into()),
     )
     .unwrap();
-    let saved_link = PgCatalogWriter::new(pool.clone())
-        .create(&new_link, UserId::new(), "pg-partner-link-after-binding")
-        .await
-        .unwrap();
+    let saved_link = ProductPartnerLinkWritePort::create(
+        &PgCatalogWriter::new(pool.clone()),
+        &new_link,
+        UserId::new(),
+        "pg-partner-link-after-binding",
+    )
+    .await
+    .unwrap();
     assert_eq!(saved_link.goods_id, Some(goods.id));
     let catalog = PgRepositories::new(pool.clone()).catalog_repository();
     let read_link = catalog

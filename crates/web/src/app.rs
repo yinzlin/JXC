@@ -12,6 +12,7 @@ pub enum Page {
     Warehouses,
     Partners,
     ProductLinks,
+    ScalePlu,
     PriceStrategies,
     MasterDataAudits,
     PurchaseOrders,

@@ -1010,13 +1010,13 @@ impl GoodsRepository for PgGoodsRepository {
         &self,
         tenant_id: TenantId,
         product_ids: &[ProductId],
-    ) -> Result<Vec<(ProductId, Option<String>)>, DomainError> {
+    ) -> Result<Vec<(ProductId, Option<String>, Option<CategoryId>)>, DomainError> {
         if product_ids.is_empty() {
             return Ok(Vec::new());
         }
         let ids: Vec<Uuid> = product_ids.iter().map(|id| id.as_uuid()).collect();
         let rows = sqlx::query(
-            "SELECT b.product_id,g.spec_base FROM product_sku_bindings b \
+            "SELECT b.product_id,g.spec_base,g.category_id FROM product_sku_bindings b \
              JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
              JOIN goods g ON g.tenant_id=s.tenant_id AND g.id=s.goods_id \
              WHERE b.tenant_id=$1 AND b.product_id=ANY($2)",
@@ -1031,6 +1031,7 @@ impl GoodsRepository for PgGoodsRepository {
                 Ok((
                     read_uuid(row, "product_id")?.into(),
                     read_optional_string(row, "spec_base")?,
+                    read_optional_uuid(row, "category_id")?.map(CategoryId::from),
                 ))
             })
             .collect()
