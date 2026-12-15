@@ -15,7 +15,7 @@ const COLUMNS: &str = "id, tenant_id, kind, product_id, sku_id, partner_id, part
 
 pub(super) fn map_strategy(row: &sqlx::sqlite::SqliteRow) -> Result<PriceStrategy, InfraError> {
     let kind_str = text(row, "kind")?;
-    let kind = PriceStrategyKind::from_str(&kind_str)
+    let kind = PriceStrategyKind::parse_code(&kind_str)
         .ok_or_else(|| InfraError::message(format!("无效价格策略类型: {kind_str}")))?;
     let partner_role = optional_text(row, "partner_role")?
         .map(|r| match r.as_str() {

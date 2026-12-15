@@ -169,21 +169,6 @@ fn short_digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn image_diffs_never_contain_source_and_distinguish_replacements() {
-        let before = image_audit_value(Some("data:image/png;base64, FIRST_SECRET"));
-        let after = image_audit_value(Some("data:image/png;base64, SECOND_SECRET"));
-        assert_ne!(before, after);
-        assert!(!before.to_string().contains("SECRET"));
-        assert_eq!(image_audit_value(Some("  ")), Value::Null);
-        assert_eq!(image_audit_value(None), Value::Null);
-    }
-}
-
 /// 将实体序列化为可比较字段；调用方负责剔除时间戳和脱敏大字段。
 pub fn audit_entity_values<T: Serialize>(
     entity: &T,
@@ -223,4 +208,19 @@ pub fn changed_fields(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_diffs_never_contain_source_and_distinguish_replacements() {
+        let before = image_audit_value(Some("data:image/png;base64, FIRST_SECRET"));
+        let after = image_audit_value(Some("data:image/png;base64, SECOND_SECRET"));
+        assert_ne!(before, after);
+        assert!(!before.to_string().contains("SECRET"));
+        assert_eq!(image_audit_value(Some("  ")), Value::Null);
+        assert_eq!(image_audit_value(None), Value::Null);
+    }
 }

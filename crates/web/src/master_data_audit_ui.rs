@@ -29,7 +29,7 @@ pub fn MasterDataAuditPage(user: CurrentUser) -> Element {
     let mut offset = use_signal(|| 0_i64);
     let mut revision = use_signal(|| 0_u64);
     let mut generation = use_signal(|| 0_u64);
-    let mut page = use_signal(|| empty_page());
+    let mut page = use_signal(empty_page);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut expanded = use_signal(|| None::<Uuid>);

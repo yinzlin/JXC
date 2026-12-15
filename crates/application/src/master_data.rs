@@ -1,15 +1,15 @@
-﻿use std::collections::HashMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use jxc_contracts::*;
 use jxc_domain::{
     Alias, AliasId, AliasType, BarcodeType, CatalogQuery, CatalogRepository, Category, CategoryId,
-    CategoryKind, DomainError, FoundationRepository, Goods, GoodsFlags, GoodsRepository,
-    GoodsSyncField, GoodsDeleteMode, NameOwnerKind, OldProductGoodsSummary, Page, Partner, PartnerId, PartnerKind,
-    PartnerRepository, PartnerRole, Price6, Product, ProductBarcode, ProductBarcodeId, ProductId,
-    ProductPartnerLink, ProductPartnerLinkId, ProductRepository, ProductUnit, ProductUnitId, Qty4,
-    Rate6, Sku, SkuGenerator, SkuSequenceStatus, StubSkuGenerator, Warehouse, WarehouseId,
-    WarehouseRepository,
+    CategoryKind, DomainError, FoundationRepository, Goods, GoodsDeleteMode, GoodsFlags,
+    GoodsRepository, GoodsSyncField, NameOwnerKind, OldProductGoodsSummary, Page, Partner,
+    PartnerId, PartnerKind, PartnerRepository, PartnerRole, Price6, Product, ProductBarcode,
+    ProductBarcodeId, ProductId, ProductPartnerLink, ProductPartnerLinkId, ProductRepository,
+    ProductUnit, ProductUnitId, Qty4, Rate6, Sku, SkuGenerator, SkuSequenceStatus,
+    StubSkuGenerator, Warehouse, WarehouseId, WarehouseRepository,
 };
 
 use crate::{
@@ -243,7 +243,7 @@ impl MasterDataService {
                 product.name.clone(),
                 product.specification.clone(),
                 product.unit.clone(),
-                product.category_id.map(Into::into),
+                product.category_id,
                 flags,
             )?;
             goods.image_url = product.image_url.clone();
@@ -337,6 +337,7 @@ impl MasterDataService {
     /// - 如果 v2 goods 仓储已启用，先查绑定的 goods，根据 delete_impact 自动选 Physical 或 Business 模式。
     ///   - Physical：零业务引用时硬删除 goods+skus，级联清子表，置空可空 FK。
     ///   - Business：有业务引用时停用 goods+skus，置空可空 FK，保留历史单据可追溯。
+    ///
     ///   两种模式均写 goods/sku 删除审计，并同步停用旧商品自身。
     /// - v1 模式（无 goods 仓储）下保持原软删除行为。
     pub async fn delete_product(
@@ -356,33 +357,30 @@ impl MasterDataService {
             if let Some(binding) = goods_repo
                 .find_binding_for_product(actor.tenant_id, id)
                 .await?
+                && let Some(sku) = goods_repo.find_sku(actor.tenant_id, binding.sku_id).await?
             {
-                if let Some(sku) = goods_repo
-                    .find_sku(actor.tenant_id, binding.sku_id)
-                    .await?
-                {
-                    let goods_id = sku.goods_id;
-                    let impact = goods_repo.delete_impact(actor.tenant_id, goods_id).await?;
-                    let mode = if impact.allows_physical_delete() {
-                        GoodsDeleteMode::Physical
-                    } else {
-                        GoodsDeleteMode::Business
-                    };
-                    goods_repo
-                        .delete_goods(
-                            actor.tenant_id,
-                            goods_id,
-                            mode,
-                            actor.user_id,
-                            &format!("{idempotency_key}:goods-delete"),
-                        )
-                        .await?;
-                }
+                let goods_id = sku.goods_id;
+                let impact = goods_repo.delete_impact(actor.tenant_id, goods_id).await?;
+                let mode = if impact.allows_physical_delete() {
+                    GoodsDeleteMode::Physical
+                } else {
+                    GoodsDeleteMode::Business
+                };
+                goods_repo
+                    .delete_goods(
+                        actor.tenant_id,
+                        goods_id,
+                        mode,
+                        actor.user_id,
+                        &format!("{idempotency_key}:goods-delete"),
+                    )
+                    .await?;
             }
         }
 
         // 旧商品自身停用（v1/v2 均执行）
-        let result = self.update_product(
+
+        self.update_product(
             actor,
             id,
             UpdateProductRequest {
@@ -398,8 +396,7 @@ impl MasterDataService {
             },
             idempotency_key,
         )
-        .await;
-        result
+        .await
     }
 
     pub async fn list_products(
@@ -464,15 +461,14 @@ impl MasterDataService {
             .await?
             .ok_or_else(|| AppError::from(jxc_domain::DomainError::not_found("商品不存在")))?;
         let mut dto = self.product_response(product).await?;
-        if let Some(goods) = &self.goods {
-            if let Some(shared) = goods
+        if let Some(goods) = &self.goods
+            && let Some(shared) = goods
                 .find_goods_specs_for_products(actor.tenant_id, &[id])
                 .await?
                 .into_iter()
                 .next()
-            {
-                apply_shared_goods_to_product_dto(&mut dto, &shared);
-            }
+        {
+            apply_shared_goods_to_product_dto(&mut dto, &shared);
         }
         Ok(dto)
     }
@@ -1244,11 +1240,11 @@ impl CatalogService {
                 conflict("主条码必须处于启用状态".into());
                 continue;
             }
-            if row.is_primary {
-                if let Some(first_row) = primary_products.insert(product.id, row_number) {
-                    conflict(format!("同一商品的主码与第 {first_row} 行冲突"));
-                    continue;
-                }
+            if row.is_primary
+                && let Some(first_row) = primary_products.insert(product.id, row_number)
+            {
+                conflict(format!("同一商品的主码与第 {first_row} 行冲突"));
+                continue;
             }
             let existing = self
                 .catalog
@@ -1425,10 +1421,9 @@ impl CatalogService {
             .catalog
             .display_alias(actor.tenant_id, owner_kind, owner_id)
             .await
+            && current_display.id == alias_id
         {
-            if current_display.id == alias_id {
-                return Err(DomainError::validation("该别名当前为展示别名，不能物理删除").into());
-            }
+            return Err(DomainError::validation("该别名当前为展示别名，不能物理删除").into());
         }
         self.writer
             .delete_alias(actor.tenant_id, alias_id, actor.user_id, key)
@@ -1637,16 +1632,14 @@ impl CatalogService {
     where
         F: FnMut(jxc_domain::GoodsId) + Send,
     {
-        if let Some(goods_repo) = &self.goods {
-            if let Some(binding) = self
+        if let Some(goods_repo) = &self.goods
+            && let Some(binding) = self
                 .catalog
                 .product_sku_binding(tenant_id, product_id)
                 .await?
-            {
-                if let Some(sku) = goods_repo.find_sku(tenant_id, binding.sku_id).await? {
-                    f(sku.goods_id);
-                }
-            }
+            && let Some(sku) = goods_repo.find_sku(tenant_id, binding.sku_id).await?
+        {
+            f(sku.goods_id);
         }
         Ok(())
     }

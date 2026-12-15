@@ -603,8 +603,7 @@ impl StockBillRepository for SqliteStockBillRepository {
                     "receive",
                     command.release_expired,
                 );
-                let posted =
-                    super::ledger_sqlite::post_in_transaction(&mut *tx, &out_entry).await?;
+                let posted = super::ledger_sqlite::post_in_transaction(&mut tx, &out_entry).await?;
                 let in_entry = special_entry(
                     tenant_id,
                     bill_id,
@@ -619,7 +618,7 @@ impl StockBillRepository for SqliteStockBillRepository {
                     "receive",
                     false,
                 );
-                super::ledger_sqlite::post_in_transaction(&mut *tx, &in_entry).await?;
+                super::ledger_sqlite::post_in_transaction(&mut tx, &in_entry).await?;
                 sqlx::query(
                     "INSERT INTO stock_bill_executions \
                      (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
@@ -656,7 +655,7 @@ impl StockBillRepository for SqliteStockBillRepository {
                         command.release_expired,
                     );
                     let posted =
-                        super::ledger_sqlite::post_in_transaction(&mut *tx, &loss_entry).await?;
+                        super::ledger_sqlite::post_in_transaction(&mut tx, &loss_entry).await?;
                     sqlx::query(
                         "INSERT INTO stock_bill_executions \
                          (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
@@ -1083,13 +1082,12 @@ async fn execute_special(
         if matches!(
             bill_type,
             StockBillType::Transfer | StockBillType::ReturnIn | StockBillType::ReturnOut
-        ) {
-            if input_qty.raw() <= 0 || input_qty > line.remaining_quantity()? {
-                return Err(AppError::validation(format!(
-                    "单据行 {} 的执行数量超过剩余数量",
-                    line.line_no
-                )));
-            }
+        ) && (input_qty.raw() <= 0 || input_qty > line.remaining_quantity()?)
+        {
+            return Err(AppError::validation(format!(
+                "单据行 {} 的执行数量超过剩余数量",
+                line.line_no
+            )));
         }
         if matches!(
             bill_type,

@@ -22,7 +22,7 @@ impl PriceStrategyKind {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn parse_code(value: &str) -> Option<Self> {
         match value {
             "purchase" => Some(Self::Purchase),
             "sales" => Some(Self::Sales),
@@ -57,6 +57,7 @@ pub struct PriceStrategy {
 }
 
 impl PriceStrategy {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tenant_id: TenantId,
         kind: PriceStrategyKind,
@@ -71,10 +72,10 @@ impl PriceStrategy {
         if !price.is_sign_positive() {
             return Err(DomainError::validation("价格必须为正数"));
         }
-        if let Some(to) = effective_to {
-            if to < effective_from {
-                return Err(DomainError::validation("生效结束日期不能早于起始日期"));
-            }
+        if let Some(to) = effective_to
+            && to < effective_from
+        {
+            return Err(DomainError::validation("生效结束日期不能早于起始日期"));
         }
         if partner_id.is_none() && partner_role.is_none() {
             return Err(DomainError::validation("必须指定具体往来单位或关系角色"));
@@ -111,10 +112,10 @@ impl PriceStrategy {
         if !price.is_sign_positive() {
             return Err(DomainError::validation("价格必须为正数"));
         }
-        if let Some(to) = effective_to {
-            if to < effective_from {
-                return Err(DomainError::validation("生效结束日期不能早于起始日期"));
-            }
+        if let Some(to) = effective_to
+            && to < effective_from
+        {
+            return Err(DomainError::validation("生效结束日期不能早于起始日期"));
         }
         self.price = price;
         self.effective_from = effective_from;

@@ -1,4 +1,4 @@
-﻿#![cfg(feature = "sqlite")]
+#![cfg(feature = "sqlite")]
 
 use chrono::Utc;
 use jxc_application::{
@@ -1336,7 +1336,7 @@ async fn open_legacy_purchase_and_sales_orders_block_only_bound_sku() {
         .await
         .unwrap();
     assert!(!after_close.blocked());
-    assert!(after_close.bound_product_ids.is_empty() == false);
+    assert!(!after_close.bound_product_ids.is_empty());
 }
 
 #[tokio::test]
@@ -2305,16 +2305,31 @@ async fn delete_goods_physical_deletes_zero_reference_goods() {
     repository.create_sku(&sku).await.unwrap();
 
     let impact = repository.delete_impact(tenant, entity.id).await.unwrap();
-    assert!(impact.allows_physical_delete(), "应该允许物理删除: {impact:?}");
+    assert!(
+        impact.allows_physical_delete(),
+        "应该允许物理删除: {impact:?}"
+    );
 
     let result = repository
-        .delete_goods(tenant, entity.id, GoodsDeleteMode::Physical, actor, "del-phys-0001")
+        .delete_goods(
+            tenant,
+            entity.id,
+            GoodsDeleteMode::Physical,
+            actor,
+            "del-phys-0001",
+        )
         .await
         .unwrap();
     assert!(!result.replayed);
 
     // goods + sku 应该真的被删了
-    assert!(repository.find_goods(tenant, entity.id).await.unwrap().is_none());
+    assert!(
+        repository
+            .find_goods(tenant, entity.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(repository.find_sku(tenant, sku.id).await.unwrap().is_none());
 }
 
@@ -2383,25 +2398,34 @@ async fn delete_goods_business_keeps_history_references() {
 
     // Business 模式：goods 停用，sku 停用，库存记录保留
     let result = repository
-        .delete_goods(tenant, entity.id, GoodsDeleteMode::Business, actor, "del-biz-0001")
+        .delete_goods(
+            tenant,
+            entity.id,
+            GoodsDeleteMode::Business,
+            actor,
+            "del-biz-0001",
+        )
         .await
         .unwrap();
     assert!(!result.replayed);
 
-    let g = repository.find_goods(tenant, entity.id).await.unwrap().unwrap();
+    let g = repository
+        .find_goods(tenant, entity.id)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(!g.active, "goods 应该被停用");
     let s = repository.find_sku(tenant, sku.id).await.unwrap().unwrap();
     assert!(!s.active, "sku 应该被停用");
 
     // 库存记录保留（历史追溯）
-    let still_there: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM stocks WHERE id=?1 AND tenant_id=?2",
-    )
-    .bind(stock_id.to_string())
-    .bind(tenant.to_string())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    let still_there: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stocks WHERE id=?1 AND tenant_id=?2")
+            .bind(stock_id.to_string())
+            .bind(tenant.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(still_there, 1, "库存记录应保留");
 }
 
@@ -2459,4 +2483,156 @@ async fn delete_goods_business_is_idempotent_with_replay() {
         .await
         .unwrap();
     assert!(replay.replayed, "同 key 重放应标记 replayed");
+}
+
+#[tokio::test]
+async fn delete_goods_physical_is_blocked_by_immutable_rename_alias() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let actor = UserId::new();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES (?1,?2,'actor-rename-fk','unused','改名审计','admin',1)",
+    )
+    .bind(actor.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut entity = goods(tenant, unit_id);
+    entity.goods_code = "DEL-RENAME-FK-001".into();
+    entity.name = "改名别名删除阻断".into();
+    repository.create_goods(&entity).await.unwrap();
+
+    let product_id = ProductId::new();
+    let product_unit_id = Uuid::now_v7();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO products (id,tenant_id,sku,name,unit,base_unit_id) VALUES (?1,?2,'DEL-RENAME-FK-P','历史商品','枚',?3)",
+    )
+    .bind(product_id.to_string())
+    .bind(tenant.to_string())
+    .bind(product_unit_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO product_units (id,tenant_id,product_id,name,factor_to_base,is_base,active) \
+         VALUES (?1,?2,?3,'枚','1',1,1)",
+    )
+    .bind(product_unit_id.to_string())
+    .bind(tenant.to_string())
+    .bind(product_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO product_aliases \
+         (id,tenant_id,owner_id,goods_id,alias_type,name,sort_order,source,active,historical_changed_at,created_at,updated_at) \
+         VALUES (?1,?2,?3,?4,'name','历史改名',1,'rename',1,?5,?5,?5)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(tenant.to_string())
+    .bind(product_id.to_string())
+    .bind(entity.id.to_string())
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let impact = repository.delete_impact(tenant, entity.id).await.unwrap();
+    assert_eq!(impact.immutable_rename_alias_rows, 1);
+    assert!(
+        !impact.allows_physical_delete(),
+        "rename 别名无法置空 goods_id，必须阻断物理删除"
+    );
+
+    let error = repository
+        .delete_goods(
+            tenant,
+            entity.id,
+            GoodsDeleteMode::Physical,
+            actor,
+            "del-rename-fk-0001",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("改名别名"),
+        "错误应说明阻断原因: {error}"
+    );
+    assert!(
+        repository
+            .find_goods(tenant, entity.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "阻断后物料必须保留"
+    );
+}
+
+#[tokio::test]
+async fn delete_goods_physical_is_blocked_by_merged_source_reference() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let actor = UserId::new();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES (?1,?2,'actor-merge-fk','unused','合并引用','admin',1)",
+    )
+    .bind(actor.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut target = goods(tenant, unit_id);
+    target.goods_code = "DEL-MERGE-TARGET-001".into();
+    target.name = "合并目标".into();
+    repository.create_goods(&target).await.unwrap();
+
+    let mut source = goods(tenant, unit_id);
+    source.goods_code = "DEL-MERGE-SOURCE-001".into();
+    source.name = "合并源".into();
+    repository.create_goods(&source).await.unwrap();
+    sqlx::query("UPDATE goods SET merged_to_goods_id=?1, active=0 WHERE tenant_id=?2 AND id=?3")
+        .bind(target.id.to_string())
+        .bind(tenant.to_string())
+        .bind(source.id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let impact = repository.delete_impact(tenant, target.id).await.unwrap();
+    assert_eq!(impact.merged_source_goods_rows, 1);
+    assert!(
+        !impact.allows_physical_delete(),
+        "删除合并目标会让源物料的 merged_to_goods_id 悬空，必须阻断"
+    );
+
+    let error = repository
+        .delete_goods(
+            tenant,
+            target.id,
+            GoodsDeleteMode::Physical,
+            actor,
+            "del-merge-fk-0001",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("合并到该物料"),
+        "错误应说明阻断原因: {error}"
+    );
+    assert!(
+        repository
+            .find_goods(tenant, target.id)
+            .await
+            .unwrap()
+            .is_some(),
+        "阻断后合并目标必须保留"
+    );
 }

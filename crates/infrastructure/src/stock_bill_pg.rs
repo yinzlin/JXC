@@ -584,7 +584,7 @@ impl StockBillRepository for PgStockBillRepository {
         .ok_or_else(|| AppError::from(DomainError::not_found("库存单据不存在")))?;
         let mut bill = map_bill(
             row,
-            load_details(&mut *tx, tenant_id, command.bill_id, true).await?,
+            load_details(&mut tx, tenant_id, command.bill_id, true).await?,
         )?;
         let expected_version = bill_version(bill.version)?;
         if bill.bill_type != StockBillType::Transfer || bill.transit_warehouse_id.is_none() {
@@ -692,7 +692,7 @@ impl StockBillRepository for PgStockBillRepository {
                     "receive",
                     command.release_expired,
                 );
-                let posted = post_bill_entry(&mut *tx, &out_entry, bill_id, line.id).await?;
+                let posted = post_bill_entry(&mut tx, &out_entry, bill_id, line.id).await?;
                 let in_entry = special_entry(
                     tenant_id,
                     bill_id,
@@ -707,7 +707,7 @@ impl StockBillRepository for PgStockBillRepository {
                     "receive",
                     false,
                 );
-                post_bill_entry(&mut *tx, &in_entry, bill_id, line.id).await?;
+                post_bill_entry(&mut tx, &in_entry, bill_id, line.id).await?;
                 sqlx::query(
                     "INSERT INTO stock_bill_executions \
                      (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
@@ -743,7 +743,7 @@ impl StockBillRepository for PgStockBillRepository {
                         "shortage",
                         command.release_expired,
                     );
-                    let posted = post_bill_entry(&mut *tx, &loss_entry, bill_id, line.id).await?;
+                    let posted = post_bill_entry(&mut tx, &loss_entry, bill_id, line.id).await?;
                     sqlx::query(
                         "INSERT INTO stock_bill_executions \
                          (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
@@ -845,7 +845,7 @@ impl StockBillRepository for PgStockBillRepository {
         .await
         .map_err(InfraError::from)?
         .ok_or_else(|| AppError::from(DomainError::not_found("库存单据不存在")))?;
-        let mut bill = map_bill(row, load_details(&mut *tx, tenant_id, bill_id, true).await?)?;
+        let mut bill = map_bill(row, load_details(&mut tx, tenant_id, bill_id, true).await?)?;
         if bill.bill_type != StockBillType::Check {
             return Err(AppError::validation("只有盘点单可以重算快照"));
         }

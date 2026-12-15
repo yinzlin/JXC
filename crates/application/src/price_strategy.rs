@@ -50,7 +50,7 @@ impl PriceStrategyService {
         require_admin(actor.role)?;
         let kind_enum = kind
             .map(|k| {
-                PriceStrategyKind::from_str(&k)
+                PriceStrategyKind::parse_code(&k)
                     .ok_or_else(|| DomainError::validation("价格策略类型无效"))
             })
             .transpose()?;
@@ -97,7 +97,7 @@ impl PriceStrategyService {
         key: &str,
     ) -> Result<PriceStrategyDto, AppError> {
         require_admin(actor.role)?;
-        let kind = PriceStrategyKind::from_str(&request.kind)
+        let kind = PriceStrategyKind::parse_code(&request.kind)
             .ok_or_else(|| DomainError::validation("价格策略类型无效"))?;
         let product_id = jxc_domain::ProductId::from_str(&request.product_id)
             .map_err(|_| DomainError::validation("商品ID格式无效"))?;
@@ -165,19 +165,18 @@ impl PriceStrategyService {
             request.remark.clone(),
         )?;
         // 旧商品已绑定 SKU 时自动回填 sku_id（旧→新桥接）
-        if let Some(catalog) = &self.catalog {
-            if let Some(binding) = catalog
+        if let Some(catalog) = &self.catalog
+            && let Some(binding) = catalog
                 .product_sku_binding(actor.tenant_id, product_id)
                 .await?
-            {
-                strategy.sku_id = Some(binding.sku_id);
-            }
+        {
+            strategy.sku_id = Some(binding.sku_id);
         }
         let saved = self
             .writer
             .create_strategy(&strategy, actor.user_id, key)
             .await?;
-        Ok(self.to_dto(actor.tenant_id, saved).await?)
+        self.to_dto(actor.tenant_id, saved).await
     }
 
     pub async fn update(
@@ -225,7 +224,7 @@ impl PriceStrategyService {
             .writer
             .update_strategy(&strategy, actor.user_id, key)
             .await?;
-        Ok(self.to_dto(actor.tenant_id, saved).await?)
+        self.to_dto(actor.tenant_id, saved).await
     }
 
     pub async fn delete(&self, actor: ActorContext, id: String, key: &str) -> Result<(), AppError> {

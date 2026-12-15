@@ -225,6 +225,7 @@ impl StockBillDetail {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_options(
         tenant_id: TenantId,
         bill_id: StockBillId,

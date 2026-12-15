@@ -207,16 +207,14 @@ async fn sqlite_external_mapping_roundtrip_and_constraints() {
     .unwrap();
     let warehouse =
         Warehouse::new(tenant, "WH-MAP".to_string(), "映射仓库".to_string(), None).unwrap();
-    sqlx::query(
-        "INSERT INTO goods (id,tenant_id,goods_code,name) VALUES (?1,?2,?3,?4)",
-    )
-    .bind(goods.id.to_string())
-    .bind(tenant.to_string())
-    .bind(&goods.goods_code)
-    .bind(&goods.name)
-    .execute(&pool)
-    .await
-    .unwrap();
+    sqlx::query("INSERT INTO goods (id,tenant_id,goods_code,name) VALUES (?1,?2,?3,?4)")
+        .bind(goods.id.to_string())
+        .bind(tenant.to_string())
+        .bind(&goods.goods_code)
+        .bind(&goods.name)
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO skus (id,tenant_id,goods_id,sku_code,conversion_rate) VALUES (?1,?2,?3,?4,1000000)")
         .bind(sku.id.to_string())
         .bind(tenant.to_string())

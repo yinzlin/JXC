@@ -1466,6 +1466,7 @@ async fn post_legacy_order_line(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_stock_delta(
     tx: &mut SqliteConnection,
     tenant_id: TenantId,
@@ -2240,17 +2241,17 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
-        if let Some(previous_primary) = previous_primary.as_ref() {
-            if previous_primary.id != barcode.id {
-                append_retired_primary_barcode_audit(
-                    &mut tx,
-                    Some(previous_primary),
-                    actor,
-                    key,
-                    barcode.updated_at,
-                )
-                .await?;
-            }
+        if let Some(previous_primary) = previous_primary.as_ref()
+            && previous_primary.id != barcode.id
+        {
+            append_retired_primary_barcode_audit(
+                &mut tx,
+                Some(previous_primary),
+                actor,
+                key,
+                barcode.updated_at,
+            )
+            .await?;
         }
         let saved = load_barcode(&mut tx, barcode.tenant_id, barcode.id)
             .await?
@@ -2455,9 +2456,11 @@ impl ProductBarcodeWritePort for SqliteCatalogWriter {
         for barcode in barcodes {
             ensure_product_in_tenant(&mut tx, tenant_id, barcode.product_id).await?;
             let barcode_uuid = barcode.id.as_uuid();
-            if !previous_by_id.contains_key(&barcode_uuid) {
+            if let std::collections::btree_map::Entry::Vacant(e) =
+                previous_by_id.entry(barcode_uuid)
+            {
                 let previous = load_barcode(&mut tx, tenant_id, barcode.id).await?;
-                previous_by_id.insert(barcode_uuid, previous);
+                e.insert(previous);
             }
             if barcode.is_primary {
                 if let Some(previous_primary) = load_primary_barcode_for_audit(
@@ -3467,7 +3470,7 @@ impl PriceStrategyWritePort for SqlitePriceStrategyWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
-        let saved = load_price_strategy(&mut *tx, strategy.tenant_id, strategy.id)
+        let saved = load_price_strategy(&mut tx, strategy.tenant_id, strategy.id)
             .await?
             .ok_or_else(|| AppError::conflict("价格策略写入后无法读取"))?;
         append_snapshot_audit(

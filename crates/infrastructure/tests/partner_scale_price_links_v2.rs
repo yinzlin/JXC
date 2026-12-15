@@ -160,7 +160,11 @@ async fn create_price_strategy(fixture: &Fixture, suffix: &str) -> PriceStrategy
     )
     .unwrap();
     SqlitePriceStrategyWriter::new(fixture.pool.clone())
-        .create_strategy(&strategy, UserId::new(), &format!("price-strategy-{suffix}"))
+        .create_strategy(
+            &strategy,
+            UserId::new(),
+            &format!("price-strategy-{suffix}"),
+        )
         .await
         .unwrap()
 }

@@ -533,9 +533,11 @@ fn ProductForm(
                         return;
                     }
                 };
-                let mut attributes = ProductAttributes::default();
-                attributes.reference_purchase_price = reference_purchase_price;
-                attributes.reference_sale_price = reference_sale_price;
+                let attributes = ProductAttributes {
+                    reference_purchase_price,
+                    reference_sale_price,
+                    ..ProductAttributes::default()
+                };
                 let request = CreateProductRequest {
                     sku: String::new(), name: name().trim().into(),
                     specification: optional(specification()), unit: unit().trim().into(),

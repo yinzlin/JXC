@@ -106,10 +106,10 @@ impl ProductBarcode {
         valid_from: Option<NaiveDate>,
         valid_to: Option<NaiveDate>,
     ) -> Result<(), DomainError> {
-        if let (Some(from), Some(to)) = (valid_from, valid_to) {
-            if from > to {
-                return Err(DomainError::validation("生效日期不能晚于失效日期"));
-            }
+        if let (Some(from), Some(to)) = (valid_from, valid_to)
+            && from > to
+        {
+            return Err(DomainError::validation("生效日期不能晚于失效日期"));
         }
         self.valid_from = valid_from;
         self.valid_to = valid_to;

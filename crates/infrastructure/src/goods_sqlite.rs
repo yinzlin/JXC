@@ -1,4 +1,4 @@
-﻿#![cfg(feature = "sqlite")]
+#![cfg(feature = "sqlite")]
 
 use async_trait::async_trait;
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
@@ -1766,9 +1766,16 @@ impl GoodsRepository for SqliteGoodsRepository {
                 // 物理删除前完整引用检查
                 let impact = goods_delete_impact_tx(&mut tx, tenant_id, goods_id).await?;
                 if !impact.allows_physical_delete() {
-                    return Err(DomainError::conflict(
-                        "物料存在库存、单据明细、预留或预警引用，不能物理删除；请改用业务级删除",
-                    ));
+                    let reason = if impact.immutable_rename_alias_rows > 0 {
+                        "存在不可变的历史改名别名"
+                    } else if impact.merged_source_goods_rows > 0 {
+                        "存在已合并到该物料的源物料"
+                    } else {
+                        "物料存在库存、单据明细、预留或预警引用"
+                    };
+                    return Err(DomainError::conflict(format!(
+                        "{reason}，不能物理删除；请改用业务级删除"
+                    )));
                 }
                 // 先清 bridge（宿主 product 删除自然解除绑定）
                 sqlx::query(
@@ -1843,14 +1850,12 @@ impl GoodsRepository for SqliteGoodsRepository {
                 .await
                 .map_err(domain_db_error)?;
                 // skus：级联删 sku_units + sku_barcodes
-                sqlx::query(
-                    "DELETE FROM skus WHERE tenant_id=?1 AND goods_id=?2",
-                )
-                .bind(tenant_id.to_string())
-                .bind(goods_id.to_string())
-                .execute(&mut *tx)
-                .await
-                .map_err(domain_db_error)?;
+                sqlx::query("DELETE FROM skus WHERE tenant_id=?1 AND goods_id=?2")
+                    .bind(tenant_id.to_string())
+                    .bind(goods_id.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(domain_db_error)?;
                 sqlx::query("DELETE FROM goods WHERE tenant_id=?1 AND id=?2")
                     .bind(tenant_id.to_string())
                     .bind(goods_id.to_string())
@@ -2202,7 +2207,7 @@ pub(crate) async fn sync_goods_from_product_update_tx(
         .reference_sale_price
         .map(Price6::from_decimal)
         .transpose()?;
-    let category_id = product.category_id.map(Into::into);
+    let category_id = product.category_id;
     let specification = if sync_spec {
         Goods::normalize_spec_base(product.specification.clone())?
     } else {
@@ -2984,14 +2989,13 @@ async fn goods_delete_impact_tx(
     .map(|value: String| parse_id(&value))
     .collect::<Result<Vec<_>, _>>()?;
 
-    let sku_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM skus WHERE tenant_id=?1 AND goods_id=?2",
-    )
-    .bind(&tenant)
-    .bind(&goods)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(domain_db_error)?;
+    let sku_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM skus WHERE tenant_id=?1 AND goods_id=?2")
+            .bind(&tenant)
+            .bind(&goods)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(domain_db_error)?;
 
     // NOT NULL FK 引用：stocks/stock_reservations/stock_flows/stock_cost_flows/stock_bill_details/product_sku_bindings/expiry_alerts
     let sku_with_non_null_fk_count: i64 = if sku_count == 0 {
@@ -3018,6 +3022,27 @@ async fn goods_delete_impact_tx(
 
     let bound_legacy_product_count = bound_legacy_products.len() as i64;
 
+    // rename 别名受不可变触发器保护，删除时无法把 goods_id 置空；必须阻断物理删除。
+    let immutable_rename_alias_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM product_aliases \
+         WHERE tenant_id=?1 AND goods_id=?2 AND source='rename'",
+    )
+    .bind(&tenant)
+    .bind(&goods)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+
+    // 已合并源物料通过 merged_to_goods_id 指向目标；删除目标会留下悬空合并指针。
+    let merged_source_goods_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM goods WHERE tenant_id=?1 AND merged_to_goods_id=?2",
+    )
+    .bind(&tenant)
+    .bind(&goods)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+
     Ok(GoodsDeleteImpact {
         stock_qty_rows,
         active_reservation_rows,
@@ -3028,6 +3053,8 @@ async fn goods_delete_impact_tx(
         bound_legacy_product_count,
         sku_count,
         sku_with_non_null_fk_count,
+        immutable_rename_alias_rows,
+        merged_source_goods_rows,
     })
 }
 

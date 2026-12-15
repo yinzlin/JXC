@@ -460,7 +460,7 @@ impl ExpiryNotificationRepository for PgExpiryNotificationRepository {
         }
 
         let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
-        let locked = lock_alert(&mut *tx, tenant_uuid, alert_id, warehouse_ids)
+        let locked = lock_alert(&mut tx, tenant_uuid, alert_id, warehouse_ids)
             .await
             .map_err(AppError::from)?
             .ok_or(AppError::Forbidden)?;
@@ -508,7 +508,7 @@ impl ExpiryNotificationRepository for PgExpiryNotificationRepository {
         .map_err(InfraError::from)?;
 
         insert_idempotency_record(
-            &mut *tx,
+            &mut tx,
             tenant_uuid,
             idempotency_key,
             HANDLE_OPERATION,
@@ -603,7 +603,7 @@ impl ExpiryNotificationRepository for PgExpiryNotificationRepository {
         .map_err(InfraError::from)?;
 
         insert_idempotency_record(
-            &mut *tx,
+            &mut tx,
             tenant_uuid,
             idempotency_key,
             WEBHOOK_SAVE_OPERATION,

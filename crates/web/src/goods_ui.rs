@@ -17,6 +17,7 @@ enum EditorMode {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 enum EditorTarget {
     Create(EditorMode),
     Goods(GoodsDto),
@@ -69,7 +70,7 @@ fn GoodsCatalog(user: CurrentUser, on_notice: EventHandler<String>) -> Element {
     let mut keyword = use_signal(String::new);
     let mut active_filter = use_signal(|| "all".to_string());
     let mut offset = use_signal(|| 0_i64);
-    let mut page = use_signal(|| empty_goods_page());
+    let mut page = use_signal(empty_goods_page);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut revision = use_signal(|| 0_u64);
@@ -1223,12 +1224,14 @@ mod tests {
 
     #[test]
     fn goods_draft_trims_optional_fields_and_preserves_flags() {
-        let mut draft = GoodsDraft::default();
-        draft.code = " g001 ".into();
-        draft.name = " 鸡蛋 ".into();
-        draft.spec = "  ".into();
-        draft.image = " data:image/png;base64,AA== ".into();
-        draft.category_id = "not-a-uuid".into();
+        let mut draft = GoodsDraft {
+            code: " g001 ".into(),
+            name: " 鸡蛋 ".into(),
+            spec: "  ".into(),
+            image: " data:image/png;base64,AA== ".into(),
+            category_id: "not-a-uuid".into(),
+            ..GoodsDraft::default()
+        };
         draft.set_flag("has_batch", true);
         draft.set_flag("has_expire", true);
         let request = draft.create_request();

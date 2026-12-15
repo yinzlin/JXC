@@ -2498,23 +2498,24 @@ impl ProductBarcodeWritePort for PgCatalogWriter {
         for barcode in barcodes {
             ensure_product_in_tenant(&mut tx, tenant_id, barcode.product_id).await?;
             let barcode_uuid = barcode.id.as_uuid();
-            if !previous_by_id.contains_key(&barcode_uuid) {
+            if let std::collections::btree_map::Entry::Vacant(e) =
+                previous_by_id.entry(barcode_uuid)
+            {
                 let previous = load_barcode(&mut tx, tenant_id, barcode.id).await?;
-                previous_by_id.insert(barcode_uuid, previous);
+                e.insert(previous);
             }
-            if barcode.is_primary {
-                if let Some(previous_primary) = load_primary_barcode_for_audit(
+            if barcode.is_primary
+                && let Some(previous_primary) = load_primary_barcode_for_audit(
                     &mut tx,
                     tenant_id,
                     barcode.product_id,
                     Some(barcode.id),
                 )
                 .await?
-                {
-                    previous_by_id
-                        .entry(previous_primary.id.as_uuid())
-                        .or_insert(Some(previous_primary));
-                }
+            {
+                previous_by_id
+                    .entry(previous_primary.id.as_uuid())
+                    .or_insert(Some(previous_primary));
             }
             if barcode.is_primary {
                 sqlx::query(

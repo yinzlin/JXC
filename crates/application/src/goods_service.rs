@@ -692,21 +692,6 @@ fn normalize_scan_code(value: &str) -> Result<String, AppError> {
     Ok(normalized)
 }
 
-#[cfg(test)]
-mod scan_normalization_tests {
-    use super::normalize_scan_code;
-
-    #[test]
-    fn gtin_separators_are_removed_but_supplier_code_hyphens_are_preserved() {
-        assert_eq!(
-            normalize_scan_code("6901 2345-6789-0").unwrap(),
-            "6901234567890"
-        );
-        assert_eq!(normalize_scan_code(" sup-001_a ").unwrap(), "SUP-001_A");
-        assert!(normalize_scan_code("bad code!").is_err());
-    }
-}
-
 fn require_master_data_write(role: Role) -> Result<(), AppError> {
     if role.can_manage_purchase() || role.can_manage_sales() || role.can_manage_inventory() {
         Ok(())
@@ -716,26 +701,26 @@ fn require_master_data_write(role: Role) -> Result<(), AppError> {
 }
 
 pub fn goods_response_json(goods: &Goods) -> Result<String, AppError> {
-    Ok(serde_json::to_string(&goods_dto(goods))
-        .map_err(|error| AppError::infrastructure(format!("序列化物料响应失败: {error}")))?)
+    serde_json::to_string(&goods_dto(goods))
+        .map_err(|error| AppError::infrastructure(format!("序列化物料响应失败: {error}")))
 }
 
 pub fn sku_response_json(sku: &Sku) -> Result<String, AppError> {
-    Ok(serde_json::to_string(&sku_dto(sku))
-        .map_err(|error| AppError::infrastructure(format!("序列化 SKU 响应失败: {error}")))?)
+    serde_json::to_string(&sku_dto(sku))
+        .map_err(|error| AppError::infrastructure(format!("序列化 SKU 响应失败: {error}")))
 }
 
 pub fn goods_merge_response_json(result: &GoodsMergeResult) -> Result<String, AppError> {
-    Ok(serde_json::to_string(&merge_result_dto(result.clone()))
-        .map_err(|error| AppError::infrastructure(format!("序列化物料合并响应失败: {error}")))?)
+    serde_json::to_string(&merge_result_dto(result.clone()))
+        .map_err(|error| AppError::infrastructure(format!("序列化物料合并响应失败: {error}")))
 }
 
 pub fn goods_with_sku_response_json(goods: &Goods, sku: &Sku) -> Result<String, AppError> {
-    Ok(serde_json::to_string(&GoodsWithDefaultSkuDto {
+    serde_json::to_string(&GoodsWithDefaultSkuDto {
         goods: goods_dto(goods),
         sku: sku_dto(sku),
     })
-    .map_err(|error| AppError::infrastructure(format!("序列化物料/SKU 响应失败: {error}")))?)
+    .map_err(|error| AppError::infrastructure(format!("序列化物料/SKU 响应失败: {error}")))
 }
 
 fn flags_from_dto(flags: GoodsFlagsDto) -> GoodsFlags {
@@ -917,5 +902,20 @@ fn binding_dto(binding: ProductSkuBinding) -> ProductSkuBindingDto {
         product_id: binding.product_id.as_uuid(),
         sku_id: binding.sku_id.as_uuid(),
         created_at: binding.created_at,
+    }
+}
+
+#[cfg(test)]
+mod scan_normalization_tests {
+    use super::normalize_scan_code;
+
+    #[test]
+    fn gtin_separators_are_removed_but_supplier_code_hyphens_are_preserved() {
+        assert_eq!(
+            normalize_scan_code("6901 2345-6789-0").unwrap(),
+            "6901234567890"
+        );
+        assert_eq!(normalize_scan_code(" sup-001_a ").unwrap(), "SUP-001_A");
+        assert!(normalize_scan_code("bad code!").is_err());
     }
 }

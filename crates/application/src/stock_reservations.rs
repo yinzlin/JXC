@@ -44,6 +44,7 @@ pub trait StockReservationRepository: Send + Sync {
         tenant_id: TenantId,
         id: StockReservationId,
     ) -> Result<Option<StockReservation>, AppError>;
+    #[allow(clippy::too_many_arguments)]
     async fn list(
         &self,
         tenant_id: TenantId,

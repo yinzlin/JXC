@@ -233,7 +233,7 @@ fn StrategyPanel(
                                     } else {
                                         let product_id = fixed_product_id
                                             .map(|id| id.to_string())
-                                            .unwrap_or_else(|| form_product_id());
+                                            .unwrap_or_else(&*form_product_id);
                                         if product_id.is_empty() {
                                             error.set(Some("请选择商品".into()));
                                             return;

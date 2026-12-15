@@ -78,7 +78,7 @@ impl MovingAverageCosting {
                 quantity: new_qty,
                 total_amount: new_amount,
                 avg_cost,
-                version: balance.version.checked_add(1).unwrap_or(i64::MAX),
+                version: balance.version.saturating_add(1),
             },
             CostMovement {
                 quantity,
@@ -143,7 +143,7 @@ impl MovingAverageCosting {
                     quantity: Qty4::ZERO,
                     total_amount: Money4::ZERO,
                     avg_cost: Price6::ZERO,
-                    version: balance.version.checked_add(1).unwrap_or(i64::MAX),
+                    version: balance.version.saturating_add(1),
                 },
                 CostMovement {
                     quantity,
@@ -173,7 +173,7 @@ impl MovingAverageCosting {
                 quantity: new_qty,
                 total_amount: new_amount,
                 avg_cost: balance.avg_cost,
-                version: balance.version.checked_add(1).unwrap_or(i64::MAX),
+                version: balance.version.saturating_add(1),
             },
             CostMovement {
                 quantity,

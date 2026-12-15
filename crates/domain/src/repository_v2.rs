@@ -313,6 +313,10 @@ pub struct GoodsDeleteImpact {
     pub bound_legacy_product_count: i64,
     pub sku_count: i64,
     pub sku_with_non_null_fk_count: i64,
+    /// 指向该物料且因 rename 审计不可变而无法置空的别名行数。
+    pub immutable_rename_alias_rows: i64,
+    /// 已合并到该物料的源物料数；删除目标会使源物料的合并指针悬空。
+    pub merged_source_goods_rows: i64,
 }
 
 impl GoodsDeleteImpact {
@@ -324,6 +328,8 @@ impl GoodsDeleteImpact {
             && self.legacy_order_line_rows == 0
             && self.expiry_alert_rows == 0
             && self.sku_with_non_null_fk_count == 0
+            && self.immutable_rename_alias_rows == 0
+            && self.merged_source_goods_rows == 0
     }
 
     /// 业务级删除阻断：仅当有未审核单据时阻断；有历史业务引用但均为已完成/关闭/作废单据时允许业务级删除。

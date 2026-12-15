@@ -136,7 +136,7 @@ pub fn ExternalMappingsPanel(user: CurrentUser, on_notice: EventHandler<String>)
     let mut entity_type = use_signal(|| "sku".to_string());
     let mut source_system = use_signal(String::new);
     let mut offset = use_signal(|| 0_i64);
-    let mut page = use_signal(|| empty_mapping_page());
+    let mut page = use_signal(empty_mapping_page);
     let mut loading = use_signal(|| true);
     let mut error = use_signal(|| None::<String>);
     let mut revision = use_signal(|| 0_u64);

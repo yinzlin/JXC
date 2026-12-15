@@ -272,6 +272,14 @@ fn issue_from_flow(
     }
 }
 
+fn fixed4(value: i128) -> String {
+    let negative = value < 0;
+    let digits = value.unsigned_abs();
+    let whole = digits / 10_000;
+    let fraction = digits % 10_000;
+    format!("{}{whole}.{fraction:04}", if negative { "-" } else { "" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,12 +434,4 @@ mod tests {
         assert_eq!(report.issues[0].sku_code, "SKU-X");
         assert_eq!(report.issues[0].batch_no, "OLD");
     }
-}
-
-fn fixed4(value: i128) -> String {
-    let negative = value < 0;
-    let digits = value.unsigned_abs();
-    let whole = digits / 10_000;
-    let fraction = digits % 10_000;
-    format!("{}{whole}.{fraction:04}", if negative { "-" } else { "" })
 }

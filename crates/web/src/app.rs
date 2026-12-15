@@ -45,21 +45,19 @@ pub fn App() -> Element {
                 Err(_) => user.set(None),
             }
             // 再获取系统时区设置
-            if let Ok(settings) = api.settings().await {
-                if let Some(tz_setting) =
+            if let Ok(settings) = api.settings().await
+                && let Some(tz_setting) =
                     settings.iter().find(|s| s.setting_key == "system.timezone")
-                {
-                    if let Some(tz_str) = tz_setting.value.as_str() {
-                        let offset = match tz_str {
-                            "Asia/Shanghai" | "UTC+8" | "Asia/Chongqing" => 8,
-                            "UTC+9" | "Asia/Tokyo" => 9,
-                            "UTC+0" | "UTC" => 0,
-                            "UTC-5" | "America/New_York" => -5,
-                            _ => 8,
-                        };
-                        timezone_offset.set(offset);
-                    }
-                }
+                && let Some(tz_str) = tz_setting.value.as_str()
+            {
+                let offset = match tz_str {
+                    "Asia/Shanghai" | "UTC+8" | "Asia/Chongqing" => 8,
+                    "UTC+9" | "Asia/Tokyo" => 9,
+                    "UTC+0" | "UTC" => 0,
+                    "UTC-5" | "America/New_York" => -5,
+                    _ => 8,
+                };
+                timezone_offset.set(offset);
             }
             checking.set(false);
         });

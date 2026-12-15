@@ -1505,10 +1505,10 @@ fn apply_image_file(
 }
 
 fn is_supported_image(name: &str, content_type: Option<&str>) -> bool {
-    if let Some(mime) = content_type {
-        if mime.starts_with("image/") {
-            return true;
-        }
+    if let Some(mime) = content_type
+        && mime.starts_with("image/")
+    {
+        return true;
     }
     let lower = name.to_ascii_lowercase();
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
@@ -1534,7 +1534,7 @@ fn guess_image_mime(name: &str) -> &'static str {
 /// 手写 base64 编码，避免为前端额外引入依赖。
 fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;

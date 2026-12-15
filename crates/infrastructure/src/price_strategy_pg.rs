@@ -45,7 +45,7 @@ impl TryFrom<PriceStrategyRow> for PriceStrategy {
     type Error = InfraError;
 
     fn try_from(row: PriceStrategyRow) -> Result<Self, Self::Error> {
-        let kind = PriceStrategyKind::from_str(&row.kind)
+        let kind = PriceStrategyKind::parse_code(&row.kind)
             .ok_or_else(|| InfraError::message(format!("无效价格策略类型: {}", row.kind)))?;
         let partner_role = row
             .partner_role
@@ -319,7 +319,7 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
-        let saved = load_strategy(&mut *tx, strategy.tenant_id, strategy.id)
+        let saved = load_strategy(&mut tx, strategy.tenant_id, strategy.id)
             .await?
             .ok_or_else(|| AppError::conflict("价格策略写入后无法读取"))?;
         append_snapshot_audit(
@@ -363,7 +363,7 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(saved);
         }
-        let previous = load_strategy(&mut *tx, strategy.tenant_id, strategy.id)
+        let previous = load_strategy(&mut tx, strategy.tenant_id, strategy.id)
             .await?
             .ok_or_else(|| DomainError::not_found("价格策略不存在"))?;
         let result = sqlx::query(
@@ -383,7 +383,7 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
         if result.rows_affected() == 0 {
             return Err(DomainError::not_found("价格策略不存在").into());
         }
-        let saved = load_strategy(&mut *tx, strategy.tenant_id, strategy.id)
+        let saved = load_strategy(&mut tx, strategy.tenant_id, strategy.id)
             .await?
             .ok_or_else(|| AppError::conflict("价格策略更新后无法读取"))?;
         let operation = if previous.active && !saved.active {
@@ -432,7 +432,7 @@ impl PriceStrategyWritePort for PgPriceStrategyWriter {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(());
         }
-        let previous = load_strategy(&mut *tx, tenant_id, id)
+        let previous = load_strategy(&mut tx, tenant_id, id)
             .await?
             .ok_or_else(|| DomainError::not_found("价格策略不存在"))?;
         let result = sqlx::query("DELETE FROM price_strategies WHERE tenant_id=$1 AND id=$2")

@@ -405,7 +405,7 @@ impl ScaleWritePort for PgScaleStore {
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
-        let saved = load_scale_code(&mut *tx, code.tenant_id, code.id)
+        let saved = load_scale_code(&mut tx, code.tenant_id, code.id)
             .await?
             .ok_or_else(|| AppError::conflict("电子秤 PLU 写入后无法读取"))?;
         append_snapshot_audit(

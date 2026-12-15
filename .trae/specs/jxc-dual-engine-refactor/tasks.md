@@ -159,6 +159,18 @@
   - 验证证据：SQLite `goods_v2` 16/16（新增 `legacy_create_with_default_sku_is_bound_and_idempotent`、`legacy_name_unit_and_active_sync_preserves_independent_packaging`、`legacy_active_sync_reuses_open_bill_deactivation_guard`）；真实 HTTP `goods_http_sqlite` 9/9（新增 `legacy_create_and_name_unit_active_sync_through_real_http_api`、`legacy_product_category_filter_uses_bound_goods_and_descendants`、`legacy_product_update_explicitly_syncs_bound_goods_and_uses_sku_plu_scope`）；PG 新增 `legacy_create_name_unit_active_sync_and_summary_roundtrip` ignored 场景通过；Web 21/21；`cargo check --workspace --tests` 与 `git diff --check` 通过。19 个改动文件（1836 行新增、68 行删除），覆盖领域/仓储/应用/HTTP/Web 双端。
   - 隔离全新临时库 3101 浏览器走查（`C:\Users\Administrator\AppData\Local\Temp\jxc-task5-walkthrough\jxc-task5f-fresh.db`）：三轮均 PASS（无控制台错误）。第一轮：admin/DevOnly!2026 登录后，在"商品列表"新建 `WALK-LEGACY-NAME`（单位 箱、进价 30、售价 42），保存后"物料与 SKU"页立即可见自动创建的 goods `10000000 WALK-LEGACY-NAME`（单位 箱）和默认 SKU `10000000`（换算率 1:1.000000）。第二轮：编辑旧商品改名为 `WALK-UPDATED-NAME`、单位改为 盒 后保存，列表立即刷新；进入物料页确认 goods 名称和单位同步为 `WALK-UPDATED-NAME / 盒`；关键词搜索输入 `WALK-UPDATED` 仍能命中旧商品行（证明 goods.name 子查询匹配生效）。第三轮：在物料页停用 goods（空库无开放单据不拦截），旧商品详情页状态立即更新为"停用"，且共享字段（名称 WALK-UPDATED-NAME、单位 盒、参考进价 30、售价 42）完整显示。未触碰 `.dev-data/jxc-dev.db` 和 `.dev-data/jxc-v2-dev.db`。3101 已停止，3100 以 `.dev-data/jxc-v2-dev.db` 恢复且 `/health/ready=ready`。
   - 尚未完成：旧商品删除仅停用 goods，不真正删除 goods（如要 goods_delete 需扩展 `GoodsRepository` 并迁移历史引用，影响面大）；价格策略 `price_strategies` / 电子秤 `scale_devices` 中 goods_id 外键在 goods 停用后 FK 约束是否允许需 review；旧商品列表当前只按 goods 共享值覆盖，多旧商品场景不自动选主；其他旧入口（采购/销售订单页面残留字段、批次追踪、外部映射旧 API 兼容路径）全面新模型切换仍未覆盖。因此 Task 5 继续保持 `in_progress`，不得宣称 Task 5 整体或 TR-5.3 全部完成。
+  - 2026-12-16 删除闭环与质量收尾：旧商品删除已接入 goods 删除用例，事务内按 `goods_delete_impact` 自动选择 Physical（零业务引用，删除 goods+skus）或 Business（存在库存/单据等历史引用，停用 goods/skus），并写 goods/sku 审计与幂等快照；`goods_v2` 19/19 覆盖物理删除、业务删除保留库存引用及同键重放，修复重放读取 SKU 时沿用旧列名 `active` 的问题。`cargo fmt --all -- --check` 与 `cargo clippy --workspace --all-targets --all-features -- -D warnings` 均通过。
+  - **Task 5 收口边界决定（2026-12-16，用户确认）**：
+    1. **多旧商品不选主，goods 是共享主数据的唯一事实源。** 多个旧商品可经各自 SKU 绑定同一 goods；不新增 primary 旧商品字段，也不按最早绑定/最近更新自动选主。名称、规格、分类、单位、启停及共享参考价以 goods 为准；各旧商品保留独立 `product_id` 载体、别名、条码、往来关系与历史单据引用。因此“多旧商品自动选主”从 Task 5 待办中移除，明确列为**不做**，不再作为关闭条件。
+    2. **图片与参考价维持新旧双轨。** 新版旧商品编辑页已从 goods 读取图片/两个参考价，并通过 `sync_to_goods=true` + 字段级 `sync_goods_fields` 仅提交实际变化字段（`catalog_ui.rs`），并非“图片完全不同步”；省略 `sync_to_goods`/`sync_goods_fields` 的旧 API 客户端仍只写旧 `products`/`attributes`，保持旧行为。`GET /api/products/{id}` 的 `image_url` 与 `attributes` 仍是 legacy 载体字段，共享口径以 goods 详情为准；列表按既有约定不返回图片。旧商品创建时 `create_shared_goods` 默认 true，会把图片/参考价带入新建 goods；`ensure-default`/`ensure-legacy-product` 仅在 goods 缺图时用旧商品图片补齐，不反向覆盖已有物料图片。
+    3. **Task 5 的关闭条件收窄为**：上述共享模型与双轨契约有回归测试和文档说明；TR-5.1/5.2/5.3 列举的别名、条码、PLU、往来单位商品编码均可在绑定/未绑定场景正确工作；旧商品创建、编辑、删除与共享字段同步无回归；主数据审计覆盖已接入的创建/更新/合并/删除。**不再要求**所有采购/销售/报表/批次/外部映射旧页面在 Task 5 内完成新模型切换，这些统一归入 Task 16 的 Web/API 整合；新价格表与 BOM 分别属于 Task 14，不在此重复实现。
+    4. **关闭前剩余的具体动作**：补一条绑定商品 GET 共享字段与 legacy 图片/attributes 双轨语义的 HTTP 断言（避免后续误把 DTO 旧字段当共享源）；复核 `price_strategies`/`scale_devices` 在 goods 停用/删除时的 FK 行为并记录结论；将上述双轨口径同步到 `docs/api.md`/code-wiki（Task 18 统一校准前先记录在此）。完成这些后可将 Task 5 标记 completed，TR-5.4 维持既有 4/5 自评，视觉打磨仍归 Task 16。
+  - 2026-12-16 Task 5 收尾动作完成（HTTP 双轨 + FK 复核）：
+    - **HTTP 双轨回归已补**：`bound_product_detail_keeps_legacy_image_and_attributes_until_explicit_sync` 覆盖：直接改 goods 后旧商品 GET 的 name/spec 被共享值覆盖，而 `image_url` 与 `attributes.reference_*` 保留 legacy 存储；`sync_to_goods=false` 的旧客户端写入不回写 goods；`sync_to_goods=true` + 字段级 `sync_goods_fields` 只同步图片/参考价，不覆盖物料侧并发修改的名称/规格。`goods_http_sqlite` 10/10。
+    - **FK 复核结论**：`price_strategies.sku_id`、`product_scale_codes.sku_id`、`product_barcodes.sku_id`、`product_partner_links.goods_id`、`product_aliases.goods_id` 均为可空关联；Physical 与 Business 删除路径都会先按 SKU/goods 范围 `SET NULL`，**goods 停用不删除主键，不受 FK 限制；price/scale 不存在额外阻断**。`scale_devices` 只被 `product_scale_codes.scale_device_id` 以 `ON DELETE CASCADE` 引用，与 goods/skus 无直接 FK。
+    - **复核发现并修复两个真实物理删除缺口**：(a) `source='rename'` 别名受不可变触发器保护，不能 `SET NULL`，而 PG `product_aliases.goods_id` 是真实复合 FK，原实现会让删除落到数据库 FK 错误；(b) 已合并源物料的 `goods.merged_to_goods_id` 引用目标物料，原 impact 未统计，删除目标会被 PG 自引用 FK 拒绝 / 在 SQLite 留下悬空指针。`GoodsDeleteImpact` 新增 `immutable_rename_alias_rows`、`merged_source_goods_rows`，双端 `allows_physical_delete()` 均计入，事务内复查并返回明确中文冲突；Business 模式保留这些行及其引用（不删 goods，不触发 FK），且现有 SQL 已跳过 rename 的 UPDATE。
+    - **测试**：SQLite `goods_v2` 21/21（新增 rename 别名、合并源两个阻断场景，验证错误原因与物料保留）；PG `postgres.rs` 新增/扩展对应 ignored 场景（合并目标删除阻断、rename FK 阻断），`cargo check -p jxc-infrastructure --no-default-features --features postgres --tests` 通过。**PG 场景本轮未实跑**：本机 PG19 服务存在，但 `JXC_INFRA_TEST_DATABASE_URL` 未配置，文档中的两组本地凭据均认证失败；需在可用的一次性 `_test` 库执行 `cargo test ... --test postgres -- --ignored --test-threads=1` 后才能宣称双端实测通过。
+    - **剩余文档动作**：将双轨口径同步到 `docs/api.md`/code-wiki，归入 Task 18 统一校准；不再影响 Task 5 代码与测试收口。鉴于 PG 新增场景尚未实跑，Task 5 暂保留 `in_progress`，待 PG 验证后标记 completed。
 
 ## Task 6: 建立批次库存、预占与不可变库存台账
 - **Status**: `in_progress`
@@ -232,20 +244,44 @@
   - 验证命令：`cargo test -p jxc-domain --lib` 33 passed；`cargo test -p jxc-infrastructure --no-default-features --features sqlite` 全绿；`stock_bill_http_sqlite` 5 passed；PG `postgres`/`ledger_pg_v2`/`stock_bill_pg_v2`/`reservation_pg_v2` ignored 测试在 `jxc_v2_infra_test` 全部通过；`cargo check --workspace` 通过。
   - 尚未完成：Web 页面（单据列表/详情/录入，TR-7.4 未评分）；在途调拨、部分到货/在途差异、盘点冻结策略、效期拦截与放行属于 Task 9，仍未完成。因此 Task 7 仍不能整体标记 completed。
 
-## Task 8: 实现按仓移动加权平均与期初建账
-- **Status**: `pending`
+## Task 8: 移动加权平均、期初建账与成本对账（拆分为 8A / 8B）
+- **Status**: `in_progress`（8A 计价与对账主体已完成、验收未闭环；8B 未开始）
 - **Priority**: `high`
 - **Depends On**: Task 7
 - **Description**:
-  - 新建 stock_cost_flow，库存行保存 total_amount/avg_cost；实现移动加权入库、出库、尾差、清零和暂估负库存。
-  - 将审核记账与成本计算放在同一事务，写交易价和成本快照；提供按仓成本重算与对账查询。
-  - 重构期初库存为仓库 + SKU + 批次 + 成本，生成可审计的期初单据/成本流水或设计认可的初始化记录；期初完成后锁定。
-  - 保留往来期初能力并接入新合作伙伴模型。
-- **Acceptance Criteria Addressed**: AC-3, AC-8, AC-14
+  - **8A（移动平均与成本对账）**：`stock_cost_flow`、库存行 `total_amount/avg_cost`、移动加权入库/出库/尾差/清零/暂估负库存；审核记账与成本同事务，交易价与成本快照分离；按仓/SKU/批次的成本汇总与只读对账。
+  - **8B（期初建账）**：重构期初库存为仓库 + SKU + 批次 + 成本，生成可审计的期初单据/成本流水或设计认可的初始化记录；期初完成后锁定，之后只能通过调整单修正；保留往来期初能力并接入新合作伙伴模型。
+- **Acceptance Criteria Addressed**: AC-3, AC-8, AC-14（8A）；AC-8, AC-14（8B）
+
+### Task 8A: 按仓移动加权平均与成本对账
+- **Status**: `in_progress`（核心实现与双端测试已完成，剩成本重算/修复与 AC-8 总验收）
+- **Priority**: `high`
+- **Depends On**: Task 7
+- **Completed Evidence**:
+  - 0026 双端迁移建立 `stocks/stock_cost_flows`；领域 `CostBalance`/`MovingAverageCosting` 覆盖加权入库、出库结转、最后一笔清尾差、零库存重入、负库存与来源成本覆盖；当前领域 `costing` 5/5。
+  - SQLite `SqliteStockLedger`（`BEGIN IMMEDIATE` + 版本校验）与 PG `PgStockLedger`（行锁 + numeric 定点映射）均在同一事务写数量/成本流水；`ledger_v2`、`ledger_pg_v2`、`stock_bill_v2`、`stock_bill_pg_v2`、`reservation_*` 验证入库 10 + 出库/预占消耗后的数量、金额、单位成本与幂等重放。
+  - 采购/销售退货支持来源成本覆盖；单据执行保存交易价、成本价与累计成本快照；旧订单收货/发货已切换到新账本并回填单据追溯。
+  - 只读库存对账 `GET /api/v2/stocks/reconciliation` 已实现：数量对流水净额、金额对未冲销成本净额、逐笔 `qty_after` 重算、孤儿流水；应用层 i128 聚合，SQL 层仓库授权过滤。`stock_reconciliation_v2` / `stock_reconciliation_pg` 验证正常账簿零误报及注入差异定位。
+- **Remaining**:
+  - 自动成本重算/修复服务未实现；当前只提供只读对账，差异须经审批调整或冲销处理。
+  - 需补 TR-8.2 口径的按“仓库 + SKU + 批次”成本汇总专项双端断言、重复执行/并发下成本流水不重复的汇总证据，以及 AC-8 要求的“差异巡检为零”完整验收记录。
+  - 暂估负库存的完整月末处理属于 Task 12；8A 只保证现有移动平均与负库存策略语义。
 - **Test Requirements**:
-  - `rule` TR-8.1: A/B 仓不同均价的固定样例结果精确到四位金额/六位成本，出库、清零、再入库和最后一笔尾差测试通过。
-  - `rule` TR-8.2: 成本流水按仓库 + SKU + 批次汇总等于库存数量/金额，重复执行不产生重复成本。
-  - `rule` TR-8.3: 期初重复提交被拒绝，数量 × 成本与总金额误差符合尾差规则，期初后只能通过调整单修正。
+  - `rule` TR-8.1: A/B 仓不同均价的固定样例结果精确到四位金额/六位成本，出库、清零、再入库和最后一笔尾差测试通过。**已有领域与双端账本证据，待汇总到 AC-8。**
+  - `rule` TR-8.2: 成本流水按仓库 + SKU + 批次汇总等于库存数量/金额，重复执行不产生重复成本。**主体已覆盖，需补批次维度专项汇总与验收记录。**
+
+### Task 8B: 期初库存与往来期初重建
+- **Status**: `pending`
+- **Priority**: `high`
+- **Depends On**: Task 7（可与 8A 剩余工作并行）
+- **Description**:
+  - 将现有 `opening` 旧商品期初行（`warehouse_id + product_id + quantity + unit_cost`）扩展或重建为 `warehouse_id + sku_id + batch_no + expire_date + quantity + unit_cost`，经 `product_sku_bindings` 兼容旧商品导入；未绑定旧商品按既有规则明确拒绝或引导绑定，不猜测合并。
+  - 期初确认生成可追溯的期初单据/库存与成本流水（或设计认可的等价初始化记录），保证数量、成本与后续移动平均余额连续；期初完成后锁定，重复提交被拒绝，之后只能通过其他入库/成本调整单修正。
+  - 往来期初保留并接入新合作伙伴模型；明确总账未接入前的往来余额口径与报表边界。
+  - Web 期初页支持选择物料/SKU、批次、效期和成本，展示校验错误与期初锁定状态；SQLite/PG 双端事务、幂等与并发初始化语义一致。
+- **Test Requirements**:
+  - `rule` TR-8.3: 期初重复提交被拒绝，数量 × 成本与总金额误差符合尾差规则，期初后只能通过调整单修正；双端验证期初库存/成本流水、旧商品绑定兼容、批次/效期、租户与仓库权限。
+  - 新增期初并发/同幂等键重放、期初后盘点/出库成本连续、未绑定旧商品不被静默合并的测试。
 
 ## Task 9: 完成调拨、盘点、报损报溢与效期作业
 - **Status**: `in_progress`
@@ -291,9 +327,17 @@
   - `rubric` TR-9.4: 仓储作业 Web 流程；scale 1-5；anchors 1 = 不能录入实盘/到货，3 = 可操作但缺少差异反馈，5 = 全流程清晰且移动端可完成审核；threshold >= 4。
 
 ## Task 10: 实现退货、成本调整、反审核与期间冲销基础
-- **Status**: `pending`
+- **Status**: `pending`（退货原成本回冲已在 Task 7/9 提前完成；成本调整、反审核与期间锁未开始）
 - **Priority**: `medium`
 - **Depends On**: Task 9
+- **已提前完成并验证的子项**:
+  - 销售退货强制来源单/来源明细与累计可退数量，按原出库成本回冲；采购退货按原入库成本冲减；`LedgerEntry.cost_override` 与 `MovingAverageCosting::issue_at_source_cost` 保证不使用当前均价替代。
+  - 退货数量不得超过剩余可退数量，超退、无来源和跨单/跨 SKU 在提交或执行时被拒绝；SQLite/PG 与真实 HTTP 均有回归证据（见 Task 7/9）。
+  - 0027 已建立 `accounting_periods` 表（租户+月份唯一、open/closed 状态字段），但**尚无结账/反结账 API、锁期间校验或审计，不能视为 TR-10.3 已完成**。
+- **本任务剩余范围**:
+  - 只调金额不调数量的成本调整单；反关闭/反审核前置检查和反向流水；原流水只标记冲销关系，不删除。
+  - 会计期间结账、反结账、跨期补单控制与审计；明确已有 `accounting_periods` 表的迁移复用，不重复建表。
+  - TR-10.1 中退货部分已完成，新增工作聚焦成本调整与反审核；TR-10.2/10.3 全部待做。
 - **Description**:
   - 实现销售退货按原出库成本回冲、采购退货按原入库成本冲减，并关联来源明细。
   - 实现只调金额不调数量的成本调整单、反关闭/反审核前置检查和反向流水；原流水只标记冲销关系，不删除。
@@ -333,9 +377,17 @@
   - `rule` TR-12.3: 双引擎对同一数据集生成相同的月结数量、单价和金额。
 
 ## Task 13: 完成外部映射、智能匹配、导入批次与核对回滚
-- **Status**: `pending`
+- **Status**: `pending`（手工外部映射垂直切片及 Web 管理已完成；智能匹配/导入批次/核对回滚未开始）
 - **Priority**: `medium`
 - **Depends On**: Task 8
+- **已提前完成并验证的子项**:
+  - `external_entity_mapping` 支持 goods/SKU/partner/warehouse 四类目标，SQLite/PG 事务内校验租户归属；来源键/目标查询、筛选分页、绑定/解绑、幂等重放与冲突 409 已完成。
+  - 管理员手工绑定/解绑已有 Web 入口（物料与 SKU 页“外部编码”页签），列表支持类型/来源系统筛选；真实 HTTP 与 SQLite/PG 集成测试覆盖。
+  - 现有 `server/src/importer.rs` 的基础资料/旧单据 CSV 导入属于首版兼容导入，**不是**本任务的 `import_batch/import_staging` 批次、冲突队列与可回滚导入体系，不能计入 TR-13.1/13.2 的批次语义。
+- **本任务剩余范围**:
+  - `import_batch`、`import_staging`、来源单据幂等与原始 JSON/行号/错误留存；归一化、强键匹配、弱键评分、候选差异和人工确认队列；单位换算校验。
+  - 期初、主数据、只读历史归档与运行中单据的导入策略；四项核对、受控批次回滚/已记账冲销；Web 导入向导与冲突处理。
+  - TR-13.1 的“已确认映射优先”可复用现有映射表，但多候选评分阈值与自动绑定限制尚未实现。
 - **Description**:
   - 建立 import_batch、import_staging、external_entity_mapping 和来源单据幂等表，支持 goods/sku/partner/warehouse。
   - 实现归一化、强键匹配、弱键评分、候选差异、人工确认、单位换算校验和冲突队列。

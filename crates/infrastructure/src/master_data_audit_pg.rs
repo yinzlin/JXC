@@ -67,6 +67,7 @@ fn operation_for_active_change(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn append_snapshot_audit<T: Serialize>(
     tx: &mut PgConnection,
     previous: Option<&T>,
@@ -121,6 +122,7 @@ pub(crate) async fn append_snapshot_audit<T: Serialize>(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn append_changes(
     tx: &mut PgConnection,
     tenant_id: TenantId,

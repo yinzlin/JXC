@@ -25,6 +25,7 @@ pub trait ExpiryNotificationRepository: Send + Sync {
     /// events in the same database transaction. Returns the number of events.
     async fn scan_expiry_alerts(&self, now: DateTime<Utc>) -> Result<u64, AppError>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn list_alerts(
         &self,
         tenant_id: TenantId,
@@ -57,6 +58,7 @@ pub trait ExpiryNotificationRepository: Send + Sync {
         warehouse_ids: &BTreeSet<WarehouseId>,
     ) -> Result<u64, AppError>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_alert(
         &self,
         tenant_id: TenantId,
@@ -73,6 +75,7 @@ pub trait ExpiryNotificationRepository: Send + Sync {
         tenant_id: TenantId,
     ) -> Result<Option<ExpiryWebhookConfig>, AppError>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn save_webhook_config(
         &self,
         tenant_id: TenantId,
@@ -251,9 +254,7 @@ impl ExpiryNotificationService {
     ) -> Result<ExpiryWebhookConfigDto, AppError> {
         require_admin(actor.role)?;
         let endpoint_url = request.endpoint_url.trim();
-        if request.enabled {
-            validate_webhook_url(endpoint_url)?;
-        } else if !endpoint_url.is_empty() {
+        if request.enabled || !endpoint_url.is_empty() {
             validate_webhook_url(endpoint_url)?;
         }
         let secret = request.signing_secret.as_deref().map(str::trim);

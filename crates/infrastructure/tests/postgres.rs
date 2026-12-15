@@ -437,12 +437,12 @@ async fn goods_simple_create_idempotent_search_and_deactivation_match_sqlite() {
         .await
         .unwrap();
     assert!(
-        repo.find_goods(tenant, goods.id)
+        !repo
+            .find_goods(tenant, goods.id)
             .await
             .unwrap()
             .unwrap()
             .active
-            == false
     );
     assert!(repo.find_sku(tenant, sku.id).await.unwrap().unwrap().active);
     pool.close().await;
@@ -1343,6 +1343,134 @@ async fn goods_merge_and_scan_match_sqlite_transaction_semantics() {
         .unwrap();
     assert!(replay.replayed);
     assert!(replay.response_json.is_some());
+
+    // 合并源仍通过 merged_to_goods_id 引用目标，物理删除目标必须被阻断。
+    let delete_impact = repo.delete_impact(tenant, target.id).await.unwrap();
+    assert_eq!(delete_impact.merged_source_goods_rows, 1);
+    assert!(!delete_impact.allows_physical_delete());
+    let delete_error = repo
+        .delete_goods(
+            tenant,
+            target.id,
+            jxc_domain::GoodsDeleteMode::Physical,
+            jxc_domain::UserId::from(actor),
+            "pg-delete-merged-target-0001",
+        )
+        .await
+        .unwrap_err();
+    assert!(delete_error.to_string().contains("合并到该物料"));
+    assert!(repo.find_goods(tenant, target.id).await.unwrap().is_some());
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn goods_physical_delete_is_blocked_by_immutable_rename_alias_fk() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let unit_id = UnitId::new();
+    let actor = Uuid::now_v7();
+    let product_id = ProductId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 删除改名别名')")
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES ($1,$2,'admin','unused','管理员','admin',TRUE)",
+    )
+    .bind(actor)
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES ($1,$2,'PCS','枚')")
+        .bind(unit_id.as_uuid())
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let repo = PgGoodsRepository::new(pool.clone());
+    let mut goods = Goods::new(
+        tenant,
+        "G-PG-RENAME-DELETE",
+        "PG 改名删除",
+        None,
+        "枚",
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    goods.base_unit_id = Some(unit_id);
+    repo.create_goods(&goods).await.unwrap();
+
+    let product_unit_id = Uuid::now_v7();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO products (id,tenant_id,sku,name,unit,base_unit_id) \
+         VALUES ($1,$2,'P-PG-RENAME-DELETE','历史商品','枚',$3)",
+    )
+    .bind(product_id.as_uuid())
+    .bind(tenant.as_uuid())
+    .bind(product_unit_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO product_units (id,tenant_id,product_id,name,factor_to_base,is_base,active) \
+         VALUES ($1,$2,$3,'枚','1',TRUE,TRUE)",
+    )
+    .bind(product_unit_id)
+    .bind(tenant.as_uuid())
+    .bind(product_id.as_uuid())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let now = Utc::now();
+    sqlx::query(
+        "INSERT INTO product_aliases \
+         (id,tenant_id,owner_id,goods_id,alias_type,name,sort_order,source,active,historical_changed_at,created_at,updated_at) \
+         VALUES ($1,$2,$3,$4,'name','历史改名',1,'rename',TRUE,$5,$5,$5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(tenant.as_uuid())
+    .bind(product_id.as_uuid())
+    .bind(goods.id.as_uuid())
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let impact = repo.delete_impact(tenant, goods.id).await.unwrap();
+    assert_eq!(impact.immutable_rename_alias_rows, 1);
+    assert!(!impact.allows_physical_delete());
+    let error = repo
+        .delete_goods(
+            tenant,
+            goods.id,
+            jxc_domain::GoodsDeleteMode::Physical,
+            jxc_domain::UserId::from(actor),
+            "pg-delete-rename-alias-0001",
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("改名别名"));
+    assert!(repo.find_goods(tenant, goods.id).await.unwrap().is_some());
     pool.close().await;
 }
 

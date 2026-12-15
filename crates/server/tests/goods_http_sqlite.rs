@@ -850,6 +850,163 @@ fn legacy_create_and_name_unit_active_sync_through_real_http_api() {
 }
 
 #[test]
+fn bound_product_detail_keeps_legacy_image_and_attributes_until_explicit_sync() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let _login = server.login(&admin, "admin");
+
+    // 创建时图片/参考价会同时带入 goods，作为双轨的共同起点。
+    let created: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "http-dual-track-create-0001",
+        json!({
+            "sku": "HTTP-DUAL-TRACK-1",
+            "name": "双轨测试商品",
+            "specification": "旧规格",
+            "unit": "枚",
+            "category_id": null,
+            "image_url": "data:image/png;base64,TEVHQUNZ",
+            "attributes": {
+                "purchase_allowed": true,
+                "sales_allowed": true,
+                "production_consumable": false,
+                "manufactured": false,
+                "track_inventory": true,
+                "allow_negative_stock": false,
+                "tax_rate": "0",
+                "reference_purchase_price": "10.00",
+                "reference_sale_price": "12.00"
+            },
+            "create_shared_goods": true
+        }),
+    );
+    let bindings: Vec<jxc_contracts::ProductSkuBindingDto> =
+        decode(server.get(&admin, "/api/v2/product-sku-bindings"));
+    let binding = bindings
+        .into_iter()
+        .find(|item| item.product_id == created.id)
+        .unwrap();
+    let sku: SkuDto = decode(server.get(&admin, &format!("/api/v2/skus/{}", binding.sku_id)));
+    let goods_path = format!("/api/v2/goods/{}", sku.goods_id);
+    let goods: GoodsDto = decode(server.get(&admin, &goods_path));
+
+    // 直接更新共享 goods：名称/规格/图片/参考价变化，但不经过旧商品写接口。
+    let mut updated_goods = serde_json::to_value(&goods).unwrap();
+    updated_goods["name"] = json!("物料侧新名称");
+    updated_goods["spec_base"] = json!("物料侧新规格");
+    updated_goods["image_url"] = json!("data:image/png;base64,TkVXU0hBUkVk");
+    updated_goods["reference_purchase_price"] = json!("20.00");
+    updated_goods["reference_sale_price"] = json!("25.00");
+    let goods_updated: GoodsDto = server.write(
+        &admin,
+        Method::PUT,
+        &goods_path,
+        "http-dual-track-goods-update-0001",
+        updated_goods,
+    );
+    assert_eq!(goods_updated.name, "物料侧新名称");
+
+    // 旧商品 GET：共享字段覆盖，legacy image_url/attributes 仍是旧存储值。
+    let legacy_path = format!("/api/products/{}", created.id);
+    let detail: jxc_contracts::ProductDto = decode(server.get(&admin, &legacy_path));
+    assert_eq!(detail.name, "物料侧新名称");
+    assert_eq!(detail.specification.as_deref(), Some("物料侧新规格"));
+    assert_eq!(
+        detail.image_url.as_deref(),
+        Some("data:image/png;base64,TEVHQUNZ"),
+        "未显式同步时，旧商品 DTO 的 image_url 必须保留 legacy 存储"
+    );
+    assert_eq!(
+        detail.attributes.reference_purchase_price,
+        Some("10.00".parse().unwrap())
+    );
+    assert_eq!(
+        detail.attributes.reference_sale_price,
+        Some("12.00".parse().unwrap())
+    );
+
+    // 旧客户端省略 sync_to_goods：只写 legacy 字段，不回写共享 goods。
+    let legacy_only: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::PUT,
+        &legacy_path,
+        "http-dual-track-legacy-only-0001",
+        json!({
+            "name": detail.name,
+            "specification": detail.specification,
+            "unit": detail.unit,
+            "active": detail.active,
+            "category_id": detail.category_id,
+            "attributes": {
+                "purchase_allowed": true,
+                "sales_allowed": true,
+                "production_consumable": false,
+                "manufactured": false,
+                "track_inventory": true,
+                "allow_negative_stock": false,
+                "tax_rate": "0",
+                "reference_purchase_price": "30.00",
+                "reference_sale_price": "35.00"
+            },
+            "image_url": "data:image/png;base64,TEVHQUNZTI5F",
+            "sync_to_goods": false
+        }),
+    );
+    assert_eq!(
+        legacy_only.image_url.as_deref(),
+        Some("data:image/png;base64,TEVHQUNZTI5F")
+    );
+    let goods_after_legacy: GoodsDto = decode(server.get(&admin, &goods_path));
+    assert_eq!(
+        goods_after_legacy.image_url.as_deref(),
+        Some("data:image/png;base64,TkVXU0hBUkVk"),
+        "sync_to_goods=false 不得把旧图片回写 goods"
+    );
+    assert_eq!(
+        goods_after_legacy.reference_purchase_price,
+        Some("20.00".parse().unwrap()),
+        "sync_to_goods=false 不得把旧参考价回写 goods"
+    );
+
+    // 新 Web 的字段级同步：只提交图片与参考价，共享名称/规格保持物料侧并发值。
+    let shared_sync: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::PUT,
+        &legacy_path,
+        "http-dual-track-explicit-sync-0001",
+        json!({
+            "name": goods_after_legacy.name,
+            "specification": goods_after_legacy.spec_base,
+            "unit": goods_after_legacy.base_unit_name,
+            "active": goods_after_legacy.active,
+            "category_id": goods_after_legacy.category_id,
+            "attributes": legacy_only.attributes,
+            "image_url": "data:image/png;base64,UkVTWU5DSU5HRk9UTw==",
+            "sync_to_goods": true,
+            "sync_goods_fields": ["image_url", "reference_purchase_price", "reference_sale_price"]
+        }),
+    );
+    assert_eq!(shared_sync.name, "物料侧新名称");
+    let goods_final: GoodsDto = decode(server.get(&admin, &goods_path));
+    assert_eq!(
+        goods_final.image_url.as_deref(),
+        Some("data:image/png;base64,UkVTWU5DSU5HRk9UTw==")
+    );
+    assert_eq!(
+        goods_final.reference_purchase_price,
+        Some("30.00".parse().unwrap())
+    );
+    assert_eq!(
+        goods_final.reference_sale_price,
+        Some("35.00".parse().unwrap())
+    );
+    assert_eq!(goods_final.name, "物料侧新名称");
+    assert_eq!(goods_final.spec_base.as_deref(), Some("物料侧新规格"));
+}
+
+#[test]
 fn legacy_product_update_explicitly_syncs_bound_goods_and_uses_sku_plu_scope() {
     let server = TestServer::start();
     let admin = server.client();

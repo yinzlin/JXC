@@ -559,11 +559,7 @@ impl StockBillService {
             .repository
             .list(actor.tenant_id, &readable, filter, pagination)
             .await?;
-        let items = result
-            .items
-            .iter()
-            .map(|item| stock_bill_list_item_dto(item))
-            .collect();
+        let items = result.items.iter().map(stock_bill_list_item_dto).collect();
         Ok(Page::new(
             items,
             result.total,

@@ -868,8 +868,8 @@ async fn advance_sku_sequence(conn: &mut SqliteConnection, tenant_id: Uuid) -> R
 // 工具
 // ────────────────────────────────────────────────────────────
 
-fn lookup<'a, K>(
-    map: &'a std::collections::HashMap<K, Uuid>,
+fn lookup<K>(
+    map: &std::collections::HashMap<K, Uuid>,
     key: &K,
     kind: &str,
     field: &str,
@@ -878,12 +878,13 @@ where
     K: std::hash::Hash + std::cmp::Eq + std::fmt::Debug,
 {
     map.get(key).copied().ok_or_else(|| {
+        let key = format!("{key:?}");
         anyhow::anyhow!(
             "无法解析 {}：{} '{}' 在导入文件中存在但无法匹配到目标租户已有数据 \
                  （请确认导入顺序：基础资料必须先于业务单据导入）",
             kind,
             field,
-            format!("{:?}", key)
+            key
         )
     })
 }
