@@ -179,6 +179,13 @@ pub trait GoodsRepository: Send + Sync {
         tenant_id: TenantId,
         product_id: ProductId,
     ) -> Result<Option<ProductSkuBinding>, crate::DomainError>;
+    /// 解除单个旧商品与 SKU/goods 的桥接，并清空该商品自有别名、条码、往来关系、
+    /// PLU 和价格策略上的共享关联；不影响其他旧商品或 goods/SKU 本体。
+    async fn detach_product_from_goods(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<(), crate::DomainError>;
     /// 旧商品列表按当前页 ID 批量读取绑定物料展示字段，避免加载全量主数据或逐行查询。
     async fn find_goods_specs_for_products(
         &self,

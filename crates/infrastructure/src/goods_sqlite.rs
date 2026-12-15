@@ -1064,6 +1064,37 @@ impl GoodsRepository for SqliteGoodsRepository {
         Ok(binding)
     }
 
+    async fn detach_product_from_goods(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<(), DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(domain_db_error)?;
+        // 只清除当前旧商品自有的共享关联。rename 别名受不可更新触发器保护，
+        // 其 goods_id 保留；其余行在解绑后继续由旧 product_id 链路使用。
+        for sql in [
+            "DELETE FROM product_sku_bindings WHERE tenant_id=?1 AND product_id=?2",
+            "UPDATE product_aliases SET goods_id=NULL WHERE tenant_id=?1 AND owner_id=?2 AND COALESCE(source,'') <> 'rename'",
+            "UPDATE product_barcodes SET sku_id=NULL WHERE tenant_id=?1 AND product_id=?2",
+            "UPDATE product_partner_links SET goods_id=NULL WHERE tenant_id=?1 AND product_id=?2",
+            "UPDATE product_scale_codes SET sku_id=NULL WHERE tenant_id=?1 AND product_id=?2",
+            "UPDATE price_strategies SET sku_id=NULL WHERE tenant_id=?1 AND product_id=?2",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant_id.to_string())
+                .bind(product_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_write_error)?;
+        }
+        tx.commit().await.map_err(domain_db_error)?;
+        Ok(())
+    }
+
     async fn find_goods_specs_for_products(
         &self,
         tenant_id: TenantId,
@@ -1687,6 +1718,33 @@ impl GoodsRepository for SqliteGoodsRepository {
             .await
             .map_err(domain_db_error)?;
 
+        // 幂等检查必须先于 goods 存在性：Physical 删除后原行已不存在，同键重放
+        // 仍应返回首次快照。
+        let existing = sqlx::query(
+            "SELECT response_json FROM idempotency_records \
+             WHERE tenant_id=?1 AND idempotency_key=?2 AND operation='goods.delete'",
+        )
+        .bind(tenant_id.to_string())
+        .bind(idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(domain_db_error)?;
+
+        if let Some(row) = &existing {
+            let response_json: Option<String> =
+                row.try_get("response_json").map_err(domain_db_error)?;
+            if let Some(json) = response_json.filter(|value| value != "{}") {
+                let value: (Goods, Vec<Sku>) = serde_json::from_str(&json)
+                    .map_err(|error| DomainError::infrastructure(error.to_string()))?;
+                tx.commit().await.map_err(domain_db_error)?;
+                return Ok(IdempotentGoodsWrite {
+                    value,
+                    replayed: true,
+                    response_json: Some(json),
+                });
+            }
+        }
+
         // 先查 goods 存在性（SQLite IMMEDIATE tx 已持有写锁）
         let goods_row = sqlx::query(
             "SELECT g.*, u.name AS base_unit_name FROM goods g \
@@ -1705,18 +1763,8 @@ impl GoodsRepository for SqliteGoodsRepository {
             .map_err(domain_db_error)?;
         let goods_snapshot = map_goods(&goods_row)?;
 
-        // 幂等：先检查是否已有删除记录重放
-        let existing = sqlx::query(
-            "SELECT reference_id FROM idempotency_records \
-             WHERE tenant_id=?1 AND idempotency_key=?2 AND operation='goods.delete'",
-        )
-        .bind(tenant_id.to_string())
-        .bind(idempotency_key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(domain_db_error)?;
-
-        if let Some(_row) = existing {
+        if existing.is_some() {
+            // 兼容 0039 之前没有响应快照的旧删除记录；仅 Business 行仍可回读。
             let skus = sqlx::query(
                 "SELECT s.id,s.tenant_id,s.goods_id,s.sku_code,s.conversion_rate,s.barcode,s.is_enabled,s.package_spec,s.unit_id,s.created_at,s.updated_at, u.name AS unit_name \
                  FROM skus s LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id \
@@ -1980,6 +2028,17 @@ impl GoodsRepository for SqliteGoodsRepository {
                 .map_err(domain_db_error)?;
             }
         }
+
+        let delete_response = serde_json::to_string(&(
+            goods_snapshot.clone(),
+            sku_rows
+                .iter()
+                .map(map_sku)
+                .collect::<Result<Vec<_>, _>>()?,
+        ))
+        .map_err(|error| DomainError::infrastructure(error.to_string()))?;
+        save_idempotency_response_sqlite(&mut tx, tenant_id, idempotency_key, &delete_response)
+            .await?;
 
         tx.commit().await.map_err(domain_db_error)?;
 

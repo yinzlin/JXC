@@ -145,6 +145,7 @@ Set-Location crates/web
 dx build --platform web --release --package jxc-web
 Set-Location ..\..
 cargo fmt --all -- --check
+cargo test -p jxc-domain --test architecture_boundaries -- --test-threads=1
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 cargo check -p jxc-server

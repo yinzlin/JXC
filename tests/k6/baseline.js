@@ -60,6 +60,7 @@ export function setup() {
     name: '性能测试商品',
     specification: null,
     unit: '件',
+    create_shared_goods: true,
   }, cookie);
   const warehouse = create('/api/warehouses', {
     code: `PERF-${suffix}`,

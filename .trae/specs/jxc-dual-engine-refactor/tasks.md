@@ -464,7 +464,7 @@
   - `rule` TR-17.3: 发布文档中的构建、打包、备份、恢复和升级命令按顺序实际执行成功。
 
 ## Task 18: 全量验证、文档校准与交付审查
-- **Status**: `in_progress`（TR-18.1 已满足；TR-18.2 架构检查、TR-18.3 独立审查及依赖 Task 17 的发布/性能证据未完成）
+- **Status**: `in_progress`（TR-18.1、TR-18.2、TR-18.3 已满足；Task 18 整体仍待 Docker/k6 性能证据、完整 AC 核对与 Task 17 发布验收）
 - **Priority**: `high`
 - **Depends On**: Task 17
 - **Description**:
@@ -482,3 +482,9 @@
   - `14-文档差距清单.md` 保留 0024 历史记录，新增第 6 节列出已关闭差距和仍需 Task 16/18 全量重写的 01–09/11 章节；没有把文件级 Wiki 的全面重写误记为完成。
   - 本轮 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`git diff --check` 通过；25 个 README/docs/Wiki 文件中的 114 个本地 Markdown 链接已脚本校验有效，并修正 API 表格中未转义的竖线。最终 AC 证据核对、Docker/k6、架构边界检查和发布冻结仍待完成。
   - **2026-12-16 全量双端与 server PG E2E 补充**：`cargo test --workspace` 默认测试全绿；SQLite 基础设施全量、HTTP 1+10+19 全绿；PG 11 个测试文件串行共 30 个 ignored 场景全绿；`api_e2e` 真实双 server 副本通过并连续复跑。修复 E2E 旧库存断言、PG 双副本 generation 守卫竞态（新增并发迁移回归）和 `stocks.version` INT4→i64 解码 500。TR-18.1 的 fmt/clippy/workspace/双端测试与关键 ignored 用例登记已满足；TR-18.2 架构依赖检查、TR-18.3 独立审查评分，以及 Docker/k6/性能和 Task 17 发布验收仍未完成，因此 Task 18 继续保持 `in_progress` 而非 completed。
+  - **TR-18.2 已完成（2026-12-16）**：新增 `crates/domain/tests/architecture_boundaries.rs`，4 项无需数据库的自动检查全部通过：(1) 七个内部 crate 的依赖集合与六边形方向精确一致；(2) domain/application/contracts 不依赖 SQLx/Axum/Redis/Dioxus 或上层 crate；(3) 业务层不声明 PG/SQLite/Redis feature、不含引擎条件分支；(4) 除 `composition.rs` 与独立 `backup.rs`/`importer.rs` 维护 CLI 外，server HTTP 模块不得直接引用 `jxc_infrastructure` 或 `sqlx`。已接入 CI 和 operations/测试文档。静态源码搜索另确认业务层无 `Pg*`/`Sqlite*` 引擎类型引用。该检查覆盖依赖方向与常见越界标记，不替代 handler 用例归属的人工审查。
+  - **CI 修正**：PostgreSQL ignored 测试与 server E2E 统一加 `--test-threads=1`，避免多个会 DROP/CREATE `public` schema 的用例并行互踩，与本地已验证口径一致。
+  - **TR-18.3 首轮独立审查（2026-12-16）**：只读代理按 AC-18 锚点评分 **3/5（可读性 3、可维护性 3、文档运维 3，9/15）**，未达 ≥4；P0 无。报告 P1：多个旧商品共享 goods 时删除一个会停用整个 goods；P2：删除幂等重放双端漂移、恢复手册漏 v2 库存表、k6 缺种子。
+  - **首轮整改与复评**：实现 `detach_product_from_goods` 双端事务；共享 goods 仍被其他商品绑定时只解绑并停用当前旧商品；删除快照在提交前写入，Physical 删除后同键重放可返回 `(Goods, Vec<Sku>)`；补 HTTP/ SQLite/PG 回归。复评仍为 **3/5**，并指出：(a) 不能用 legacy `products.active` 判断其他商品是否仍受保护（展示状态取 goods，且单独停用的绑定仍是引用）；(b) `delete_product` 管理员校验晚于 goods 副作用；(c) `docs/api.md` 误写 `create_shared_goods` 默认 true，验收计数过期。
+  - **第二轮整改**：共享保护改为“同一 goods 下仍存在任何其他绑定”，不再读取 legacy active；`delete_product` 入口首先 `require_admin`；HTTP 回归扩展为覆盖 legacy `active=false`（`sync_to_goods=false`）的其他绑定与 sales 删除 403 且无解绑副作用；API 默认值、删除权限/共享语义及验收计数已校准。
+  - **TR-18.3 终审通过（2026-12-16）**：独立只读代理评定可读性 **4**、测试可维护性 **4**、文档运维 **4**，总分 **12/15（4/5）**，达到 `threshold >= 4`；上轮三项问题均关闭，无新增 P0/P1。剩余 P2 为双端重复 SQL、全量绑定读取、解绑与旧商品停用跨两个事务。最终代码已复跑 PG 11 个二进制合计 31 个 ignored 场景、`api_e2e` 1/1、SQLite 基础设施全目标及 HTTP 11+19+1，日志见 `target/acceptance/final-*.log`。TR-18.3 仅代表文档与工程质量评分达标，不代表性能、Docker、Win7 或 Task 18 整体完成。

@@ -346,6 +346,7 @@ impl MasterDataService {
         id: ProductId,
         idempotency_key: &str,
     ) -> Result<ProductDto, AppError> {
+        require_admin(actor.role)?;
         let product = self
             .products
             .find(actor.tenant_id, id)
@@ -360,6 +361,33 @@ impl MasterDataService {
                 && let Some(sku) = goods_repo.find_sku(actor.tenant_id, binding.sku_id).await?
             {
                 let goods_id = sku.goods_id;
+                // 绑定表一行对应一个旧商品；SKU 可被多个旧商品共享。必须按
+                // “同一 goods 下是否还有其他旧商品”判断，不能只比较 SKU ID。
+                let goods_skus = goods_repo
+                    .list_skus(actor.tenant_id, Some(goods_id))
+                    .await?;
+                let sku_ids: std::collections::BTreeSet<_> =
+                    goods_skus.iter().map(|item| item.id).collect();
+                // 只要同一 goods 下还有其他旧商品绑定，就不能删除或停用共享
+                // goods。不能按 legacy products.active 判断：绑定后的展示
+                // 状态取自 goods.active，且 inactive 商品的绑定仍是历史引用。
+                let other_bound_products = goods_repo
+                    .list_product_sku_bindings(actor.tenant_id)
+                    .await?
+                    .into_iter()
+                    .filter(|other| other.product_id != id && sku_ids.contains(&other.sku_id))
+                    .count();
+                if other_bound_products > 0 {
+                    // goods 是共享主数据。删除其中一个旧商品载体不得停用或解绑
+                    // 其他旧商品正在使用的 goods/SKU；先解除当前商品的桥接与共享
+                    // 展示列，再停用旧商品，否则读取时 active 会被 goods 覆盖。
+                    goods_repo
+                        .detach_product_from_goods(actor.tenant_id, id)
+                        .await?;
+                    return self
+                        .deactivate_legacy_product_only(actor, id, product, idempotency_key)
+                        .await;
+                }
                 let impact = goods_repo.delete_impact(actor.tenant_id, goods_id).await?;
                 let mode = if impact.allows_physical_delete() {
                     GoodsDeleteMode::Physical
@@ -379,7 +407,17 @@ impl MasterDataService {
         }
 
         // 旧商品自身停用（v1/v2 均执行）
+        self.deactivate_legacy_product_only(actor, id, product, idempotency_key)
+            .await
+    }
 
+    async fn deactivate_legacy_product_only(
+        &self,
+        actor: ActorContext,
+        id: ProductId,
+        product: Product,
+        idempotency_key: &str,
+    ) -> Result<ProductDto, AppError> {
         self.update_product(
             actor,
             id,
@@ -391,7 +429,7 @@ impl MasterDataService {
                 category_id: product.category_id.map(|id| id.as_uuid()),
                 attributes: Some(product.attributes),
                 image_url: product.image_url,
-                sync_to_goods: false, // goods 删/停已在上游处理，不再循环同步
+                sync_to_goods: false, // 仅停用旧载体，不回写共享 goods
                 sync_goods_fields: None,
             },
             idempotency_key,

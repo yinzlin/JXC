@@ -56,7 +56,7 @@
 | POST | `/api/auth/logout` | 退出 | 已登录 |
 | GET | `/api/auth/me` | 当前用户 | 已登录 |
 | GET | `/api/auth/permissions` | 当前角色权限 | 已登录 |
-| GET/POST | `/api/products` | 旧商品分页/创建；`create_shared_goods` 默认 true 时同时创建 goods/SKU/绑定 | 查询已登录；创建管理员 |
+| GET/POST | `/api/products` | 旧商品分页/创建；显式传 `create_shared_goods=true` 时同时创建 goods/SKU/绑定（省略时为 false，保持旧客户端兼容） | 查询已登录；创建管理员 |
 | GET/PUT/DELETE | `/api/products/{id}` | 旧商品详情/更新/删除（绑定 goods 时联动停用或按引用物理删除） | 查询已登录；写管理员 |
 | GET/POST | `/api/warehouses` | 仓库分页/创建 | 查询已登录；创建管理员 |
 | GET/PUT/DELETE | `/api/warehouses/{id}` | 仓库详情/更新/软删除 | 查询已登录；写管理员 |
@@ -158,9 +158,9 @@
 - 多个旧商品可通过各自 SKU 绑定同一 goods，**不选主旧商品**；goods 是名称、规格、分类、单位、启停和共享参考价的唯一事实源。
 - 旧商品列表/详情的 `name`、无展示别名时的 `display_name`、`specification`、`unit`、`category_id`、`active` 在存在绑定时由 goods 覆盖；goods 的 NULL 规格/分类不会回退到旧商品残留值。
 - `GET /api/products/{id}` 的 `image_url` 与 `attributes.reference_purchase_price/reference_sale_price` 仍是 **legacy 商品载体字段**，不保证等于 goods 当前图片/参考价；共享口径读取 `GET /api/v2/goods/{id}`。列表按既有约定不返回图片。
-- 旧商品创建 `create_shared_goods` 默认 true，会在同事务创建 goods、默认 SKU、绑定，并把图片/参考价等带入 goods。
+- 旧商品创建 `create_shared_goods` 可选且默认 false；显式传 true 时在同事务创建 goods、默认 SKU、绑定，并把图片/参考价等带入 goods。Web 新版旧商品页可默认勾选，但 API 兼容默认值不是 true。
 - 旧商品更新只有 `sync_to_goods=true` 时才同步 goods；`sync_goods_fields` 可显式指定 `name`、`unit`、`active`、`specification`、`category_id`、`image_url`、`reference_purchase_price`、`reference_sale_price`。省略字段清单时按旧商品前后差异推断。省略 `sync_to_goods` 的旧客户端保持只写旧商品的兼容行为。
-- 删除绑定 goods 的旧商品会先执行 goods 删除影响检查：零引用可 Physical 删除；有库存/单据等历史引用时 Business 停用。rename 历史别名和合并源指针等不可清空引用会阻止 Physical 删除并返回 409。
+- 删除旧商品需要管理员权限。若同一 goods 下还有其他旧商品绑定，只解除并停用当前旧商品，不删除/停用共享 goods/SKU；其他绑定（包括 legacy 商品已单独停用的绑定）仍保留保护。若已无其他旧商品绑定，才执行 goods 删除影响检查：零引用可 Physical 删除；有库存/单据等历史引用时 Business 停用。rename 历史别名和合并源指针等不可清空引用会阻止 Physical 删除并返回 409。
 
 ### 公司（租户）档案
 

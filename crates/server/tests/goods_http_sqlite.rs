@@ -1007,6 +1007,225 @@ fn bound_product_detail_keeps_legacy_image_and_attributes_until_explicit_sync() 
 }
 
 #[test]
+fn deleting_one_of_two_legacy_products_sharing_goods_keeps_shared_goods_and_other_product() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+
+    let first: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "http-shared-delete-first-0001",
+        json!({
+            "sku": "HTTP-SHARED-DELETE-1",
+            "name": "共享商品一",
+            "unit": "枚",
+            "create_shared_goods": true
+        }),
+    );
+    let bindings: Vec<jxc_contracts::ProductSkuBindingDto> =
+        decode(server.get(&admin, "/api/v2/product-sku-bindings"));
+    let first_binding = bindings
+        .into_iter()
+        .find(|item| item.product_id == first.id)
+        .unwrap();
+
+    // 第二个旧商品先以兼容模式创建（不自动建 goods），再显式绑定到同一 SKU。
+    let second: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "http-shared-delete-second-0001",
+        json!({
+            "sku": "HTTP-SHARED-DELETE-2",
+            "name": "共享商品二",
+            "unit": "枚",
+            "create_shared_goods": false
+        }),
+    );
+    let first_sku: SkuDto =
+        decode(server.get(&admin, &format!("/api/v2/skus/{}", first_binding.sku_id)));
+    let second_sku: SkuDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/skus",
+        "http-shared-delete-second-sku-0001",
+        json!({
+            "goods_id": first_sku.goods_id,
+            "sku_code": "HTTP-SHARED-DELETE-SKU-2",
+            "unit_name": "枚",
+            "conversion_rate": "1"
+        }),
+    );
+    let shared_binding: jxc_contracts::ProductSkuBindingDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/product-sku-bindings",
+        "http-shared-delete-bind-second-0001",
+        json!({ "product_id": second.id, "sku_id": second_sku.id }),
+    );
+    assert_eq!(shared_binding.sku_id, second_sku.id);
+
+    let sku: SkuDto = first_sku.clone();
+    let goods_path = format!("/api/v2/goods/{}", sku.goods_id);
+    let goods_before: GoodsDto = decode(server.get(&admin, &goods_path));
+    assert!(goods_before.active);
+
+    let deleted: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::DELETE,
+        &format!("/api/products/{}", first.id),
+        "http-shared-delete-first-key-0001",
+        json!({}),
+    );
+    assert!(!deleted.active, "被删除的旧商品自身应停用");
+
+    let other: jxc_contracts::ProductDto =
+        decode(server.get(&admin, &format!("/api/products/{}", second.id)));
+    assert!(other.active, "另一个旧商品不得被连带停用");
+    let goods_after: GoodsDto = decode(server.get(&admin, &goods_path));
+    assert!(
+        goods_after.active,
+        "仍被其他旧商品使用的共享 goods 不得停用"
+    );
+    assert_eq!(goods_after.name, goods_before.name);
+    let sku_after: SkuDto =
+        decode(server.get(&admin, &format!("/api/v2/skus/{}", first_binding.sku_id)));
+    assert!(sku_after.active, "首个共享 SKU 不得被连带停用");
+    let second_sku_after: SkuDto =
+        decode(server.get(&admin, &format!("/api/v2/skus/{}", second_sku.id)));
+    assert!(second_sku_after.active, "另一个商品的 SKU 不得被连带停用");
+
+    let bindings_after: Vec<jxc_contracts::ProductSkuBindingDto> =
+        decode(server.get(&admin, "/api/v2/product-sku-bindings"));
+    assert!(
+        bindings_after
+            .iter()
+            .any(|item| item.product_id == second.id && item.sku_id == second_sku.id),
+        "其他商品的绑定必须保留"
+    );
+
+    // 其他旧商品曾以 sync_to_goods=false 单独停用过；它的绑定仍引用共享
+    // goods，因此后续删除第三个商品时仍不得删除/停用共享 goods。
+    let second_body = json!({
+        "name": second.name,
+        "specification": second.specification,
+        "unit": second.unit,
+        "active": false,
+        "category_id": second.category_id,
+        "attributes": second.attributes,
+        "image_url": second.image_url,
+        "sync_to_goods": false,
+        "sync_goods_fields": null
+    });
+    let deactivated_second: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/products/{}", second.id),
+        "http-shared-delete-second-inactive-0001",
+        second_body,
+    );
+    assert!(deactivated_second.active, "绑定商品的展示状态跟随 goods");
+
+    let third: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "http-shared-delete-third-0001",
+        json!({
+            "sku": "HTTP-SHARED-DELETE-3",
+            "name": "共享商品三",
+            "unit": "枚",
+            "create_shared_goods": false
+        }),
+    );
+    let third_sku: SkuDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/skus",
+        "http-shared-delete-third-sku-0001",
+        json!({
+            "goods_id": first_sku.goods_id,
+            "sku_code": "HTTP-SHARED-DELETE-SKU-3",
+            "unit_name": "枚",
+            "conversion_rate": "1"
+        }),
+    );
+    server.write::<jxc_contracts::ProductSkuBindingDto>(
+        &admin,
+        Method::POST,
+        "/api/v2/product-sku-bindings",
+        "http-shared-delete-bind-third-0001",
+        json!({ "product_id": third.id, "sku_id": third_sku.id }),
+    );
+    let deleted_third: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::DELETE,
+        &format!("/api/products/{}", third.id),
+        "http-shared-delete-third-key-0001",
+        json!({}),
+    );
+    assert!(!deleted_third.active);
+    let goods_after_third: GoodsDto = decode(server.get(&admin, &goods_path));
+    assert!(
+        goods_after_third.active,
+        "其他商品即使 legacy active=false，其绑定仍保护共享 goods"
+    );
+
+    // 删除入口必须在任何解绑/停用副作用之前完成管理员校验。
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    runtime.block_on(async {
+        let password_hash: String =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+             VALUES (?1,?2,'shared-delete-sales',?3,'删除销售员','sales',1)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(login.user.tenant_id.to_string())
+        .bind(password_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    });
+    let sales = server.client();
+    server.login(&sales, "shared-delete-sales");
+    assert_eq!(
+        server
+            .write_response(
+                &sales,
+                Method::DELETE,
+                &format!("/api/products/{}", second.id),
+                "http-shared-delete-forbidden-0001",
+                json!({}),
+            )
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let second_after_forbidden: jxc_contracts::ProductDto =
+        decode(server.get(&admin, &format!("/api/products/{}", second.id)));
+    assert!(second_after_forbidden.active);
+    let bindings_after_forbidden: Vec<jxc_contracts::ProductSkuBindingDto> =
+        decode(server.get(&admin, "/api/v2/product-sku-bindings"));
+    assert!(
+        bindings_after_forbidden
+            .iter()
+            .any(|item| item.product_id == second.id && item.sku_id == second_sku.id),
+        "403 请求不得解绑仍受保护的其他商品"
+    );
+}
+
+#[test]
 fn legacy_product_update_explicitly_syncs_bound_goods_and_uses_sku_plu_scope() {
     let server = TestServer::start();
     let admin = server.client();

@@ -44,6 +44,8 @@ jobs:
       - name: Build embedded Web assets
         run: dx build --platform web --release --package jxc-web
       - run: cargo fmt --all -- --check
+      - name: Architecture boundaries (AC-1 / TR-18.2)
+        run: cargo test -p jxc-domain --test architecture_boundaries -- --test-threads=1
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace
       - name: SQLite integration tests
@@ -56,8 +58,8 @@ jobs:
           JXC_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/jxc_test
           JXC_INFRA_TEST_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/jxc_infra_test
         run: |
-          cargo test -p jxc-infrastructure --all-features -- --ignored
-          cargo test -p jxc-server --test api_e2e -- --ignored
+          cargo test -p jxc-infrastructure --all-features -- --ignored --test-threads=1
+          cargo test -p jxc-server --test api_e2e -- --ignored --test-threads=1
       - name: Dependency audit
         run: |
           cargo install cargo-audit --locked

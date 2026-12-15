@@ -383,12 +383,13 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 | 检查 | 环境/命令范围 | 结果 |
 | --- | --- | --- |
 | 格式 | `cargo fmt --all -- --check` | 通过 |
+| 架构边界 | `cargo test -p jxc-domain --test architecture_boundaries` | **4/4 通过**：内部依赖方向、业务层 IO 框架隔离、无引擎 feature 分支、组合根/维护 CLI 边界；已接入 CI |
 | 严格 Clippy | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 通过，0 warning |
 | 领域测试 | `cargo test -p jxc-domain --lib` | 40/40 |
 | 应用测试 | `cargo test -p jxc-application` | 15/15 |
 | SQLite 基础设施 | `--no-default-features --features sqlite` 全量 | 所有测试目标通过；`goods_v2` 21/21 |
-| SQLite HTTP | `goods_http_sqlite` / `stock_bill_http_sqlite` | 10/10、19/19 |
-| PG 主套件 | PG19，`jxc_infra_test`，`postgres -- --ignored --test-threads=1` | 15/15 |
+| SQLite HTTP | `goods_http_sqlite` / `stock_bill_http_sqlite` | 11/11、19/19（含共享 goods 删除、legacy 单独停用绑定保护与删除鉴权回归） |
+| PG 主套件 | PG19，`jxc_infra_test`，`postgres -- --ignored --test-threads=1` | 16/16（含 Physical/Business 删除同键快照重放） |
 | PG 库存/单据 | `stock_bill_pg_v2` 等 | 5/5；ledger、reservation、reconciliation、expiry、external mapping 各 1/1 |
 | PG 其他 | food、schema generation（含新增并发迁移守卫）、foundation、opening | 各对应 ignored 场景通过；schema_generation 2/2 |
 | server PG E2E | `jxc-server --features postgres --test api_e2e -- --ignored`，真实双 server 副本 | **1/1 通过**：冷启动、登录/RBAC、幂等重放、并发状态/库存、v2 库存流水、跨租户 404 |
@@ -397,7 +398,7 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 
 本轮还修复了 goods Physical 删除的两个 FK 缺口：rename 历史别名不可清空、合并源 `merged_to_goods_id` 引用目标；双端 impact 均纳入阻断并返回明确冲突。对应 SQLite 与真实 PG 测试均通过。
 
-**全量回归补充（同日）**：`cargo test --workspace` 默认测试全部通过；SQLite 基础设施全量通过；SQLite HTTP `expiry_notifications_http_sqlite` 1/1、`goods_http_sqlite` 10/10、`stock_bill_http_sqlite` 19/19；PG 基础设施 11 个测试文件串行复跑共 **30 个 ignored 场景全部通过**；`api_e2e` 修复后连续两次通过。
+**全量回归补充（最终代码复跑）**：`cargo test --workspace` 默认测试全部通过；SQLite 基础设施全目标通过（`goods_v2` 21/21）；SQLite HTTP `goods_http_sqlite` 11/11、`stock_bill_http_sqlite` 19/19、`expiry_notifications_http_sqlite` 1/1；PG 基础设施 11 个测试文件串行复跑共 **31 个 ignored 场景全部通过**；`api_e2e` 再次 1/1 通过。原始日志位于 `target/acceptance/final-*.log`。
 
 **E2E 暴露并修复的三个问题**：
 
@@ -412,5 +413,24 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 - **Task 13–15**：评分匹配与导入批次/冲突回滚、新价格表/BOM/序列号/自定义属性、日检告警/分区/SQLite→PG 迁移工具。
 - **Task 16**：Web 导航与全部新 API 页面整合、完整浏览器 E2E、390×844 移动视口验收；当前不能宣称 AC-16 ≥4。
 - **Task 17 / AC-17**：单 exe 干净目录与重启持久化尚需按发布流程复验；Win7 只有 nightly 交叉编译记录，动态 CRT/PE 依赖和 Win7 SP1 实机流程未验证，不能宣称支持。
-- **Task 18**：`cargo fmt`/clippy、workspace 默认测试、SQLite 全量、PG 基础设施 30 个场景和 server PG E2E 已通过；但 Docker/Compose、镜像、k6/EXPLAIN 性能基线、架构依赖自动检查、完整 AC 证据核对和发布冻结尚未全部完成。
+- **Task 18**：`cargo fmt`/clippy、workspace 默认测试、SQLite 全量、架构边界 4/4、PG 基础设施 31 个场景和 server PG E2E 已通过；TR-18.2 已完成。Docker/Compose、镜像、大数据量 k6/EXPLAIN 性能基线、完整 AC 证据核对和发布冻结尚未全部完成；TR-18.3 独立复评与整改记录见 13.4。
 - 本地 PG 测试连接串通过用户级 `JXC_INFRA_TEST_DATABASE_URL` 提供，只指向专用 `_test` 库；不得把测试重置指向 `jxc` 开发库或任何生产库。
+
+### 13.4 TR-18.3 独立审查与整改记录
+
+独立只读审查按 AC-18 的可读性、测试可维护性、文档与运维三个维度各 1–5 分评分，阈值为均值/总分达到 **4/5（12/15）**。
+
+| 轮次 | 评分 | 主要结论 |
+| --- | --- | --- |
+| 首轮 | **3/5（9/15）**，未达标 | P0 无；共享 goods 删除会误伤其他旧商品；删除重放、恢复手册 v2 库存表、k6 种子披露不足。 |
+| 复评 | **3/5（9/15）**，未达标 | 首轮问题基本修复，但共享保护误用 legacy `products.active`；删除入口管理员校验晚于副作用；API 默认值与验收计数失真。 |
+| 终审 | **4/5（12/15），达到 threshold** | 可读性 4、测试可维护性 4、文档运维 4；上轮三项问题均关闭，无新 P0/P1。仅指 TR-18.3，不代表 Task 18、性能或 Win7 验收完成。 |
+
+已完成的可核实整改：
+
+1. `delete_product` 首先执行管理员校验；同一 goods 下只要还有其他旧商品绑定（不再看 legacy active），就只在独立事务中清除当前商品的桥接与共享展示列，再停用该旧商品，不触碰 goods/SKU 或其他绑定。
+2. 删除幂等记录在首次事务提交前保存 `(Goods, Vec<Sku>)` 快照；SQLite/PG 均在 goods 已删除/停用后支持同键重放。PG `response_json` 为 TEXT，按字符串解码。
+3. 恢复手册补充 `stocks`、`stock_flows`、`stock_cost_flows`、`idempotency_records`、`outbox_events` 与 v2 对账；k6 明确标注缺少大数据量种子，现有脚本只能做小数据量冒烟，不能作为性能达标证据。
+4. `docs/api.md` 更正 `create_shared_goods` 的 API 默认值为 false，并写明删除权限与共享绑定语义；本报告与 operations 的测试计数更新为 11/11、16/16、31 个 PG ignored 场景。
+
+审查中指出的结构性质量差距仍然存在：SQLite/PG 仓储有大量近似重复实现，应用层共享删除编排仍会读取该租户全部绑定（第二轮已移除逐商品查询），跨“解绑 + 旧商品停用”仍是两个事务。这些不影响当前回归结论，但会限制可读性/可维护性评分，除非后续完成双端共享测试抽象与事务边界收敛。

@@ -16,7 +16,7 @@ use jxc_contracts::*;
 use jxc_domain::PriceStrategy as PriceStrategyEntity;
 use jxc_domain::{
     BarcodeType, CatalogQuery, CatalogRepository, Category, CategoryKind, DeactivationTarget,
-    DomainError, Goods, GoodsFlags, GoodsId, GoodsRepository, GoodsSyncField,
+    DomainError, Goods, GoodsDeleteMode, GoodsFlags, GoodsId, GoodsRepository, GoodsSyncField,
     MasterDataAuditOperation, MasterDataAuditTargetType, NameOwnerKind, Page, Pagination,
     PartnerKind, PartnerRole, Price6, PriceStrategyKind, PriceStrategyRepository, Product,
     ProductBarcode, ProductId, ProductPartnerLink, ProductScaleCode, Qty4, Rate6, Role,
@@ -1360,6 +1360,90 @@ async fn goods_merge_and_scan_match_sqlite_transaction_semantics() {
         .unwrap_err();
     assert!(delete_error.to_string().contains("合并到该物料"));
     assert!(repo.find_goods(tenant, target.id).await.unwrap().is_some());
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn goods_delete_replay_returns_snapshot_for_physical_and_business_modes() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let unit_id = UnitId::new();
+    let actor = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 删除重放')")
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES ($1,$2,'actor-del-replay','unused','删除重放','admin',TRUE)",
+    )
+    .bind(actor)
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES ($1,$2,'PCS','枚')")
+        .bind(unit_id.as_uuid())
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let repo = PgGoodsRepository::new(pool.clone());
+    let actor = UserId::from(actor);
+    for (code, mode, key) in [
+        (
+            "G-PG-DEL-PHYS",
+            GoodsDeleteMode::Physical,
+            "pg-del-phys-0001",
+        ),
+        ("G-PG-DEL-BIZ", GoodsDeleteMode::Business, "pg-del-biz-0001"),
+    ] {
+        let mut entity =
+            Goods::new(tenant, code, code, None, "枚", None, GoodsFlags::default()).unwrap();
+        entity.base_unit_id = Some(unit_id);
+        repo.create_goods(&entity).await.unwrap();
+        let sku = Sku::new(
+            tenant,
+            entity.id,
+            format!("SKU-{code}"),
+            "枚",
+            Rate6::from_raw(1_000_000),
+            None,
+            None,
+        )
+        .unwrap();
+        repo.create_sku(&sku).await.unwrap();
+
+        let first = repo
+            .delete_goods(tenant, entity.id, mode, actor, key)
+            .await
+            .unwrap();
+        assert!(!first.replayed);
+        let replay = repo
+            .delete_goods(tenant, entity.id, mode, actor, key)
+            .await
+            .unwrap();
+        assert!(replay.replayed, "{code} 同键重放必须标记 replayed");
+        assert_eq!(replay.value.0.id, entity.id);
+        assert_eq!(replay.value.1.len(), 1);
+        assert_eq!(replay.value.1[0].id, sku.id);
+    }
     pool.close().await;
 }
 

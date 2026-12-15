@@ -149,10 +149,19 @@ docker compose -f docker/compose.prod.yaml ps
 ```powershell
 createdb -h 127.0.0.1 -U postgres jxc_restore_drill
 pg_restore -h 127.0.0.1 -U postgres -d jxc_restore_drill --clean --if-exists .\jxc-backup.dump
+# 旧库存读模型（未绑定 goods 的历史商品仍可能使用）
 psql -h 127.0.0.1 -U postgres -d jxc_restore_drill -c "SELECT COUNT(*) FROM stock_balances;"
+# v2 库存事实、成本流水与幂等/Outbox
+psql -h 127.0.0.1 -U postgres -d jxc_restore_drill -c "SELECT COUNT(*) FROM stocks;"
+psql -h 127.0.0.1 -U postgres -d jxc_restore_drill -c "SELECT COUNT(*) FROM stock_flows;"
+psql -h 127.0.0.1 -U postgres -d jxc_restore_drill -c "SELECT COUNT(*) FROM stock_cost_flows;"
+psql -h 127.0.0.1 -U postgres -d jxc_restore_drill -c "SELECT COUNT(*) FROM idempotency_records;"
+psql -h 127.0.0.1 -U postgres -d jxc_restore_drill -c "SELECT COUNT(*) FROM outbox_events;"
 ```
 
-验收标准：恢复命令退出码为 0；租户、用户、单据、余额、台账、幂等记录和 Outbox 数量与备份时一致；随机抽取业务单据的明细和状态可读取；临时库验证后删除。生产切换前必须完成一次真实定时备份恢复并记录耗时。
+恢复后除比对各表行数外，还应按租户执行 v2 库存对账（API 或 `reconcile_stocks` 入口），确认 `stocks.qty` 与 `stock_flows` 累计方向一致、成本余额与 `stock_cost_flows` 一致；旧 `stock_balances` 需与备份时逐主键比对，不能只看总行数。
+
+验收标准：恢复命令退出码为 0；租户、用户、单据、旧余额、v2 库存余量/流水/成本、幂等记录和 Outbox 数量与备份时一致；随机抽取业务单据的明细和状态可读取；临时库验证后删除。生产切换前必须完成一次真实定时备份恢复并记录耗时。
 
 ## 5. Redis 故障测试
 
@@ -170,8 +179,9 @@ Redis 不应成为 `/health/ready` 的硬依赖；PostgreSQL 不可用时就绪�
 
 - 单机 WSL2 Linux x86_64，4 vCPU，12 GiB RAM，ext4 虚拟磁盘；WSL 不暴露宿主物理磁盘类型，因此本基线不声称已确认物理 SSD。
 - PostgreSQL 16、API 与 Redis 均运行在同一 WSL 主机；API 使用 2 副本，Web 使用 1 副本。
-- 20 个读 VU、5 个写 VU，持续 2 分钟；读每 200ms 一次，写每 500ms 一次。每副本数据库池 20；数据量为至少 10 万库存流水、1 万商品、100 租户；实际行数在种子脚本和 EXPLAIN 证据中记录。
-- 测试商品独立命名，避免污染业务数据。
+- 20 个读 VU、5 个写 VU，持续 2 分钟；读每 200ms 一次，写每 500ms 一次。每副本数据库池 20；性能目标数据量为至少 10 万库存流水、1 万商品、100 租户，实际行数在独立种子脚本和 EXPLAIN 证据中记录。
+- **当前缺口**：仓库尚未提供可复现的 10 万流水/1 万商品/100 租户种子脚本。`tests/k6/baseline.js` 的 `setup()` 只创建 1 个绑定共享 goods 的商品和 1 个仓库，因此现有脚本只能做小数据量冒烟/时延回归，**不能作为上述数据量下的性能达标证据**。在补齐种子、记录实际行数与 EXPLAIN 前，第 6 节门槛保持“未验收”状态。
+- 测试商品独立命名，避免污染业务数据；压测必须使用专用测试库，不得指向生产。
 
 ```powershell
 $env:BASE_URL='http://127.0.0.1:8080'
@@ -215,6 +225,7 @@ Set-Location crates/web
 dx build --platform web --release --package jxc-web
 Set-Location ..\..
 cargo fmt --all -- --check
+cargo test -p jxc-domain --test architecture_boundaries -- --test-threads=1
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 cargo test -p jxc-infrastructure --no-default-features --features sqlite --test catalog --test sqlite
@@ -229,4 +240,4 @@ docker build -f docker/Dockerfile.web -t jxc-web:verify .
 docker compose -f docker/compose.prod.yaml config --quiet
 ```
 
-数据库测试和 k6 的前置条件见 [README](../README.md) 与上文。PostgreSQL 主数据/库存/单据等 ignored 测试设置 `JXC_INFRA_TEST_DATABASE_URL` 且数据库名以 `_test` 结尾后，必须使用 `--test-threads=1` 串行执行（各用例会重置 `public` schema）：`cargo test -p jxc-infrastructure --no-default-features --features postgres --test postgres -- --ignored --test-threads=1`。2026-12-16 本机 PG19 / `jxc_infra_test` 已验证 postgres 15/15、stock_bill_pg_v2 5/5 及 ledger/reservation/reconciliation/expiry/external-mapping/food/schema/foundation/opening 对应 PG 场景；`JXC_TEST_DATABASE_URL` 的 server API E2E 与 Docker/k6 仍需在具备条件的环境另行验收。SQLite 回归覆盖主数据、桥接、审计、统一单据、预占、对账、分类删除/排序、并发同键创建和完整库存重放矩阵。所有命令必须保留退出码和原始输出；不能以“文件存在”代替运行证据。
+数据库测试和 k6 的前置条件见 [README](../README.md) 与上文。PostgreSQL 主数据/库存/单据等 ignored 测试设置 `JXC_INFRA_TEST_DATABASE_URL` 且数据库名以 `_test` 结尾后，必须使用 `--test-threads=1` 串行执行（各用例会重置 `public` schema）：`cargo test -p jxc-infrastructure --no-default-features --features postgres --test postgres -- --ignored --test-threads=1`。2026-12-16 本机 PG19 / `jxc_infra_test` 已验证 postgres 16/16、stock_bill_pg_v2 5/5 及 ledger/reservation/reconciliation/expiry/external-mapping/food/schema/foundation/opening 对应 PG 场景（11 个测试文件合计 31 个 ignored 场景）；设置 `JXC_TEST_DATABASE_URL`（同样必须指向 `_test` 库）后，`cargo test -p jxc-server --no-default-features --features postgres --test api_e2e -- --ignored --test-threads=1` 也已在真实双 server 副本下通过。Docker/Compose 发布形态、Windows 单 exe 全流程和大数据量 k6/EXPLAIN 仍需在具备条件的环境另行验收；k6 种子缺口见第 6 节。SQLite 回归覆盖主数据、桥接、审计、统一单据、预占、对账、分类删除/排序、并发同键创建和完整库存重放矩阵。所有命令必须保留退出码和原始输出；不能以“文件存在”代替运行证据。

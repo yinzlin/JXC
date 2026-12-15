@@ -1006,6 +1006,33 @@ impl GoodsRepository for PgGoodsRepository {
         Ok(binding)
     }
 
+    async fn detach_product_from_goods(
+        &self,
+        tenant_id: TenantId,
+        product_id: ProductId,
+    ) -> Result<(), DomainError> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        // 只清除当前旧商品自有的共享关联。rename 别名受不可更新触发器保护，
+        // 其 goods_id 保留；其余行在解绑后继续由旧 product_id 链路使用。
+        for sql in [
+            "DELETE FROM product_sku_bindings WHERE tenant_id=$1 AND product_id=$2",
+            "UPDATE product_aliases SET goods_id=NULL WHERE tenant_id=$1 AND owner_id=$2 AND COALESCE(source,'') <> 'rename'",
+            "UPDATE product_barcodes SET sku_id=NULL WHERE tenant_id=$1 AND product_id=$2",
+            "UPDATE product_partner_links SET goods_id=NULL WHERE tenant_id=$1 AND product_id=$2",
+            "UPDATE product_scale_codes SET sku_id=NULL WHERE tenant_id=$1 AND product_id=$2",
+            "UPDATE price_strategies SET sku_id=NULL WHERE tenant_id=$1 AND product_id=$2",
+        ] {
+            sqlx::query(sql)
+                .bind(tenant_id.as_uuid())
+                .bind(product_id.as_uuid())
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(())
+    }
+
     async fn find_goods_specs_for_products(
         &self,
         tenant_id: TenantId,
@@ -1649,6 +1676,31 @@ impl GoodsRepository for PgGoodsRepository {
     ) -> Result<IdempotentGoodsWrite<(Goods, Vec<Sku>)>, DomainError> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
 
+        let existing = sqlx::query(
+            "SELECT response_json FROM idempotency_records \
+             WHERE tenant_id=$1 AND idempotency_key=$2 AND operation='goods.delete'",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        if let Some(row) = &existing {
+            let response_json: Option<String> =
+                row.try_get("response_json").map_err(map_sqlx_error)?;
+            if let Some(value) = response_json.filter(|value| !value.is_empty() && value != "{}") {
+                let value: (Goods, Vec<Sku>) = serde_json::from_str(&value)
+                    .map_err(|error| DomainError::infrastructure(error.to_string()))?;
+                tx.commit().await.map_err(map_sqlx_error)?;
+                return Ok(IdempotentGoodsWrite {
+                    value,
+                    replayed: true,
+                    response_json: None,
+                });
+            }
+        }
+
         let goods_row = sqlx::query(
             "SELECT g.*, u.name AS base_unit_name FROM goods g \
              LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id \
@@ -1666,20 +1718,11 @@ impl GoodsRepository for PgGoodsRepository {
             .map_err(map_sqlx_error)?;
         let goods_snapshot = map_goods(&goods_row)?;
 
-        let existing = sqlx::query(
-            "SELECT reference_id FROM idempotency_records \
-             WHERE tenant_id=$1 AND idempotency_key=$2 AND operation='goods.delete'",
-        )
-        .bind(tenant_id.as_uuid())
-        .bind(idempotency_key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        if let Some(_row) = existing {
+        if existing.is_some() {
             let skus = sqlx::query(
-                "SELECT id,tenant_id,goods_id,sku_code,conversion_rate,active,updated_at \
-                 FROM skus WHERE tenant_id=$1 AND goods_id=$2 ORDER BY id",
+                "SELECT s.id,s.tenant_id,s.goods_id,s.sku_code,s.conversion_rate,s.barcode,s.is_enabled,s.package_spec,s.unit_id,s.created_at,s.updated_at, u.name AS unit_name \
+                 FROM skus s LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id \
+                 WHERE s.tenant_id=$1 AND s.goods_id=$2 ORDER BY s.id",
             )
             .bind(tenant_id.as_uuid())
             .bind(goods_id.as_uuid())
@@ -1935,6 +1978,17 @@ impl GoodsRepository for PgGoodsRepository {
                 .map_err(map_sqlx_error)?;
             }
         }
+
+        let delete_value = (
+            goods_snapshot.clone(),
+            sku_rows
+                .iter()
+                .map(map_sku)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        let delete_response = serde_json::to_string(&delete_value)
+            .map_err(|error| DomainError::infrastructure(error.to_string()))?;
+        save_idempotency_response_pg(&mut tx, tenant_id, idempotency_key, &delete_response).await?;
 
         tx.commit().await.map_err(map_sqlx_error)?;
 

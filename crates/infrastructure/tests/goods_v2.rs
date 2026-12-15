@@ -2331,6 +2331,21 @@ async fn delete_goods_physical_deletes_zero_reference_goods() {
             .is_none()
     );
     assert!(repository.find_sku(tenant, sku.id).await.unwrap().is_none());
+
+    let replay = repository
+        .delete_goods(
+            tenant,
+            entity.id,
+            GoodsDeleteMode::Physical,
+            actor,
+            "del-phys-0001",
+        )
+        .await
+        .unwrap();
+    assert!(replay.replayed, "物理删除后同键重放必须成功");
+    assert_eq!(replay.value.0.id, entity.id);
+    assert_eq!(replay.value.1.len(), 1);
+    assert_eq!(replay.value.1[0].id, sku.id);
 }
 
 #[tokio::test]
