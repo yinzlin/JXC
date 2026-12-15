@@ -104,7 +104,7 @@
   - 尚未完成：AC-4 的物料/SKU 完整创建编辑、停用检查、合并、简易/标准两种 Web 录入和未审核单据拦截属于 Task 5；订单、库存单据和报表尚未改为直接以 v2 SKU 记账/查询，`sku_barcodes` 等新模型表尚未取代旧表，价格策略未按 Task 12 的新价格表重构；外部映射尚无 Web 管理入口，评分匹配、导入批次、冲突队列和回滚属于 Task 13。因此本轮增量已完成并验证，但 Task 4 整体及 AC-4 尚不能标记 completed，当前保持 `in_progress`。
 
 ## Task 5: 完成主数据用例、物料合并与 Web 录入
-- **Status**: `in_progress`
+- **Status**: `completed`（2026-12-16：收口边界明确，HTTP 双轨、FK 复核与 SQLite/PG 回归均完成；文档统一校准归 Task 18）
 - **Priority**: `high`
 - **Depends On**: Task 4
 - **Description**:
@@ -169,8 +169,10 @@
     - **HTTP 双轨回归已补**：`bound_product_detail_keeps_legacy_image_and_attributes_until_explicit_sync` 覆盖：直接改 goods 后旧商品 GET 的 name/spec 被共享值覆盖，而 `image_url` 与 `attributes.reference_*` 保留 legacy 存储；`sync_to_goods=false` 的旧客户端写入不回写 goods；`sync_to_goods=true` + 字段级 `sync_goods_fields` 只同步图片/参考价，不覆盖物料侧并发修改的名称/规格。`goods_http_sqlite` 10/10。
     - **FK 复核结论**：`price_strategies.sku_id`、`product_scale_codes.sku_id`、`product_barcodes.sku_id`、`product_partner_links.goods_id`、`product_aliases.goods_id` 均为可空关联；Physical 与 Business 删除路径都会先按 SKU/goods 范围 `SET NULL`，**goods 停用不删除主键，不受 FK 限制；price/scale 不存在额外阻断**。`scale_devices` 只被 `product_scale_codes.scale_device_id` 以 `ON DELETE CASCADE` 引用，与 goods/skus 无直接 FK。
     - **复核发现并修复两个真实物理删除缺口**：(a) `source='rename'` 别名受不可变触发器保护，不能 `SET NULL`，而 PG `product_aliases.goods_id` 是真实复合 FK，原实现会让删除落到数据库 FK 错误；(b) 已合并源物料的 `goods.merged_to_goods_id` 引用目标物料，原 impact 未统计，删除目标会被 PG 自引用 FK 拒绝 / 在 SQLite 留下悬空指针。`GoodsDeleteImpact` 新增 `immutable_rename_alias_rows`、`merged_source_goods_rows`，双端 `allows_physical_delete()` 均计入，事务内复查并返回明确中文冲突；Business 模式保留这些行及其引用（不删 goods，不触发 FK），且现有 SQL 已跳过 rename 的 UPDATE。
-    - **测试**：SQLite `goods_v2` 21/21（新增 rename 别名、合并源两个阻断场景，验证错误原因与物料保留）；PG `postgres.rs` 新增/扩展对应 ignored 场景（合并目标删除阻断、rename FK 阻断），`cargo check -p jxc-infrastructure --no-default-features --features postgres --tests` 通过。**PG 场景本轮未实跑**：本机 PG19 服务存在，但 `JXC_INFRA_TEST_DATABASE_URL` 未配置，文档中的两组本地凭据均认证失败；需在可用的一次性 `_test` 库执行 `cargo test ... --test postgres -- --ignored --test-threads=1` 后才能宣称双端实测通过。
-    - **剩余文档动作**：将双轨口径同步到 `docs/api.md`/code-wiki，归入 Task 18 统一校准；不再影响 Task 5 代码与测试收口。鉴于 PG 新增场景尚未实跑，Task 5 暂保留 `in_progress`，待 PG 验证后标记 completed。
+    - **测试**：SQLite `goods_v2` 21/21（新增 rename 别名、合并源两个阻断场景，验证错误原因与物料保留）；PG `postgres.rs` 新增/扩展对应 ignored 场景（合并目标删除阻断、rename FK 阻断），`cargo check -p jxc-infrastructure --no-default-features --features postgres --tests` 通过。
+    - **PG 环境与实测（2026-12-16 补齐）**：本机 PG19 位于 `D:\Program Files\PostgreSQL\19`，复用已存在且 owner 为 `jxc` 的专用库 `jxc_infra_test`（库名符合 `_test` 安全校验，测试会重置其 `public` schema，不触碰开发库 `jxc`）；已在用户级设置 `JXC_INFRA_TEST_DATABASE_URL`（连接串含本机开发密码，不写入仓库）。PG `postgres` ignored 全套 **15/15** 通过，其中新增 rename/合并目标删除阻断均实测通过；`ledger_pg_v2` 1/1、`reservation_pg_v2` 1/1、`stock_bill_pg_v2` 5/5、`stock_reconciliation_pg` 1/1、`expiry_notifications_pg` 1/1、`external_mapping_v2` 1/1、`food_postgres` 1/1、`schema_generation` 旧库守卫 1/1、`foundation` PG 1/1、`opening` PG 1/1 全部通过。
+    - **测试前置修复**：`food_postgres` 与 `opening` 的 PG 用例原先直接 `DROP SCHEMA public` 且 food 未重建 schema，跨文件串行执行时若前序用例已删除 schema 会报“模式 public 不存在”。已改为 `DROP SCHEMA IF EXISTS ... CASCADE` 并统一 `CREATE SCHEMA public`，仅改测试夹具，不改产品代码。
+    - **剩余文档动作**：将双轨口径同步到 `docs/api.md`/code-wiki，归入 Task 18 统一校准；不影响 Task 5 关闭。Task 5 现有明确边界内的实现、HTTP 与双端数据库验证已完成，标记 `completed`。
 
 ## Task 6: 建立批次库存、预占与不可变库存台账
 - **Status**: `in_progress`

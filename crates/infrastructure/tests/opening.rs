@@ -371,7 +371,7 @@ mod postgres {
     #[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
     async fn postgres_opening_initialization_is_atomic_and_idempotent() {
         let pool = PgPool::connect(&database_url()).await.unwrap();
-        sqlx::query("DROP SCHEMA public CASCADE")
+        sqlx::query("DROP SCHEMA IF EXISTS public CASCADE")
             .execute(&pool)
             .await
             .unwrap();

@@ -77,7 +77,11 @@ fn request() -> SaveFoodProductProfileRequest {
 #[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
 async fn postgres_food_extension_is_opt_in_idempotent_and_tenant_scoped() {
     let pool = PgPool::connect(&database_url()).await.unwrap();
-    sqlx::query("DROP SCHEMA public CASCADE")
+    sqlx::query("DROP SCHEMA IF EXISTS public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
         .execute(&pool)
         .await
         .unwrap();
