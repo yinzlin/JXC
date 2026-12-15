@@ -9,7 +9,7 @@ use jxc_domain::*;
 use crate::error::{InfraError, database_to_domain};
 
 #[derive(Debug, FromRow)]
-pub(crate) struct ProductRow {
+pub struct ProductRow {
     id: Uuid,
     tenant_id: Uuid,
     sku: String,

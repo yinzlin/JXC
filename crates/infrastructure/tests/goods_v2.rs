@@ -742,6 +742,479 @@ async fn legacy_product_shared_fields_sync_only_when_explicitly_requested() {
 }
 
 #[tokio::test]
+async fn legacy_name_unit_and_active_sync_preserves_independent_packaging() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let writer = SqliteMasterDataWriter::new(pool.clone());
+    let actor = UserId::new();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES (?1,?2,'sync-name-unit-admin','unused','同步管理员','admin',1)",
+    )
+    .bind(actor.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let product = Product::new(
+        tenant,
+        "OLD-NAME-UNIT".into(),
+        "旧名称".into(),
+        Some("旧规格".into()),
+        "枚".into(),
+    )
+    .unwrap();
+    writer
+        .create_product(&product, actor, "old-name-unit-product-create")
+        .await
+        .unwrap();
+    let mut entity = goods(tenant, unit_id);
+    entity.goods_code = "G-NAME-UNIT".into();
+    entity.name = "共享原名称".into();
+    repository.create_goods(&entity).await.unwrap();
+    let default_sku = Sku::new(
+        tenant,
+        entity.id,
+        "SKU-DEFAULT-BASE",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    let independent_sku = Sku::new(
+        tenant,
+        entity.id,
+        "SKU-BOX-PACK",
+        "箱",
+        Rate6::from_raw(30_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    let other_base_sku = Sku::new(
+        tenant,
+        entity.id,
+        "SKU-INDEPENDENT-BASE",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    for sku in [&default_sku, &independent_sku, &other_base_sku] {
+        repository.create_sku(sku).await.unwrap();
+    }
+    for sku in [&default_sku, &other_base_sku] {
+        sqlx::query("UPDATE skus SET unit_id=?1 WHERE tenant_id=?2 AND id=?3")
+            .bind(unit_id.to_string())
+            .bind(tenant.to_string())
+            .bind(sku.id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sku_units (id,tenant_id,sku_id,name,factor_to_base,is_base,active,created_at,updated_at) \
+             VALUES (?1,?2,?3,'枚',1000000,1,1,?4,?4)",
+        )
+        .bind(SkuUnitId::new().to_string())
+        .bind(tenant.to_string())
+        .bind(sku.id.to_string())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let box_unit_id = UnitId::new();
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES (?1,?2,'BOX','箱')")
+        .bind(box_unit_id.to_string())
+        .bind(tenant.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE skus SET unit_id=?1 WHERE tenant_id=?2 AND id=?3")
+        .bind(box_unit_id.to_string())
+        .bind(tenant.to_string())
+        .bind(independent_sku.id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    repository
+        .bind_product_sku(tenant, product.id, default_sku.id, Utc::now())
+        .await
+        .unwrap();
+
+    let changed = Product {
+        name: "共享新名称".into(),
+        unit: "箱".into(),
+        ..product.clone()
+    };
+    writer
+        .update_product(
+            &changed,
+            Some(actor),
+            true,
+            Some(&[GoodsSyncField::Name, GoodsSyncField::Unit]),
+            "old-name-unit-sync-0001",
+        )
+        .await
+        .unwrap();
+    let shared = repository
+        .find_goods(tenant, entity.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared.name, "共享新名称");
+    assert_eq!(shared.base_unit_name, "箱");
+    assert_eq!(shared.base_unit_id, Some(box_unit_id), "按名称复用已有单位");
+    for sku in [&default_sku, &other_base_sku] {
+        let loaded = repository.find_sku(tenant, sku.id).await.unwrap().unwrap();
+        assert_eq!(loaded.unit_id, Some(box_unit_id));
+        assert_eq!(loaded.unit_name, "箱");
+    }
+    let box_loaded = repository
+        .find_sku(tenant, independent_sku.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(box_loaded.unit_id, Some(box_unit_id));
+    assert_eq!(box_loaded.conversion_rate.raw(), 30_000_000);
+
+    // 新单位名称不存在时在同一事务建档，旧基准 SKU 的基础单位名称同步更新。
+    let renamed = Product {
+        unit: "千克".into(),
+        ..changed
+    };
+    writer
+        .update_product(
+            &renamed,
+            Some(actor),
+            true,
+            Some(&[GoodsSyncField::Unit]),
+            "old-unit-create-sync-0001",
+        )
+        .await
+        .unwrap();
+    let shared = repository
+        .find_goods(tenant, entity.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared.base_unit_name, "千克");
+    let unit_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM units WHERE tenant_id=?1 AND name='千克'")
+            .bind(tenant.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unit_count, 1);
+    let base_unit_names: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sku_units WHERE tenant_id=?1 AND sku_id=?2 AND is_base=1 AND name='千克'",
+    )
+    .bind(tenant.to_string())
+    .bind(default_sku.id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(base_unit_names, 1);
+
+    let deactivated = Product {
+        active: false,
+        ..renamed.clone()
+    };
+    writer
+        .update_product(
+            &deactivated,
+            Some(actor),
+            true,
+            Some(&[GoodsSyncField::Active]),
+            "old-active-sync-0001",
+        )
+        .await
+        .unwrap();
+    assert!(
+        !repository
+            .find_goods(tenant, entity.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    let reactivated = Product {
+        active: true,
+        ..deactivated
+    };
+    writer
+        .update_product(
+            &reactivated,
+            Some(actor),
+            true,
+            Some(&[GoodsSyncField::Active]),
+            "old-active-sync-0002",
+        )
+        .await
+        .unwrap();
+    assert!(
+        repository
+            .find_goods(tenant, entity.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
+
+    let mut merge_target = goods(tenant, unit_id);
+    merge_target.goods_code = "G-MERGE-TARGET".into();
+    repository.create_goods(&merge_target).await.unwrap();
+    sqlx::query("UPDATE goods SET merged_to_goods_id=?1 WHERE tenant_id=?2 AND id=?3")
+        .bind(merge_target.id.to_string())
+        .bind(tenant.to_string())
+        .bind(entity.id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let blocked_reactivate = Product {
+        active: false,
+        ..reactivated.clone()
+    };
+    writer
+        .update_product(
+            &blocked_reactivate,
+            Some(actor),
+            true,
+            Some(&[GoodsSyncField::Active]),
+            "old-active-merged-deactivate",
+        )
+        .await
+        .unwrap();
+    let error = writer
+        .update_product(
+            &reactivated,
+            Some(actor),
+            true,
+            Some(&[GoodsSyncField::Active]),
+            "old-active-merged-reactivate",
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("已合并物料不能重新启用"));
+}
+
+#[tokio::test]
+async fn legacy_active_sync_reuses_open_bill_deactivation_guard() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let writer = SqliteMasterDataWriter::new(pool.clone());
+    let actor = UserId::new();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES (?1,?2,'sync-active-admin','unused','启停管理员','admin',1)",
+    )
+    .bind(actor.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let product = Product::new(
+        tenant,
+        "OLD-ACTIVE-BLOCK".into(),
+        "停用拦截商品".into(),
+        None,
+        "枚".into(),
+    )
+    .unwrap();
+    writer
+        .create_product(&product, actor, "old-active-block-product-create")
+        .await
+        .unwrap();
+    let mut entity = goods(tenant, unit_id);
+    entity.goods_code = "G-ACTIVE-BLOCK".into();
+    repository.create_goods(&entity).await.unwrap();
+    let sku = Sku::new(
+        tenant,
+        entity.id,
+        "SKU-ACTIVE-BLOCK",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    repository.create_sku(&sku).await.unwrap();
+    repository
+        .bind_product_sku(tenant, product.id, sku.id, Utc::now())
+        .await
+        .unwrap();
+    let warehouse = WarehouseId::new();
+    sqlx::query(
+        "INSERT INTO warehouses (id,tenant_id,code,name) VALUES (?1,?2,'W-ACTIVE','停用同步仓')",
+    )
+    .bind(warehouse.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let now = Utc::now().to_rfc3339();
+    let bill_id = Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO stock_bills (id,tenant_id,bill_type,bill_no,bill_date,warehouse_id,status,created_at,updated_at) \
+         VALUES (?1,?2,'other_out','BILL-LEGACY-ACTIVE',?3,?4,'draft',?3,?3)",
+    )
+    .bind(&bill_id)
+    .bind(tenant.to_string())
+    .bind(&now)
+    .bind(warehouse.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO stock_bill_details (id,tenant_id,bill_id,line_no,sku_id,qty) VALUES (?1,?2,?3,1,?4,10000)",
+    )
+    .bind(Uuid::now_v7().to_string())
+    .bind(tenant.to_string())
+    .bind(&bill_id)
+    .bind(sku.id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let deactivated = Product {
+        active: false,
+        ..product
+    };
+    let error = writer
+        .update_product(
+            &deactivated,
+            Some(actor),
+            true,
+            Some(&[GoodsSyncField::Active]),
+            "old-active-blocked-sync",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        jxc_application::AppError::Domain(DomainError::Conflict(_))
+    ));
+    assert!(
+        repository
+            .find_goods(tenant, entity.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    let old_active: bool =
+        sqlx::query_scalar("SELECT active FROM products WHERE tenant_id=?1 AND id=?2")
+            .bind(tenant.to_string())
+            .bind(deactivated.id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(old_active, "同步失败必须回滚旧商品更新");
+}
+
+#[tokio::test]
+async fn legacy_create_with_default_sku_is_bound_and_idempotent() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let actor = UserId::new();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES (?1,?2,'shared-create-admin','unused','创建管理员','admin',1)",
+    )
+    .bind(actor.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let product = Product::new(
+        tenant,
+        "OLD-CREATE-SHARED".into(),
+        "新建即共享".into(),
+        Some("基本规格".into()),
+        "枚".into(),
+    )
+    .unwrap();
+    let goods = Goods::new(
+        tenant,
+        product.sku.clone(),
+        product.name.clone(),
+        product.specification.clone(),
+        product.unit.clone(),
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    let sku = Sku::new(
+        tenant,
+        goods.id,
+        product.sku.clone(),
+        product.unit.clone(),
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    let created = repository
+        .create_legacy_product_with_default_sku(
+            &product,
+            &goods,
+            &sku,
+            actor,
+            "legacy-shared-create-0001",
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.id, product.id);
+    let binding = repository
+        .find_binding_for_product(tenant, product.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.sku_id, sku.id);
+    let loaded_goods = repository
+        .find_goods(tenant, goods.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_goods.name, "新建即共享");
+    assert_eq!(loaded_goods.base_unit_id, Some(unit_id));
+    let loaded_sku = repository.find_sku(tenant, sku.id).await.unwrap().unwrap();
+    assert_eq!(loaded_sku.unit_id, Some(unit_id));
+    let replay = repository
+        .create_legacy_product_with_default_sku(
+            &Product {
+                name: "重放不得覆盖".into(),
+                ..product.clone()
+            },
+            &goods,
+            &sku,
+            actor,
+            "legacy-shared-create-0001",
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.name, "新建即共享");
+    let product_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM products WHERE tenant_id=?1 AND sku=?2")
+            .bind(tenant.to_string())
+            .bind(&product.sku)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(product_count, 1);
+    let goods_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM goods WHERE tenant_id=?1 AND goods_code=?2")
+            .bind(tenant.to_string())
+            .bind(&product.sku)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(goods_count, 1);
+}
+
+#[tokio::test]
 async fn open_legacy_purchase_and_sales_orders_block_only_bound_sku() {
     let (pool, tenant, unit_id) = fixture().await;
     let goods_repo = SqliteGoodsRepository::new(pool.clone());

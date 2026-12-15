@@ -679,6 +679,197 @@ async fn master_data_audit_persists_jsonb_diffs_and_rejects_mutation() {
 
 #[tokio::test]
 #[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn legacy_create_name_unit_active_sync_and_summary_roundtrip() {
+    let pool = PgPool::connect(&database_url()).await.unwrap();
+    sqlx::query("DROP SCHEMA public CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE SCHEMA public")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::migrate!("../../migrations-v2/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
+
+    let tenant = TenantId::new();
+    let actor = UserId::new();
+    sqlx::query("INSERT INTO tenants (id,name) VALUES ($1,'PG 旧商品反向同步')")
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES ($1,$2,'pg-legacy-sync-admin','unused','PG 同步管理员','admin',TRUE)",
+    )
+    .bind(actor.as_uuid())
+    .bind(tenant.as_uuid())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unit_id = UnitId::new();
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name) VALUES ($1,$2,'PCS','枚')")
+        .bind(unit_id.as_uuid())
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let product = Product::new(
+        tenant,
+        "PG-OLD-CREATE-SHARED".into(),
+        "PG 创建名称".into(),
+        Some("PG 基本规格".into()),
+        "枚".into(),
+    )
+    .unwrap();
+    let goods = Goods::new(
+        tenant,
+        product.sku.clone(),
+        product.name.clone(),
+        product.specification.clone(),
+        product.unit.clone(),
+        None,
+        GoodsFlags::default(),
+    )
+    .unwrap();
+    let sku = Sku::new(
+        tenant,
+        goods.id,
+        product.sku.clone(),
+        product.unit.clone(),
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    let repo = PgGoodsRepository::new(pool.clone());
+    let created = repo
+        .create_legacy_product_with_default_sku(
+            &product,
+            &goods,
+            &sku,
+            actor,
+            "pg-legacy-shared-create-0001",
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.id, product.id);
+    let replay = repo
+        .create_legacy_product_with_default_sku(
+            &Product {
+                name: "不得覆盖".into(),
+                ..product.clone()
+            },
+            &goods,
+            &sku,
+            actor,
+            "pg-legacy-shared-create-0001",
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.name, "PG 创建名称");
+    let binding = repo
+        .find_binding_for_product(tenant, product.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.sku_id, sku.id);
+    let summary = repo
+        .find_goods_specs_for_products(tenant, &[product.id])
+        .await
+        .unwrap();
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].goods_id, goods.id);
+    assert_eq!(summary[0].name, "PG 创建名称");
+    assert_eq!(summary[0].base_unit_name, "枚");
+    assert!(summary[0].active);
+
+    let changed = Product {
+        name: "PG 同步新名称".into(),
+        unit: "箱".into(),
+        ..product.clone()
+    };
+    PgMasterDataWriter::new(pool.clone())
+        .update_product(
+            &changed,
+            Some(actor),
+            true,
+            Some(&[GoodsSyncField::Name, GoodsSyncField::Unit]),
+            "pg-legacy-name-unit-sync-0001",
+        )
+        .await
+        .unwrap();
+    let shared = repo.find_goods(tenant, goods.id).await.unwrap().unwrap();
+    assert_eq!(shared.name, "PG 同步新名称");
+    assert_eq!(shared.base_unit_name, "箱");
+    let catalog = PgCatalogRepository::new(pool.clone());
+    for keyword in ["PG 同步新名称", "PG 基本规格"] {
+        let page = catalog
+            .search_products(
+                tenant,
+                &CatalogQuery {
+                    keyword: Some(keyword.into()),
+                    category_id: None,
+                    include_descendants: false,
+                    roles: None,
+                },
+                Pagination {
+                    limit: 20,
+                    offset: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1, "PG 应按共享资料 {keyword} 命中");
+        assert_eq!(page.items[0].id, product.id);
+    }
+    let loaded_sku = repo.find_sku(tenant, sku.id).await.unwrap().unwrap();
+    assert_eq!(loaded_sku.unit_name, "箱");
+    assert_eq!(loaded_sku.conversion_rate.raw(), 1_000_000);
+    let unit_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM units WHERE tenant_id=$1 AND name='箱'")
+            .bind(tenant.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unit_count, 1);
+
+    let deactivated = Product {
+        active: false,
+        ..changed
+    };
+    PgMasterDataWriter::new(pool.clone())
+        .update_product(
+            &deactivated,
+            Some(actor),
+            true,
+            Some(&[GoodsSyncField::Active]),
+            "pg-legacy-active-sync-0001",
+        )
+        .await
+        .unwrap();
+    assert!(
+        !repo
+            .find_goods(tenant, goods.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    let summary = repo
+        .find_goods_specs_for_products(tenant, &[product.id])
+        .await
+        .unwrap();
+    assert!(!summary[0].active);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
 async fn product_category_search_uses_bound_goods_without_null_fallback() {
     let pool = PgPool::connect(&database_url()).await.unwrap();
     sqlx::query("DROP SCHEMA public CASCADE")
@@ -2141,6 +2332,7 @@ async fn postgres_idempotency_replay_matrix_preserves_entities_and_side_effects(
         category_id: Some(category.id),
         attributes: Default::default(),
         image_url: None,
+        create_shared_goods: false,
     };
     let (product, product_replay) = tokio::join!(
         master_data.create_product(actor, product_request.clone(), "product-create-replay"),

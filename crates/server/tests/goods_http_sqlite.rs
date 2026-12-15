@@ -700,6 +700,156 @@ fn sku_scale_code_http_creates_legacy_binding_and_audits_plu() {
 }
 
 #[test]
+fn legacy_create_and_name_unit_active_sync_through_real_http_api() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let _login = server.login(&admin, "admin");
+
+    let created: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "http-legacy-create-shared-0001",
+        json!({
+            "sku": "HTTP-OLD-CREATE-SHARED",
+            "name": "HTTP 创建即共享",
+            "specification": "HTTP 基本规格",
+            "unit": "枚",
+            "category_id": null,
+            "attributes": {
+                "purchase_allowed": true,
+                "sales_allowed": true,
+                "production_consumable": false,
+                "manufactured": false,
+                "track_inventory": true,
+                "allow_negative_stock": false,
+                "tax_rate": "0",
+                "reference_purchase_price": "12.34",
+                "reference_sale_price": "15.67"
+            },
+            "image_url": null,
+            "create_shared_goods": true
+        }),
+    );
+    assert_eq!(created.name, "HTTP 创建即共享");
+    assert_eq!(created.unit, "枚");
+    assert_eq!(created.specification.as_deref(), Some("HTTP 基本规格"));
+    let bindings: Vec<jxc_contracts::ProductSkuBindingDto> =
+        decode(server.get(&admin, "/api/v2/product-sku-bindings"));
+    let binding = bindings
+        .into_iter()
+        .find(|item| item.product_id == created.id)
+        .expect("新建商品应立即建立默认 SKU 绑定");
+    let sku: SkuDto = decode(server.get(&admin, &format!("/api/v2/skus/{}", binding.sku_id)));
+    let goods: GoodsDto = decode(server.get(&admin, &format!("/api/v2/goods/{}", sku.goods_id)));
+    assert_eq!(goods.name, "HTTP 创建即共享");
+    assert_eq!(goods.base_unit_name, "枚");
+    assert_eq!(
+        goods.reference_purchase_price,
+        Some("12.34".parse().unwrap())
+    );
+
+    let replayed: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/products",
+        "http-legacy-create-shared-0001",
+        json!({
+            "sku": "HTTP-OLD-CREATE-SHARED",
+            "name": "重放不得覆盖",
+            "specification": null,
+            "unit": "箱",
+            "create_shared_goods": true
+        }),
+    );
+    assert_eq!(replayed.id, created.id);
+    assert_eq!(replayed.name, "HTTP 创建即共享");
+
+    let updated: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/products/{}", created.id),
+        "http-legacy-name-unit-active-0001",
+        json!({
+            "name": "HTTP 共享新名称",
+            "specification": created.specification,
+            "unit": "箱",
+            "active": true,
+            "category_id": created.category_id,
+            "attributes": created.attributes,
+            "image_url": created.image_url,
+            "sync_to_goods": true,
+            "sync_goods_fields": ["name", "unit"]
+        }),
+    );
+    assert_eq!(updated.name, "HTTP 共享新名称");
+    assert_eq!(updated.unit, "箱");
+    let goods: GoodsDto = decode(server.get(&admin, &format!("/api/v2/goods/{}", sku.goods_id)));
+    assert_eq!(goods.name, "HTTP 共享新名称");
+    assert_eq!(goods.base_unit_name, "箱");
+    let sku_after: SkuDto = decode(server.get(&admin, &format!("/api/v2/skus/{}", sku.id)));
+    assert_eq!(sku_after.unit_name, "箱");
+
+    let detail: jxc_contracts::ProductDto =
+        decode(server.get(&admin, &format!("/api/products/{}", created.id)));
+    assert_eq!(detail.name, "HTTP 共享新名称");
+    assert_eq!(detail.unit, "箱");
+    let page: Page<jxc_contracts::ProductDto> = decode(server.get(
+        &admin,
+        "/api/products?keyword=HTTP-OLD-CREATE-SHARED&limit=20&offset=0",
+    ));
+    assert_eq!(page.items[0].name, "HTTP 共享新名称");
+    assert_eq!(page.items[0].unit, "箱");
+    for keyword in ["HTTP 共享新名称", "HTTP 基本规格", "HTTP 创建即共享"] {
+        let searched: Page<jxc_contracts::ProductDto> = decode(server.get(
+            &admin,
+            &format!(
+                "/api/products?keyword={}&limit=20&offset=0",
+                serde_json::to_string(keyword)
+                    .unwrap()
+                    .trim_matches('"')
+                    .replace(' ', "%20")
+            ),
+        ));
+        assert_eq!(searched.total, 1, "应能按 {keyword} 检索到旧商品");
+        assert_eq!(searched.items[0].id, created.id);
+    }
+
+    let deactivated: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::PUT,
+        &format!("/api/products/{}", created.id),
+        "http-legacy-name-unit-active-0002",
+        json!({
+            "name": updated.name,
+            "specification": updated.specification,
+            "unit": updated.unit,
+            "active": false,
+            "category_id": updated.category_id,
+            "attributes": updated.attributes,
+            "image_url": updated.image_url,
+            "sync_to_goods": true,
+            "sync_goods_fields": ["active"]
+        }),
+    );
+    assert!(!deactivated.active);
+    let goods: GoodsDto = decode(server.get(&admin, &format!("/api/v2/goods/{}", sku.goods_id)));
+    assert!(!goods.active);
+    let detail: jxc_contracts::ProductDto =
+        decode(server.get(&admin, &format!("/api/products/{}", created.id)));
+    assert!(!detail.active);
+
+    let deleted: jxc_contracts::ProductDto = server.write(
+        &admin,
+        Method::DELETE,
+        &format!("/api/products/{}", created.id),
+        "http-legacy-delete-sync-active-0001",
+        json!({}),
+    );
+    assert!(!deleted.active);
+}
+
+#[test]
 fn legacy_product_update_explicitly_syncs_bound_goods_and_uses_sku_plu_scope() {
     let server = TestServer::start();
     let admin = server.client();
@@ -816,9 +966,8 @@ fn legacy_product_update_explicitly_syncs_bound_goods_and_uses_sku_plu_scope() {
         }),
     );
     assert_eq!(
-        stale.specification.as_deref(),
-        Some("旧商品残留规格"),
-        "兼容详情仍可读取旧商品自身字段"
+        stale.specification, updated.specification,
+        "详情必须以绑定物料为准，不返回旧商品残留规格"
     );
     let cleared: GoodsDto = server.write(
         &admin,
@@ -861,7 +1010,7 @@ fn legacy_product_update_explicitly_syncs_bound_goods_and_uses_sku_plu_scope() {
             "attributes": product.attributes,
             "image_url": null,
             "sync_to_goods": true,
-            "sync_goods_fields": ["name"]
+            "sync_goods_fields": ["not_a_supported_field"]
         }),
     );
     assert_eq!(invalid_fields.status(), StatusCode::BAD_REQUEST);

@@ -3128,7 +3128,11 @@ pub(crate) async fn reserve_idempotency(
     .await?;
     let same_operation = existing.0 == operation && existing.1 == reference_type;
     let same_reference = existing.2 == reference_id;
-    if same_operation && (same_reference || operation.ends_with(".create")) {
+    if same_operation
+        && (same_reference
+            || operation.ends_with(".create")
+            || operation == "product.create_shared")
+    {
         Ok(false)
     } else {
         Err(DomainError::conflict("幂等键已用于其他操作或对象").into())

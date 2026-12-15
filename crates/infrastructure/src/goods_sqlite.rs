@@ -1068,7 +1068,7 @@ impl GoodsRepository for SqliteGoodsRepository {
         &self,
         tenant_id: TenantId,
         product_ids: &[ProductId],
-    ) -> Result<Vec<(ProductId, Option<String>, Option<CategoryId>)>, DomainError> {
+    ) -> Result<Vec<OldProductGoodsSummary>, DomainError> {
         if product_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1077,9 +1077,12 @@ impl GoodsRepository for SqliteGoodsRepository {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT b.product_id,g.spec_base,g.category_id FROM product_sku_bindings b \
+            "SELECT b.product_id,g.id AS goods_id,g.name,g.spec_base,g.category_id,\
+                    g.base_unit_id,COALESCE(u.name,g.name) AS base_unit_name,g.active \
+             FROM product_sku_bindings b \
              JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
              JOIN goods g ON g.tenant_id=s.tenant_id AND g.id=s.goods_id \
+             LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id \
              WHERE b.tenant_id=?1 AND b.product_id IN ({placeholders})"
         );
         // 动态部分仅为按当前页 ID 数量生成的固定序号占位符，所有 ID 均通过 bind 传递。
@@ -1090,15 +1093,23 @@ impl GoodsRepository for SqliteGoodsRepository {
         let rows = query.fetch_all(&self.pool).await.map_err(domain_db_error)?;
         rows.iter()
             .map(|row| {
-                Ok((
-                    parse_id(&support::text(row, "product_id")?)?,
-                    support::optional_text(row, "spec_base")?,
-                    support::optional_text(row, "category_id")?
+                Ok(OldProductGoodsSummary {
+                    product_id: parse_id(&support::text(row, "product_id")?)?,
+                    goods_id: parse_id(&support::text(row, "goods_id")?)?,
+                    name: support::text(row, "name")?,
+                    spec_base: support::optional_text(row, "spec_base")?,
+                    category_id: support::optional_text(row, "category_id")?
                         .as_deref()
                         .map(parse_id::<Uuid>)
                         .transpose()?
                         .map(CategoryId::from),
-                ))
+                    base_unit_id: support::optional_text(row, "base_unit_id")?
+                        .as_deref()
+                        .map(parse_id::<UnitId>)
+                        .transpose()?,
+                    base_unit_name: support::text(row, "base_unit_name")?,
+                    active: support::boolean(row, "active")?,
+                })
             })
             .collect()
     }
@@ -1423,6 +1434,189 @@ impl GoodsRepository for SqliteGoodsRepository {
         })
     }
 
+    async fn create_legacy_product_with_default_sku(
+        &self,
+        product: &Product,
+        goods: &Goods,
+        sku: &Sku,
+        actor: UserId,
+        idempotency_key: &str,
+    ) -> Result<Product, DomainError> {
+        product.validate()?;
+        goods.validate()?;
+        sku.validate()?;
+        if product.tenant_id != goods.tenant_id
+            || goods.tenant_id != sku.tenant_id
+            || goods.id != sku.goods_id
+            || product.sku != sku.sku_code
+        {
+            return Err(DomainError::validation(
+                "旧商品、物料与默认 SKU 的租户、编码或归属不一致",
+            ));
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(domain_db_error)?;
+        let inserted = reserve_goods_key(
+            &mut tx,
+            product.tenant_id,
+            idempotency_key,
+            "product.create_shared",
+            "product",
+            &product.id.to_string(),
+        )
+        .await?;
+        if !inserted {
+            let (operation, reference_type, reference_id): (String, String, String) =
+                sqlx::query_as(
+                    "SELECT operation,reference_type,reference_id FROM idempotency_records \
+                     WHERE tenant_id=?1 AND idempotency_key=?2",
+                )
+                .bind(product.tenant_id.to_string())
+                .bind(idempotency_key)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+            if operation != "product.create_shared" || reference_type != "product" {
+                return Err(DomainError::conflict("幂等键已用于其他操作或对象"));
+            }
+            let existing_id = parse_id::<ProductId>(&reference_id)?;
+            let existing = find_product_by_id_tx(&mut tx, product.tenant_id, existing_id).await?;
+            tx.commit().await.map_err(domain_db_error)?;
+            return existing.ok_or_else(|| {
+                DomainError::conflict("幂等键对应的首次商品已不存在，请使用新的幂等键")
+            });
+        }
+        let unit_id = resolve_product_sync_unit_sqlite(&mut tx, product.tenant_id, &product.unit)
+            .await?
+            .id;
+        let mut goods = goods.clone();
+        goods.base_unit_id = Some(unit_id);
+        goods.base_unit_name = product.unit.clone();
+        let mut sku = sku.clone();
+        sku.unit_id = Some(unit_id);
+        sku.unit_name = product.unit.clone();
+        sqlx::query(
+            "INSERT INTO products (id,tenant_id,sku,name,specification,unit,base_unit_id,category_id,\
+             purchase_allowed,sales_allowed,production_consumable,manufactured,unit_group_id,\
+             reference_purchase_price,reference_sale_price,minimum_stock,maximum_stock,\
+             track_inventory,allow_negative_stock,tax_rate,note,active,created_at,updated_at,image_url) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+        )
+        .bind(product.id.to_string())
+        .bind(product.tenant_id.to_string())
+        .bind(&product.sku)
+        .bind(&product.name)
+        .bind(&product.specification)
+        .bind(&product.unit)
+        .bind(product.base_unit_id.to_string())
+        .bind(product.category_id.map(|id| id.to_string()))
+        .bind(i64::from(product.attributes.purchase_allowed))
+        .bind(i64::from(product.attributes.sales_allowed))
+        .bind(i64::from(product.attributes.production_consumable))
+        .bind(i64::from(product.attributes.manufactured))
+        .bind(product.attributes.unit_group_id.map(|id| id.to_string()))
+        .bind(product.attributes.reference_purchase_price.map(|value| value.to_string()))
+        .bind(product.attributes.reference_sale_price.map(|value| value.to_string()))
+        .bind(product.attributes.minimum_stock.map(|value| value.to_string()))
+        .bind(product.attributes.maximum_stock.map(|value| value.to_string()))
+        .bind(i64::from(product.attributes.track_inventory))
+        .bind(i64::from(product.attributes.allow_negative_stock))
+        .bind(product.attributes.tax_rate.to_string())
+        .bind(&product.attributes.note)
+        .bind(i64::from(product.active))
+        .bind(support::timestamp(product.created_at))
+        .bind(support::timestamp(product.updated_at))
+        .bind(&product.image_url)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        sqlx::query(
+            "INSERT INTO product_units (id,tenant_id,product_id,name,factor_to_base,is_base,active,created_at,updated_at) \
+             VALUES (?1,?2,?3,?4,'1',1,1,?5,?6)",
+        )
+        .bind(product.base_unit_id.to_string())
+        .bind(product.tenant_id.to_string())
+        .bind(product.id.to_string())
+        .bind(&product.unit)
+        .bind(support::timestamp(product.created_at))
+        .bind(support::timestamp(product.updated_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        insert_goods_sqlite(&mut tx, &goods).await?;
+        insert_sku_sqlite(&mut tx, &sku).await?;
+        sqlx::query(
+            "INSERT INTO sku_units (id,tenant_id,sku_id,name,factor_to_base,is_base,active,created_at,updated_at) \
+             VALUES (?1,?2,?3,?4,1000000,1,1,?5,?6)",
+        )
+        .bind(SkuUnitId::new().to_string())
+        .bind(product.tenant_id.to_string())
+        .bind(sku.id.to_string())
+        .bind(&product.unit)
+        .bind(support::timestamp(product.created_at))
+        .bind(support::timestamp(product.updated_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        sqlx::query(
+            "INSERT INTO product_sku_bindings (tenant_id,product_id,sku_id,created_at) VALUES (?1,?2,?3,?4)",
+        )
+        .bind(product.tenant_id.to_string())
+        .bind(product.id.to_string())
+        .bind(sku.id.to_string())
+        .bind(support::timestamp(product.created_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(product),
+            product.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::Product,
+            product.id.as_uuid(),
+            idempotency_key,
+            product.created_at,
+            &["created_at", "updated_at"],
+        )
+        .await?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(&goods),
+            goods.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::Goods,
+            goods.id.as_uuid(),
+            idempotency_key,
+            goods.created_at,
+            &["created_at", "updated_at", "base_unit_name"],
+        )
+        .await?;
+        append_snapshot_audit(
+            &mut tx,
+            None,
+            Some(&sku),
+            sku.tenant_id,
+            actor,
+            MasterDataAuditOperation::Create,
+            MasterDataAuditTargetType::Sku,
+            sku.id.as_uuid(),
+            idempotency_key,
+            sku.created_at,
+            &["created_at", "updated_at", "unit_name"],
+        )
+        .await?;
+        tx.commit().await.map_err(domain_db_error)?;
+        Ok(product.clone())
+    }
+
     async fn list_master_data_audit_logs(
         &self,
         tenant_id: TenantId,
@@ -1663,6 +1857,9 @@ pub(crate) async fn sync_goods_from_product_update_tx(
         .await?
         .ok_or_else(|| DomainError::not_found("绑定物料不存在"))?;
     let sync = |field| should_sync_goods_field(previous, product, sync_fields, field);
+    let sync_name = sync(GoodsSyncField::Name);
+    let sync_unit = sync(GoodsSyncField::Unit);
+    let sync_active = sync(GoodsSyncField::Active);
     let sync_spec = sync(GoodsSyncField::Specification);
     let sync_category = sync(GoodsSyncField::Category);
     let sync_image = sync(GoodsSyncField::Image);
@@ -1684,7 +1881,47 @@ pub(crate) async fn sync_goods_from_product_update_tx(
     } else {
         previous_goods.spec_base.clone()
     };
-    let changed = (sync_spec && previous_goods.spec_base != specification)
+    let requested_unit_name = product.unit.trim();
+    if sync_unit && (requested_unit_name.is_empty() || requested_unit_name.chars().count() > 20) {
+        return Err(DomainError::validation("物料基准单位长度必须为 1-20 个字符").into());
+    }
+    let next_unit = if sync_unit
+        && (previous_goods.base_unit_name != requested_unit_name
+            || previous_goods.base_unit_id.is_none())
+    {
+        Some(resolve_product_sync_unit_sqlite(tx, product.tenant_id, requested_unit_name).await?)
+    } else {
+        None
+    };
+    if sync_active && product.active && previous_goods.merged_to_goods_id.is_some() {
+        return Err(DomainError::validation("已合并物料不能重新启用").into());
+    }
+    if sync_active && previous_goods.active && !product.active {
+        let impact = deactivation_impact_tx(
+            tx,
+            product.tenant_id,
+            DeactivationTarget::Goods(previous_goods.id),
+        )
+        .await?;
+        ensure_deactivation_allowed(&impact)?;
+    }
+    let next_name = if sync_name {
+        product.name.trim().to_string()
+    } else {
+        previous_goods.name.clone()
+    };
+    let next_active = if sync_active {
+        product.active
+    } else {
+        previous_goods.active
+    };
+    let unit_changed = next_unit.as_ref().is_some_and(|unit| {
+        previous_goods.base_unit_id != Some(unit.id) || previous_goods.base_unit_name != unit.name
+    });
+    let changed = (sync_name && previous_goods.name != next_name)
+        || unit_changed
+        || (sync_active && previous_goods.active != next_active)
+        || (sync_spec && previous_goods.spec_base != specification)
         || (sync_category && previous_goods.category_id != category_id)
         || (sync_image && previous_goods.image_url != product.image_url)
         || (sync_purchase && previous_goods.reference_purchase_price != purchase_price)
@@ -1693,6 +1930,16 @@ pub(crate) async fn sync_goods_from_product_update_tx(
         return Ok(());
     }
     let mut next = previous_goods.clone();
+    if sync_name {
+        next.name = next_name;
+    }
+    if let Some(unit) = next_unit.as_ref().filter(|_| unit_changed) {
+        next.base_unit_id = Some(unit.id);
+        next.base_unit_name = unit.name.clone();
+    }
+    if sync_active {
+        next.active = next_active;
+    }
     if sync_spec {
         next.spec_base = specification;
     }
@@ -1709,8 +1956,99 @@ pub(crate) async fn sync_goods_from_product_update_tx(
         next.reference_sale_price = sale_price;
     }
     next.updated_at = product.updated_at;
+    next.validate()?;
     update_goods_sqlite(tx, &next).await?;
+    if unit_changed {
+        let unit = next_unit.expect("unit_changed implies a resolved unit");
+        sync_base_unit_skus_sqlite(tx, &previous_goods, &unit, product.updated_at, actor, key)
+            .await?;
+    }
     append_goods_audit(tx, &previous_goods, &next, actor, key, next.updated_at).await?;
+    Ok(())
+}
+
+async fn resolve_product_sync_unit_sqlite(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    requested_name: &str,
+) -> Result<Unit, DomainError> {
+    let existing = sqlx::query(
+        "SELECT id,name FROM units WHERE tenant_id=?1 AND name=?2 \
+         ORDER BY CASE WHEN code IS NULL THEN 1 ELSE 0 END,id LIMIT 1",
+    )
+    .bind(tenant_id.to_string())
+    .bind(requested_name)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+    if let Some(row) = existing {
+        return Ok(Unit {
+            id: parse_id(&support::text(&row, "id")?)?,
+            tenant_id,
+            code: None,
+            name: support::text(&row, "name")?,
+            active: true,
+        });
+    }
+    let unit = Unit {
+        id: UnitId::new(),
+        tenant_id,
+        code: None,
+        name: requested_name.to_string(),
+        active: true,
+    };
+    sqlx::query("INSERT INTO units (id,tenant_id,code,name,active) VALUES (?1,?2,NULL,?3,1)")
+        .bind(unit.id.to_string())
+        .bind(tenant_id.to_string())
+        .bind(&unit.name)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_write_error)?;
+    Ok(unit)
+}
+
+async fn sync_base_unit_skus_sqlite(
+    tx: &mut sqlx::SqliteConnection,
+    previous_goods: &Goods,
+    new_unit: &Unit,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    actor: UserId,
+    key: &str,
+) -> Result<(), DomainError> {
+    // 只迁移仍使用旧基准单位且换算率为 1 的 SKU。使用旧单位但换算率非 1
+    // 或已经选择独立包装单位的 SKU 保持原换算语义，不随物料改名。
+    let rows = sqlx::query(
+        "SELECT s.*,u.name AS unit_name FROM skus s \
+         LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id \
+         WHERE s.tenant_id=?1 AND s.goods_id=?2 AND s.conversion_rate=1000000 \
+           AND ((?3 IS NOT NULL AND s.unit_id=?3) OR (?3 IS NULL AND s.unit_id IS NULL))",
+    )
+    .bind(previous_goods.tenant_id.to_string())
+    .bind(previous_goods.id.to_string())
+    .bind(previous_goods.base_unit_id.map(|id| id.to_string()))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+    let skus = rows.iter().map(map_sku).collect::<Result<Vec<_>, _>>()?;
+    for previous in skus {
+        let mut next = previous.clone();
+        next.unit_id = Some(new_unit.id);
+        next.unit_name = new_unit.name.clone();
+        next.updated_at = updated_at;
+        update_sku_sqlite(tx, &next).await?;
+        sqlx::query(
+            "UPDATE sku_units SET name=?3,updated_at=?4 \
+             WHERE tenant_id=?1 AND sku_id=?2 AND is_base=1",
+        )
+        .bind(previous.tenant_id.to_string())
+        .bind(previous.id.to_string())
+        .bind(&new_unit.name)
+        .bind(support::timestamp(updated_at))
+        .execute(&mut *tx)
+        .await
+        .map_err(domain_db_error)?;
+        append_sku_audit(tx, &previous, &next, actor, key, updated_at).await?;
+    }
     Ok(())
 }
 
@@ -1822,6 +2160,29 @@ async fn find_sku_pool_sqlite(
     .await
     .map_err(domain_db_error)?;
     row.as_ref().map(map_sku).transpose()
+}
+
+const PRODUCT_FOR_LEGACY_SQLITE: &str = "SELECT id,tenant_id,sku,name,specification,unit,base_unit_id,\
+ category_id,purchase_allowed,sales_allowed,production_consumable,manufactured,unit_group_id,\
+ reference_purchase_price,reference_sale_price,minimum_stock,maximum_stock,track_inventory,\
+ allow_negative_stock,tax_rate,note,active,created_at,updated_at,image_url \
+ FROM products WHERE tenant_id=?1 AND id=?2";
+
+async fn find_product_by_id_tx(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    product_id: ProductId,
+) -> Result<Option<Product>, DomainError> {
+    let row = sqlx::query(PRODUCT_FOR_LEGACY_SQLITE)
+        .bind(tenant_id.to_string())
+        .bind(product_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(domain_db_error)?;
+    row.as_ref()
+        .map(crate::sqlite::map_product)
+        .transpose()
+        .map_err(DomainError::from)
 }
 
 async fn find_goods_tx(

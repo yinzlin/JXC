@@ -16,6 +16,10 @@ pub struct CreateProductRequest {
     pub attributes: ProductAttributes,
     #[serde(default)]
     pub image_url: Option<String>,
+    /// 新版旧商品页默认开启：同事务创建共享物料与默认 SKU 并绑定。
+    /// 旧 API 客户端省略时保持仅创建旧商品资料。
+    #[serde(default)]
+    pub create_shared_goods: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -6,6 +6,9 @@ use crate::{CategoryId, DomainError, ProductAttributes, ProductId, ProductUnitId
 /// 显式旧商品页本次允许同步到共享物料的字段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoodsSyncField {
+    Name,
+    Unit,
+    Active,
     Specification,
     Category,
     Image,
@@ -23,6 +26,9 @@ pub fn should_sync_goods_field(
         return fields.contains(&field);
     }
     match field {
+        GoodsSyncField::Name => previous.name != product.name,
+        GoodsSyncField::Unit => previous.unit != product.unit,
+        GoodsSyncField::Active => previous.active != product.active,
         GoodsSyncField::Specification => previous.specification != product.specification,
         GoodsSyncField::Category => previous.category_id != product.category_id,
         GoodsSyncField::Image => previous.image_url != product.image_url,
@@ -113,6 +119,23 @@ impl Product {
         let mut product = Self::new(tenant_id, sku, name, specification, unit)?;
         product.category_id = category_id;
         Ok(product)
+    }
+
+    /// 供跨仓储事务在写入前复核旧商品字段（应用服务通常已完成同样校验）。
+    pub fn validate(&self) -> Result<(), DomainError> {
+        let sku = self.sku.trim();
+        if sku.is_empty() || sku.chars().count() > 64 {
+            return Err(DomainError::validation("SKU 长度必须为 1-64 个字符"));
+        }
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 200 {
+            return Err(DomainError::validation("商品名称长度必须为 1-200 个字符"));
+        }
+        if self.unit.trim().chars().count() > 20 {
+            return Err(DomainError::validation("单位长度不能超过 20 个字符"));
+        }
+        self.attributes.validate()?;
+        Ok(())
     }
 
     pub fn update(

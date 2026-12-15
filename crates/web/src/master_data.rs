@@ -542,11 +542,12 @@ fn ProductForm(
                     image_url: optional(image_url()),
                     category_id: optional_uuid(&category_id()),
                     attributes,
+                    create_shared_goods: true,
                 };
                 spawn(async move {
                     match ApiClient::new().create_product(request).await {
                         Ok(dto) => on_saved.call(format!(
-                            "商品已创建，SKU 自动分配为 {}，可继续在详情中维护多单位",
+                            "商品及共享物料、默认 SKU 已创建（{}），可继续在详情中维护条码、别名与多单位",
                             dto.sku
                         )),
                         Err(message) => error.set(Some(message)),
@@ -567,7 +568,7 @@ fn ProductForm(
                 label { "参考售价" input { class: "price-input", r#type: "text", inputmode: "decimal", placeholder: "0.00", value: "{sale_price}", oninput: move |e| sale_price.set(e.value()) } }
                 ImageUrlField { value: image_url }
             }
-            p { class: "muted", "SKU 由系统按租户独立流水自动分配（10000000 起，永不回收），保存后可在商品详情中查看。保存后会自动创建换算率为 1 的基准单位，箱、千克等辅助单位在商品详情中维护。" }
+            p { class: "muted", "保存时会在同一事务创建共享物料、换算率为 1 的默认 SKU 和旧商品载体；SKU 编码由系统按租户独立流水自动分配（10000000 起，永不回收）。箱、千克等辅助单位可在商品详情中维护，多规格 SKU 请使用“物料与 SKU”。" }
             if let Some(message) = error() { div { class: "alert error", "{message}" } }
             div { class: "form-actions",
                 button { class: "primary", disabled: busy(), "保存商品" }

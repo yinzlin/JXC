@@ -22,6 +22,7 @@ pub use opening_write::SqliteOpeningWriter;
 pub use outbox::SqliteOutboxRepository;
 pub use price_strategy::SqlitePriceStrategyRepository;
 pub use repositories::SqliteRepositories;
+pub(crate) use repositories::map_product;
 pub use write::{
     SqliteCatalogWriter, SqliteInventoryWriter, SqliteMasterDataWriter, SqlitePriceStrategyWriter,
     SqlitePurchaseOrderWriter, SqliteSalesOrderWriter,

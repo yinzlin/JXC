@@ -49,7 +49,7 @@ const PRODUCT_COLUMNS: &str = "id, tenant_id, sku, name, specification, unit, ba
 const WAREHOUSE_COLUMNS: &str = "id, tenant_id, code, name, address, category_id, warehouse_type, manager_id, counts_for_availability, note, active, created_at, updated_at";
 const PARTNER_COLUMNS: &str = "id, tenant_id, kind, is_supplier, is_customer, category_id, address, taxpayer_type, tax_number, invoice_address, invoice_phone, bank_account, credit_limit, payment_term_days, region_id, note, code, name, contact_name, phone, active, created_at, updated_at";
 
-pub(super) fn map_product(row: &sqlx::sqlite::SqliteRow) -> Result<Product, InfraError> {
+pub(crate) fn map_product(row: &sqlx::sqlite::SqliteRow) -> Result<Product, InfraError> {
     Ok(Product {
         id: uuid(row, "id")?.into(),
         tenant_id: uuid(row, "tenant_id")?.into(),

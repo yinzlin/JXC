@@ -2,8 +2,21 @@ use async_trait::async_trait;
 
 use crate::{
     ExternalMappingId, Goods, GoodsId, MasterDataAuditLog, MasterDataAuditTargetType, Page,
-    ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId, UserId, WarehouseId, WarehouseScopeId,
+    Product, ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId, UserId, WarehouseId,
+    WarehouseScopeId,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OldProductGoodsSummary {
+    pub product_id: ProductId,
+    pub goods_id: GoodsId,
+    pub name: String,
+    pub spec_base: Option<String>,
+    pub category_id: Option<crate::CategoryId>,
+    pub base_unit_id: Option<UnitId>,
+    pub base_unit_name: String,
+    pub active: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WarehouseAccess {
@@ -148,12 +161,12 @@ pub trait GoodsRepository: Send + Sync {
         tenant_id: TenantId,
         product_id: ProductId,
     ) -> Result<Option<ProductSkuBinding>, crate::DomainError>;
-    /// 旧商品列表按当前页 ID 批量读取绑定物料规格与分类，避免加载全量主数据或逐行查询。
+    /// 旧商品列表按当前页 ID 批量读取绑定物料展示字段，避免加载全量主数据或逐行查询。
     async fn find_goods_specs_for_products(
         &self,
         tenant_id: TenantId,
         product_ids: &[ProductId],
-    ) -> Result<Vec<(ProductId, Option<String>, Option<crate::CategoryId>)>, crate::DomainError>;
+    ) -> Result<Vec<OldProductGoodsSummary>, crate::DomainError>;
     /// 为新建 SKU 建立旧资料兼容载体；已有绑定直接返回，不按编码猜测或合并旧商品。
     async fn ensure_legacy_product_for_sku(
         &self,
@@ -170,6 +183,16 @@ pub trait GoodsRepository: Send + Sync {
         product_id: ProductId,
         created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<ProductSkuBinding, crate::DomainError>;
+    /// 新版旧商品新增：同一事务建立物料、默认 SKU、旧商品、基础单位与绑定。
+    /// 重放同一幂等键按记录 ID 返回同一旧商品；编码冲突时不猜测、不合并已有物料。
+    async fn create_legacy_product_with_default_sku(
+        &self,
+        product: &Product,
+        goods: &Goods,
+        sku: &Sku,
+        actor: UserId,
+        idempotency_key: &str,
+    ) -> Result<Product, crate::DomainError>;
 
     async fn list_master_data_audit_logs(
         &self,

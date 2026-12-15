@@ -350,9 +350,20 @@ fn name_predicate(
         query.push(" ILIKE ");
         query.push_bind(pattern.clone());
         if include_linked_partners {
-            // 仅商品表有 specification 列，往来单位/仓库搜索不拼接该条件
+            // 仅商品表有 specification 列，往来单位/仓库搜索不拼接该条件。
             query.push(" OR p.specification ILIKE ");
             query.push_bind(pattern.clone());
+            query.push(
+                " OR EXISTS (SELECT 1 FROM product_sku_bindings b \
+                   JOIN skus s ON s.tenant_id=b.tenant_id AND s.id=b.sku_id \
+                   JOIN goods g ON g.tenant_id=s.tenant_id AND g.id=s.goods_id \
+                  WHERE b.tenant_id=p.tenant_id AND b.product_id=p.id \
+                    AND (g.name ILIKE ",
+            );
+            query.push_bind(pattern.clone());
+            query.push(" OR g.spec_base ILIKE ");
+            query.push_bind(pattern.clone());
+            query.push("))");
         }
         query.push(" OR EXISTS (SELECT 1 FROM ");
         query.push(aliases);

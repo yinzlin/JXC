@@ -1066,6 +1066,7 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
         category_id: Some(product_child.id),
         attributes: Default::default(),
         image_url: None,
+        create_shared_goods: false,
     };
     let product = master_data
         .create_product(actor, product_request.clone(), "product-create-cola")
@@ -1213,6 +1214,7 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
                     category_id: Some(product_child.id),
                     attributes: Default::default(),
                     image_url: None,
+                    create_shared_goods: false,
                 },
                 "product-reject-inactive-category",
             )
@@ -1682,6 +1684,7 @@ async fn sqlite_catalog_multi_unit_orders_stock_and_naming_end_to_end() {
                     category_id: Some(product_child.id),
                     attributes: Default::default(),
                     image_url: None,
+                    create_shared_goods: false,
                 },
                 "product-disabled-category",
             )

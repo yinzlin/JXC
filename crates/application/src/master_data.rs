@@ -4,11 +4,12 @@ use std::sync::Arc;
 use jxc_contracts::*;
 use jxc_domain::{
     Alias, AliasId, AliasType, BarcodeType, CatalogQuery, CatalogRepository, Category, CategoryId,
-    CategoryKind, DomainError, FoundationRepository, GoodsRepository, GoodsSyncField,
-    NameOwnerKind, Page, Partner, PartnerId, PartnerKind, PartnerRepository, PartnerRole, Product,
-    ProductBarcode, ProductBarcodeId, ProductId, ProductPartnerLink, ProductPartnerLinkId,
-    ProductRepository, ProductUnit, ProductUnitId, SkuGenerator, SkuSequenceStatus,
-    StubSkuGenerator, Warehouse, WarehouseId, WarehouseRepository,
+    CategoryKind, DomainError, FoundationRepository, Goods, GoodsFlags, GoodsRepository,
+    GoodsSyncField, NameOwnerKind, OldProductGoodsSummary, Page, Partner, PartnerId, PartnerKind,
+    PartnerRepository, PartnerRole, Price6, Product, ProductBarcode, ProductBarcodeId, ProductId,
+    ProductPartnerLink, ProductPartnerLinkId, ProductRepository, ProductUnit, ProductUnitId, Qty4,
+    Rate6, Sku, SkuGenerator, SkuSequenceStatus, StubSkuGenerator, Warehouse, WarehouseId,
+    WarehouseRepository,
 };
 
 use crate::{
@@ -21,6 +22,9 @@ fn parse_goods_sync_fields(values: &[String]) -> Result<Vec<GoodsSyncField>, App
     values
         .iter()
         .map(|value| match value.as_str() {
+            "name" => Ok(GoodsSyncField::Name),
+            "unit" => Ok(GoodsSyncField::Unit),
+            "active" => Ok(GoodsSyncField::Active),
             "specification" => Ok(GoodsSyncField::Specification),
             "category_id" => Ok(GoodsSyncField::Category),
             "image_url" => Ok(GoodsSyncField::Image),
@@ -198,11 +202,85 @@ impl MasterDataService {
         product.attributes.validate()?;
         self.validate_product_references(actor.tenant_id, &product.attributes)
             .await?;
-        let product = self
-            .writer
-            .create_product(&product, actor.user_id, idempotency_key)
-            .await?;
-        self.product_response(product).await
+        let product = if request.create_shared_goods {
+            let goods_repository = self
+                .goods
+                .as_ref()
+                .ok_or_else(|| AppError::infrastructure("共享物料仓储未配置，无法创建新版商品"))?;
+            let reference_purchase_price = product
+                .attributes
+                .reference_purchase_price
+                .map(Price6::from_decimal)
+                .transpose()?;
+            let reference_sale_price = product
+                .attributes
+                .reference_sale_price
+                .map(Price6::from_decimal)
+                .transpose()?;
+            let minimum_stock = product
+                .attributes
+                .minimum_stock
+                .map(Qty4::from_decimal)
+                .transpose()?;
+            let maximum_stock = product
+                .attributes
+                .maximum_stock
+                .map(Qty4::from_decimal)
+                .transpose()?;
+            let tax_rate = Rate6::from_decimal(product.attributes.tax_rate)?;
+            let flags = GoodsFlags {
+                purchase_allowed: product.attributes.purchase_allowed,
+                sales_allowed: product.attributes.sales_allowed,
+                production_consumable: product.attributes.production_consumable,
+                manufactured: product.attributes.manufactured,
+                track_inventory: product.attributes.track_inventory,
+                allow_negative_stock: product.attributes.allow_negative_stock,
+                ..GoodsFlags::default()
+            };
+            let mut goods = Goods::new(
+                actor.tenant_id,
+                product.sku.clone(),
+                product.name.clone(),
+                product.specification.clone(),
+                product.unit.clone(),
+                product.category_id.map(Into::into),
+                flags,
+            )?;
+            goods.image_url = product.image_url.clone();
+            goods.reference_purchase_price = reference_purchase_price;
+            goods.reference_sale_price = reference_sale_price;
+            goods.minimum_stock = minimum_stock;
+            goods.maximum_stock = maximum_stock;
+            goods.tax_rate = tax_rate;
+            goods.note = product.attributes.note.clone();
+            goods.created_at = product.created_at;
+            goods.updated_at = product.updated_at;
+            let mut sku = Sku::new(
+                actor.tenant_id,
+                goods.id,
+                product.sku.clone(),
+                product.unit.clone(),
+                Rate6::from_raw(1_000_000),
+                None,
+                None,
+            )?;
+            sku.created_at = product.created_at;
+            sku.updated_at = product.updated_at;
+            goods_repository
+                .create_legacy_product_with_default_sku(
+                    &product,
+                    &goods,
+                    &sku,
+                    actor.user_id,
+                    idempotency_key,
+                )
+                .await?
+        } else {
+            self.writer
+                .create_product(&product, actor.user_id, idempotency_key)
+                .await?
+        };
+        self.get_product(actor, product.id).await
     }
 
     pub async fn update_product(
@@ -252,7 +330,7 @@ impl MasterDataService {
                 idempotency_key,
             )
             .await?;
-        self.product_response(product).await
+        self.get_product(actor, product.id).await
     }
 
     /// 删除基础资料采用安全软删除：保留历史单据引用，同时禁止继续参与新业务。
@@ -262,7 +340,12 @@ impl MasterDataService {
         id: ProductId,
         idempotency_key: &str,
     ) -> Result<ProductDto, AppError> {
-        let product = self.get_product(actor, id).await?;
+        // 删除只停用旧商品载体；读取原始旧行，避免把共享展示值复制回旧字段。
+        let product = self
+            .products
+            .find(actor.tenant_id, id)
+            .await?
+            .ok_or_else(|| AppError::from(DomainError::not_found("商品不存在")))?;
         self.update_product(
             actor,
             id,
@@ -271,11 +354,11 @@ impl MasterDataService {
                 specification: product.specification,
                 unit: product.unit,
                 active: false,
-                category_id: product.category_id,
+                category_id: product.category_id.map(|id| id.as_uuid()),
                 attributes: Some(product.attributes),
                 image_url: product.image_url,
-                sync_to_goods: false,
-                sync_goods_fields: None,
+                sync_to_goods: true,
+                sync_goods_fields: Some(vec!["active".to_string()]),
             },
             idempotency_key,
         )
@@ -305,24 +388,23 @@ impl MasterDataService {
             )
             .await?;
         let product_ids: Vec<_> = page.items.iter().map(|product| product.id).collect();
-        let shared_specs = if let Some(goods) = &self.goods {
+        let shared_goods = if let Some(goods) = &self.goods {
             goods
                 .find_goods_specs_for_products(actor.tenant_id, &product_ids)
                 .await?
                 .into_iter()
-                .map(|(product_id, spec, category_id)| (product_id, (spec, category_id)))
+                .map(|summary| (summary.product_id, summary))
                 .collect::<HashMap<_, _>>()
         } else {
             HashMap::new()
         };
         let mut items = Vec::with_capacity(page.items.len());
         for product in page.items {
-            // contains_key 表示存在绑定；绑定物料的 spec_base 为 NULL 时也必须覆盖旧商品规格。
-            let shared = shared_specs.get(&product.id).cloned();
+            // 存在绑定即覆盖物料展示字段；NULL 规格/分类不能回退到旧商品残留值。
+            let shared = shared_goods.get(&product.id).cloned();
             let mut dto = self.product_response(product).await?;
-            if let Some((shared_spec, shared_category)) = shared {
-                dto.specification = shared_spec;
-                dto.category_id = shared_category.map(|id| id.as_uuid());
+            if let Some(shared) = shared {
+                apply_shared_goods_to_product_dto(&mut dto, &shared);
             }
             // 列表不返回图片：本地图片以 data URL 存储时体积较大，只在商品详情中按需返回。
             dto.image_url = None;
@@ -344,7 +426,18 @@ impl MasterDataService {
             .find(actor.tenant_id, id)
             .await?
             .ok_or_else(|| AppError::from(jxc_domain::DomainError::not_found("商品不存在")))?;
-        self.product_response(product).await
+        let mut dto = self.product_response(product).await?;
+        if let Some(goods) = &self.goods {
+            if let Some(shared) = goods
+                .find_goods_specs_for_products(actor.tenant_id, &[id])
+                .await?
+                .into_iter()
+                .next()
+            {
+                apply_shared_goods_to_product_dto(&mut dto, &shared);
+            }
+        }
+        Ok(dto)
     }
 
     pub async fn create_warehouse(
@@ -1670,6 +1763,18 @@ fn normalize_image_url(value: Option<String>) -> Option<String> {
     value
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+fn apply_shared_goods_to_product_dto(dto: &mut ProductDto, shared: &OldProductGoodsSummary) {
+    dto.name = shared.name.clone();
+    // display_name 可能来自独立选择的别名；没有别名时才跟随物料主名称。
+    if dto.display_alias_id.is_none() {
+        dto.display_name = shared.name.clone();
+    }
+    dto.specification = shared.spec_base.clone();
+    dto.unit = shared.base_unit_name.clone();
+    dto.category_id = shared.category_id.map(|id| id.as_uuid());
+    dto.active = shared.active;
 }
 
 pub(crate) fn product_dto(product: Product, display: Option<Alias>) -> ProductDto {
