@@ -432,13 +432,16 @@ async fn assemble_state(
             writers.foundation,
         )),
         opening: Arc::new(OpeningService::new(repositories.openings, writers.opening)),
-        catalog: Arc::new(CatalogService::new(
-            repositories.catalog.clone(),
-            writers.catalog,
-            repositories.products.clone(),
-            repositories.partners.clone(),
-            repositories.warehouses.clone(),
-        )),
+        catalog: Arc::new(
+            CatalogService::new(
+                repositories.catalog.clone(),
+                writers.catalog,
+                repositories.products.clone(),
+                repositories.partners.clone(),
+                repositories.warehouses.clone(),
+            )
+            .with_goods_repository(repositories.goods.clone()),
+        ),
         purchase: Arc::new(PurchaseService::new(
             repositories.purchase_orders,
             repositories.partners.clone(),
@@ -479,12 +482,15 @@ async fn assemble_state(
             repositories.catalog.clone(),
         )),
         master_data_audit: Arc::new(MasterDataAuditService::new(repositories.goods.clone())),
-        price_strategy: Arc::new(PriceStrategyService::new(
-            repositories.price_strategy,
-            writers.price_strategy,
-            repositories.products.clone(),
-            repositories.partners.clone(),
-        )),
+        price_strategy: Arc::new(
+            PriceStrategyService::new(
+                repositories.price_strategy,
+                writers.price_strategy,
+                repositories.products.clone(),
+                repositories.partners.clone(),
+            )
+            .with_catalog_repository(repositories.catalog.clone()),
+        ),
         auth: auth.clone(),
         sessions: repositories.sessions,
         audit_logs: repositories.audit_logs,

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use jxc_contracts::*;
 use jxc_domain::{
-    DomainError, PartnerRepository, PriceStrategy, PriceStrategyId, PriceStrategyKind,
-    PriceStrategyRepository, ProductRepository, TenantId,
+    CatalogRepository, DomainError, PartnerRepository, PriceStrategy, PriceStrategyId,
+    PriceStrategyKind, PriceStrategyRepository, ProductRepository, TenantId,
 };
 
 use crate::{ActorContext, AppError, PriceStrategyWritePort, require_admin};
@@ -14,6 +14,8 @@ pub struct PriceStrategyService {
     writer: Arc<dyn PriceStrategyWritePort>,
     products: Arc<dyn ProductRepository>,
     partners: Arc<dyn PartnerRepository>,
+    /// 可选：旧商品→SKU 桥接。未注入时跳过（保持向后兼容）。
+    catalog: Option<Arc<dyn CatalogRepository>>,
 }
 
 impl PriceStrategyService {
@@ -28,7 +30,13 @@ impl PriceStrategyService {
             writer,
             products,
             partners,
+            catalog: None,
         }
+    }
+
+    pub fn with_catalog_repository(mut self, catalog: Arc<dyn CatalogRepository>) -> Self {
+        self.catalog = Some(catalog);
+        self
     }
 
     pub async fn list(
@@ -145,7 +153,7 @@ impl PriceStrategyService {
             }),
             _ => None,
         };
-        let strategy = PriceStrategy::new(
+        let mut strategy = PriceStrategy::new(
             actor.tenant_id,
             kind,
             product_id,
@@ -156,6 +164,15 @@ impl PriceStrategyService {
             effective_to,
             request.remark.clone(),
         )?;
+        // 旧商品已绑定 SKU 时自动回填 sku_id（旧→新桥接）
+        if let Some(catalog) = &self.catalog {
+            if let Some(binding) = catalog
+                .product_sku_binding(actor.tenant_id, product_id)
+                .await?
+            {
+                strategy.sku_id = Some(binding.sku_id);
+            }
+        }
         let saved = self
             .writer
             .create_strategy(&strategy, actor.user_id, key)

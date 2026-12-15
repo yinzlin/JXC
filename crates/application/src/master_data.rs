@@ -827,6 +827,8 @@ pub struct CatalogService {
     products: Arc<dyn ProductRepository>,
     partners: Arc<dyn PartnerRepository>,
     warehouses: Arc<dyn WarehouseRepository>,
+    /// 可选：旧商品→物料桥接 goods 仓储。
+    goods: Option<Arc<dyn jxc_domain::GoodsRepository>>,
 }
 
 impl CatalogService {
@@ -843,7 +845,13 @@ impl CatalogService {
             products,
             partners,
             warehouses,
+            goods: None,
         }
+    }
+
+    pub fn with_goods_repository(mut self, goods: Arc<dyn jxc_domain::GoodsRepository>) -> Self {
+        self.goods = Some(goods);
+        self
     }
 
     pub async fn list_categories(
@@ -1041,6 +1049,12 @@ impl CatalogService {
                 return Err(DomainError::validation("指定 SKU 与旧商品绑定不一致").into());
             }
             barcode.sku_id = Some(sku_id);
+        } else {
+            // 旧页面省略 sku_id 时，自动按绑定回填（旧→新桥接）
+            self.bridge_sku_id_for_product(actor.tenant_id, product_id, |sid| {
+                barcode.sku_id = Some(sid);
+            })
+            .await?;
         }
         barcode.set_validity(request.valid_from, request.valid_to)?;
         barcode.set_primary(request.is_primary)?;
@@ -1346,13 +1360,20 @@ impl CatalogService {
             "code" => AliasType::Code,
             _ => return Err(DomainError::validation("别名类型必须是 name 或 code").into()),
         };
-        let alias = Alias::new_with_type(
+        let mut alias = Alias::new_with_type(
             actor.tenant_id,
             owner_kind,
             owner_id,
             alias_type,
             request.name,
         )?;
+        // owner_kind=product 时自动回填绑定 goods_id（旧商品→新物料桥接）
+        if owner_kind == NameOwnerKind::Product {
+            self.bridge_goods_id_for_product(actor.tenant_id, owner_id.into(), |gid| {
+                alias.goods_id = Some(gid);
+            })
+            .await?;
+        }
         Ok(alias_dto(
             self.writer.create_alias(&alias, actor.user_id, key).await?,
         ))
@@ -1497,7 +1518,7 @@ impl CatalogService {
         let partner_id = request.partner_id.map(Into::into);
         self.validate_link(actor.tenant_id, product_id, partner_id, role)
             .await?;
-        let link = ProductPartnerLink::new(
+        let mut link = ProductPartnerLink::new(
             actor.tenant_id,
             product_id,
             partner_id,
@@ -1505,6 +1526,11 @@ impl CatalogService {
             request.product_name,
             request.product_code,
         )?;
+        // 旧商品已绑定物料时自动回填 goods_id（同物料其他旧商品可聚合查询）
+        self.bridge_goods_id_for_product(actor.tenant_id, product_id, |gid| {
+            link.goods_id = Some(gid);
+        })
+        .await?;
         Ok(product_partner_link_dto(
             ProductPartnerLinkWritePort::create(self.writer.as_ref(), &link, actor.user_id, key)
                 .await?,
@@ -1596,6 +1622,51 @@ impl CatalogService {
             .ok_or_else(|| DomainError::not_found("往来单位不存在或不属于当前租户"))?;
         if !partner.active || !partner.has_role(role) {
             return Err(DomainError::validation("往来单位已停用或角色不匹配").into());
+        }
+        Ok(())
+    }
+
+    /// 旧商品→新物料桥接：查询绑定 goods_id，若存在则执行 `f` 写入实体。
+    /// 商品未绑定或 goods 仓储未注入时静默跳过（不阻断旧路径）。
+    async fn bridge_goods_id_for_product<F>(
+        &self,
+        tenant_id: jxc_domain::TenantId,
+        product_id: jxc_domain::ProductId,
+        mut f: F,
+    ) -> Result<(), AppError>
+    where
+        F: FnMut(jxc_domain::GoodsId) + Send,
+    {
+        if let Some(goods_repo) = &self.goods {
+            if let Some(binding) = self
+                .catalog
+                .product_sku_binding(tenant_id, product_id)
+                .await?
+            {
+                if let Some(sku) = goods_repo.find_sku(tenant_id, binding.sku_id).await? {
+                    f(sku.goods_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 旧商品→新 SKU 桥接：查询绑定 sku_id，若存在则执行 `f` 写入实体。
+    async fn bridge_sku_id_for_product<F>(
+        &self,
+        tenant_id: jxc_domain::TenantId,
+        product_id: jxc_domain::ProductId,
+        mut f: F,
+    ) -> Result<(), AppError>
+    where
+        F: FnMut(jxc_domain::SkuId) + Send,
+    {
+        if let Some(binding) = self
+            .catalog
+            .product_sku_binding(tenant_id, product_id)
+            .await?
+        {
+            f(binding.sku_id);
         }
         Ok(())
     }
