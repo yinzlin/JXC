@@ -1,4 +1,4 @@
-#![cfg(feature = "sqlite")]
+﻿#![cfg(feature = "sqlite")]
 
 use async_trait::async_trait;
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
@@ -1661,6 +1661,333 @@ impl GoodsRepository for SqliteGoodsRepository {
             })
             .collect()
     }
+
+    async fn delete_impact(
+        &self,
+        tenant_id: TenantId,
+        goods_id: GoodsId,
+    ) -> Result<GoodsDeleteImpact, DomainError> {
+        let mut tx = self.pool.begin().await.map_err(domain_db_error)?;
+        let impact = goods_delete_impact_tx(&mut tx, tenant_id, goods_id).await?;
+        tx.commit().await.map_err(domain_db_error)?;
+        Ok(impact)
+    }
+
+    async fn delete_goods(
+        &self,
+        tenant_id: TenantId,
+        goods_id: GoodsId,
+        mode: GoodsDeleteMode,
+        actor: UserId,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<(Goods, Vec<Sku>)>, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(domain_db_error)?;
+
+        // 先查 goods 存在性（SQLite IMMEDIATE tx 已持有写锁）
+        let goods_row = sqlx::query(
+            "SELECT g.*, u.name AS base_unit_name FROM goods g \
+             LEFT JOIN units u ON u.tenant_id=g.tenant_id AND u.id=g.base_unit_id \
+             WHERE g.tenant_id=?1 AND g.id=?2",
+        )
+        .bind(tenant_id.to_string())
+        .bind(goods_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(domain_db_error)?
+        .ok_or_else(|| DomainError::not_found("物料不存在"))?;
+
+        let merged_to_goods_id: Option<String> = goods_row
+            .try_get("merged_to_goods_id")
+            .map_err(domain_db_error)?;
+        let goods_snapshot = map_goods(&goods_row)?;
+
+        // 幂等：先检查是否已有删除记录重放
+        let existing = sqlx::query(
+            "SELECT reference_id FROM idempotency_records \
+             WHERE tenant_id=?1 AND idempotency_key=?2 AND operation='goods.delete'",
+        )
+        .bind(tenant_id.to_string())
+        .bind(idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(domain_db_error)?;
+
+        if let Some(_row) = existing {
+            let skus = sqlx::query(
+                "SELECT id,tenant_id,goods_id,sku_code,conversion_rate,active,updated_at \
+                 FROM skus WHERE tenant_id=?1 AND goods_id=?2 ORDER BY id",
+            )
+            .bind(tenant_id.to_string())
+            .bind(goods_id.to_string())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(domain_db_error)?
+            .into_iter()
+            .map(|r| map_sku(&r))
+            .collect::<Result<Vec<_>, _>>()?;
+            tx.commit().await.map_err(domain_db_error)?;
+            return Ok(IdempotentGoodsWrite {
+                value: (goods_snapshot, skus),
+                replayed: true,
+                response_json: None,
+            });
+        }
+
+        // 阻断：已合并的 goods 不能删除
+        if merged_to_goods_id.is_some() {
+            return Err(DomainError::conflict(
+                "物料已合并到另一物料，不能单独删除；请先处理合并关系",
+            ));
+        }
+
+        // product_sku_bindings 会在下面 Physical/Business 分支里自动清理（宿主 product 删除 = bridge 自然解除）
+        // 不再作为阻断条件；但如果 goods 绑定多个其他 product（多 product 同 goods），会在 allows_physical_delete 里
+        // 通过 sku_with_non_null_fk_count 统计 product_sku_bindings 引用而暴露。
+
+        // 获取所有关联 skus（用于审计和 Business 模式停用）
+        let sku_rows = sqlx::query(
+            "SELECT s.id,s.tenant_id,s.goods_id,s.sku_code,s.conversion_rate,s.barcode,is_enabled,s.package_spec,s.unit_id,s.created_at,s.updated_at, u.name AS unit_name \
+             FROM skus s LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id \
+             WHERE s.tenant_id=?1 AND s.goods_id=?2 ORDER BY s.id",
+        )
+        .bind(tenant_id.to_string())
+        .bind(goods_id.to_string())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(domain_db_error)?;
+
+        match mode {
+            GoodsDeleteMode::Physical => {
+                // 物理删除前完整引用检查
+                let impact = goods_delete_impact_tx(&mut tx, tenant_id, goods_id).await?;
+                if !impact.allows_physical_delete() {
+                    return Err(DomainError::conflict(
+                        "物料存在库存、单据明细、预留或预警引用，不能物理删除；请改用业务级删除",
+                    ));
+                }
+                // 先清 bridge（宿主 product 删除自然解除绑定）
+                sqlx::query(
+                    "DELETE FROM product_sku_bindings \
+                     WHERE tenant_id=?1 AND sku_id IN (SELECT id FROM skus WHERE tenant_id=?1 AND goods_id=?2)",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                // 先置空可空 FK（旧主数据表）— 全部用子查询避免动态 SQL
+                sqlx::query(
+                    "UPDATE product_barcodes SET sku_id=NULL \
+                     WHERE tenant_id=?1 AND sku_id IN (SELECT id FROM skus WHERE tenant_id=?1 AND goods_id=?2)",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                sqlx::query(
+                    "UPDATE product_scale_codes SET sku_id=NULL \
+                     WHERE tenant_id=?1 AND sku_id IN (SELECT id FROM skus WHERE tenant_id=?1 AND goods_id=?2)",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                sqlx::query(
+                    "UPDATE price_strategies SET sku_id=NULL \
+                     WHERE tenant_id=?1 AND sku_id IN (SELECT id FROM skus WHERE tenant_id=?1 AND goods_id=?2)",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                sqlx::query(
+                    "UPDATE product_aliases SET goods_id=NULL WHERE tenant_id=?1 AND goods_id=?2 AND COALESCE(source,'') != 'rename'",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                sqlx::query(
+                    "UPDATE product_partner_links SET goods_id=NULL WHERE tenant_id=?1 AND goods_id=?2",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                // external_entity_mapping 弱关联，直接删
+                sqlx::query(
+                    "DELETE FROM external_entity_mapping WHERE tenant_id=?1 AND entity_type='goods' AND target_id=?2",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                sqlx::query(
+                    "DELETE FROM external_entity_mapping WHERE tenant_id=?1 AND entity_type='sku' \
+                     AND target_id IN (SELECT id FROM skus WHERE tenant_id=?1 AND goods_id=?2)",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                // skus：级联删 sku_units + sku_barcodes
+                sqlx::query(
+                    "DELETE FROM skus WHERE tenant_id=?1 AND goods_id=?2",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                sqlx::query("DELETE FROM goods WHERE tenant_id=?1 AND id=?2")
+                    .bind(tenant_id.to_string())
+                    .bind(goods_id.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(domain_db_error)?;
+            }
+            GoodsDeleteMode::Business => {
+                // 业务级删除：先清 bridge，再停用 goods + skus + 置空可空 FK
+                sqlx::query(
+                    "DELETE FROM product_sku_bindings \
+                     WHERE tenant_id=?1 AND sku_id IN (SELECT id FROM skus WHERE tenant_id=?1 AND goods_id=?2)",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                sqlx::query("UPDATE goods SET active=0, updated_at=CURRENT_TIMESTAMP WHERE tenant_id=?1 AND id=?2")
+                    .bind(tenant_id.to_string())
+                    .bind(goods_id.to_string())
+                    .execute(&mut *tx).await.map_err(domain_db_error)?;
+                sqlx::query("UPDATE skus SET is_enabled=0, updated_at=CURRENT_TIMESTAMP WHERE tenant_id=?1 AND goods_id=?2")
+                    .bind(tenant_id.to_string())
+                    .bind(goods_id.to_string())
+                    .execute(&mut *tx).await.map_err(domain_db_error)?;
+                sqlx::query(
+                    "UPDATE product_barcodes SET sku_id=NULL \
+                     WHERE tenant_id=?1 AND sku_id IN (SELECT id FROM skus WHERE tenant_id=?1 AND goods_id=?2)",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                sqlx::query(
+                    "UPDATE product_scale_codes SET sku_id=NULL \
+                     WHERE tenant_id=?1 AND sku_id IN (SELECT id FROM skus WHERE tenant_id=?1 AND goods_id=?2)",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                sqlx::query(
+                    "UPDATE price_strategies SET sku_id=NULL \
+                     WHERE tenant_id=?1 AND sku_id IN (SELECT id FROM skus WHERE tenant_id=?1 AND goods_id=?2)",
+                )
+                .bind(tenant_id.to_string())
+                .bind(goods_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+                sqlx::query("UPDATE product_aliases SET goods_id=NULL WHERE tenant_id=?1 AND goods_id=?2 AND COALESCE(source,'') != 'rename'")
+                    .bind(tenant_id.to_string())
+                    .bind(goods_id.to_string())
+                    .execute(&mut *tx).await.map_err(domain_db_error)?;
+                sqlx::query("UPDATE product_partner_links SET goods_id=NULL WHERE tenant_id=?1 AND goods_id=?2")
+                    .bind(tenant_id.to_string())
+                    .bind(goods_id.to_string())
+                    .execute(&mut *tx).await.map_err(domain_db_error)?;
+            }
+        }
+
+        sqlx::query(
+            "INSERT INTO idempotency_records \
+             (id,tenant_id,idempotency_key,operation,reference_type,reference_id,created_at,response_json) \
+             VALUES (?1,?2,?3,'goods.delete','goods',?4,CURRENT_TIMESTAMP,?5)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(tenant_id.to_string())
+        .bind(idempotency_key)
+        .bind(goods_id.to_string())
+        .bind(Some("{}"))
+        .execute(&mut *tx)
+        .await
+        .map_err(domain_db_error)?;
+
+        // 写审计（走 audit_logs 旧表，与 create/merge 等方法一致）
+        let op = match mode {
+            GoodsDeleteMode::Physical => "goods.deleted",
+            GoodsDeleteMode::Business => "goods.deactivated",
+        };
+        let detail_str = format!(
+            r#"{{"mode":"{}","sku_count":{}}}"#,
+            match mode {
+                GoodsDeleteMode::Physical => "physical",
+                GoodsDeleteMode::Business => "business",
+            },
+            sku_rows.len()
+        );
+        let now = chrono::Utc::now();
+        sqlx::query(
+            "INSERT INTO audit_logs (id,tenant_id,user_id,action,object_type,object_id,detail,created_at) \
+             VALUES (?1,?2,?3,?4,'goods',?5,?6,?7)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(tenant_id.to_string())
+        .bind(actor.to_string())
+        .bind(op)
+        .bind(goods_id.to_string())
+        .bind(detail_str)
+        .bind(support::timestamp(now))
+        .execute(&mut *tx)
+        .await
+        .map_err(domain_db_error)?;
+
+        if mode == GoodsDeleteMode::Business {
+            for sku_row in &sku_rows {
+                let sku_id_str = support::text(sku_row, "id")?;
+                sqlx::query(
+                    "INSERT INTO audit_logs (id,tenant_id,user_id,action,object_type,object_id,detail,created_at) \
+                     VALUES (?1,?2,?3,'sku.deactivated','sku',?4,?5,?6)",
+                )
+                .bind(Uuid::now_v7().to_string())
+                .bind(tenant_id.to_string())
+                .bind(actor.to_string())
+                .bind(sku_id_str.to_string())
+                .bind(r#"{"mode":"business-delete"}"#)
+                .bind(support::timestamp(now))
+                .execute(&mut *tx)
+                .await
+                .map_err(domain_db_error)?;
+            }
+        }
+
+        tx.commit().await.map_err(domain_db_error)?;
+
+        let skus_out = sku_rows
+            .into_iter()
+            .map(|r| map_sku(&r))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(IdempotentGoodsWrite {
+            value: (goods_snapshot, skus_out),
+            replayed: false,
+            response_json: None,
+        })
+    }
 }
 
 async fn find_binding_for_sku_pool_sqlite(
@@ -2569,6 +2896,138 @@ async fn goods_merge_impact_tx(
         external_mapping_conflicts,
         deactivation,
         base_unit_compatible,
+    })
+}
+
+async fn goods_delete_impact_tx(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    goods_id: GoodsId,
+) -> Result<GoodsDeleteImpact, DomainError> {
+    let tenant = tenant_id.to_string();
+    let goods = goods_id.to_string();
+
+    let stock_qty_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stocks s \
+         JOIN skus sk ON sk.tenant_id=s.tenant_id AND sk.id=s.sku_id \
+         WHERE s.tenant_id=?1 AND sk.goods_id=?2 AND s.qty > 0",
+    )
+    .bind(&tenant)
+    .bind(&goods)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+
+    let active_reservation_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_reservations r \
+         JOIN skus sk ON sk.tenant_id=r.tenant_id AND sk.id=r.sku_id \
+         WHERE r.tenant_id=?1 AND sk.goods_id=?2 AND r.remaining_qty > 0",
+    )
+    .bind(&tenant)
+    .bind(&goods)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+
+    let stock_bill_detail_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_bill_details d \
+         JOIN skus sk ON sk.tenant_id=d.tenant_id AND sk.id=d.sku_id \
+         WHERE d.tenant_id=?1 AND sk.goods_id=?2",
+    )
+    .bind(&tenant)
+    .bind(&goods)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+
+    // 旧订单明细（purchase + sales）经 product_sku_bindings 桥接
+    let legacy_order_line_rows: i64 = sqlx::query_scalar(
+        "SELECT \
+         (SELECT COUNT(*) FROM purchase_order_lines l \
+          JOIN product_sku_bindings b ON b.product_id=l.product_id \
+          JOIN skus sk ON sk.tenant_id=b.tenant_id AND sk.id=b.sku_id \
+          WHERE l.tenant_id=?1 AND sk.goods_id=?2) + \
+         (SELECT COUNT(*) FROM sales_order_lines l \
+          JOIN product_sku_bindings b ON b.product_id=l.product_id \
+          JOIN skus sk ON sk.tenant_id=b.tenant_id AND sk.id=b.sku_id \
+          WHERE l.tenant_id=?1 AND sk.goods_id=?2)",
+    )
+    .bind(&tenant)
+    .bind(&goods)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+
+    let expiry_alert_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM expiry_alerts e \
+         JOIN skus sk ON sk.tenant_id=e.tenant_id AND sk.id=e.sku_id \
+         WHERE e.tenant_id=?1 AND sk.goods_id=?2",
+    )
+    .bind(&tenant)
+    .bind(&goods)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+
+    let bound_legacy_products: Vec<ProductId> = sqlx::query_scalar(
+        "SELECT DISTINCT b.product_id FROM product_sku_bindings b \
+         JOIN skus sk ON sk.tenant_id=b.tenant_id AND sk.id=b.sku_id \
+         WHERE b.tenant_id=?1 AND sk.goods_id=?2 \
+         ORDER BY b.product_id",
+    )
+    .bind(&tenant)
+    .bind(&goods)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(domain_db_error)?
+    .into_iter()
+    .map(|value: String| parse_id(&value))
+    .collect::<Result<Vec<_>, _>>()?;
+
+    let sku_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM skus WHERE tenant_id=?1 AND goods_id=?2",
+    )
+    .bind(&tenant)
+    .bind(&goods)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(domain_db_error)?;
+
+    // NOT NULL FK 引用：stocks/stock_reservations/stock_flows/stock_cost_flows/stock_bill_details/product_sku_bindings/expiry_alerts
+    let sku_with_non_null_fk_count: i64 = if sku_count == 0 {
+        0
+    } else {
+        sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT sk.id) FROM skus sk \
+             WHERE sk.tenant_id=?1 AND sk.goods_id=?2 AND ( \
+                 EXISTS (SELECT 1 FROM stocks s WHERE s.tenant_id=?1 AND s.sku_id=sk.id) \
+                 OR EXISTS (SELECT 1 FROM stock_reservations r WHERE r.tenant_id=?1 AND r.sku_id=sk.id) \
+                 OR EXISTS (SELECT 1 FROM stock_flows f WHERE f.tenant_id=?1 AND f.sku_id=sk.id) \
+                 OR EXISTS (SELECT 1 FROM stock_cost_flows c WHERE c.tenant_id=?1 AND c.sku_id=sk.id) \
+                 OR EXISTS (SELECT 1 FROM stock_bill_details d WHERE d.tenant_id=?1 AND d.sku_id=sk.id) \
+                 OR EXISTS (SELECT 1 FROM product_sku_bindings b WHERE b.tenant_id=?1 AND b.sku_id=sk.id) \
+                 OR EXISTS (SELECT 1 FROM expiry_alerts e WHERE e.tenant_id=?1 AND e.sku_id=sk.id) \
+             )",
+        )
+        .bind(&tenant)
+        .bind(&goods)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(domain_db_error)?
+    };
+
+    let bound_legacy_product_count = bound_legacy_products.len() as i64;
+
+    Ok(GoodsDeleteImpact {
+        stock_qty_rows,
+        active_reservation_rows,
+        stock_bill_detail_rows,
+        legacy_order_line_rows,
+        expiry_alert_rows,
+        bound_legacy_products,
+        bound_legacy_product_count,
+        sku_count,
+        sku_with_non_null_fk_count,
     })
 }
 

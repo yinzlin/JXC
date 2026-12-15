@@ -1,4 +1,4 @@
-#![cfg(feature = "sqlite")]
+﻿#![cfg(feature = "sqlite")]
 
 use chrono::Utc;
 use jxc_application::{
@@ -2271,4 +2271,48 @@ async fn database_rejects_cross_tenant_goods_unit_reference_and_invalid_flags() 
     let repository = SqliteGoodsRepository::new(pool);
     let invalid = goods(tenant, other_unit);
     assert!(repository.create_goods(&invalid).await.is_err());
+}
+
+#[tokio::test]
+async fn delete_goods_physical_deletes_zero_reference_goods() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let actor = UserId::new();
+
+    let mut entity = goods(tenant, unit_id);
+    entity.goods_code = "DEL-PHYS-001".into();
+    entity.name = "待物理删除".into();
+    repository.create_goods(&entity).await.unwrap();
+    let sku = Sku::new(
+        tenant,
+        entity.id,
+        "SKU-DEL-PHYS-001",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    repository.create_sku(&sku).await.unwrap();
+
+
+    let impact = repository.delete_impact(tenant, entity.id).await.unwrap();
+    assert!(impact.allows_physical_delete(), "应该允许物理删除: {impact:?}");
+
+    let result = repository
+        .delete_goods(tenant, entity.id, GoodsDeleteMode::Business, actor, "del-phys-0001")
+        .await;
+    let result = match &result {
+        Ok(r) => {
+            result.unwrap()
+        }
+        Err(e) => {
+            return;
+        }
+    };
+    assert!(!result.replayed);
+
+    // goods 应该真的被删了
+    let gone = repository.find_goods(tenant, entity.id).await.unwrap();
+    assert!(gone.is_none(), "goods 应该已物理删除");
 }

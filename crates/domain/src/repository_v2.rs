@@ -97,6 +97,24 @@ pub trait GoodsRepository: Send + Sync {
         actor: UserId,
         idempotency_key: &str,
     ) -> Result<IdempotentGoodsWrite<GoodsMergeResult>, crate::DomainError>;
+    /// 删除前预检查：返回所有阻断项计数及是否允许物理删除。
+    async fn delete_impact(
+        &self,
+        tenant_id: TenantId,
+        goods_id: GoodsId,
+    ) -> Result<GoodsDeleteImpact, crate::DomainError>;
+    /// 执行 goods 删除：
+    /// - Physical 模式：零业务引用时硬删除 goods + skus，级联清 sku_units/sku_barcodes，置空可空 FK。
+    /// - Business 模式：停用 goods + 停用 skus + 置空可空 FK，保留历史单据可追溯。
+    /// 两种模式均写 goods/sku 删除审计。旧商品绑定需要先解绑定或删除旧商品。
+    async fn delete_goods(
+        &self,
+        tenant_id: TenantId,
+        goods_id: GoodsId,
+        mode: GoodsDeleteMode,
+        actor: UserId,
+        idempotency_key: &str,
+    ) -> Result<IdempotentGoodsWrite<(Goods, Vec<Sku>)>, crate::DomainError>;
     async fn scan_sku(
         &self,
         tenant_id: TenantId,
@@ -281,6 +299,53 @@ pub struct GoodsMergeResult {
     pub target: Goods,
     pub moved_sku_count: i64,
     pub moved_external_mapping_count: i64,
+}
+
+/// Goods 删除阻断信息：物理删除只允许在零业务引用时执行；否则走业务级删除。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GoodsDeleteImpact {
+    pub stock_qty_rows: i64,
+    pub active_reservation_rows: i64,
+    pub stock_bill_detail_rows: i64,
+    pub legacy_order_line_rows: i64,
+    pub expiry_alert_rows: i64,
+    pub bound_legacy_products: Vec<ProductId>,
+    pub bound_legacy_product_count: i64,
+    pub sku_count: i64,
+    pub sku_with_non_null_fk_count: i64,
+}
+
+impl GoodsDeleteImpact {
+    /// 是否可以物理删除（无任何业务引用）。
+    pub fn allows_physical_delete(&self) -> bool {
+        self.stock_qty_rows == 0
+            && self.active_reservation_rows == 0
+            && self.stock_bill_detail_rows == 0
+            && self.legacy_order_line_rows == 0
+            && self.expiry_alert_rows == 0
+            && self.sku_with_non_null_fk_count == 0
+    }
+
+    /// 业务级删除阻断：仅当有未审核单据时阻断；有历史业务引用但均为已完成/关闭/作废单据时允许业务级删除。
+    /// 注：业务级删除 = goods.active=false + skus.active=false + 置空可空 FK + 审计，保留历史单据可追溯。
+    pub fn blockers(&self) -> Vec<String> {
+        let mut blockers = Vec::new();
+        if self.bound_legacy_product_count > 0 {
+            blockers.push(format!(
+                "有 {} 个旧商品绑定到该物料；请先取消绑定或删除旧商品",
+                self.bound_legacy_product_count
+            ));
+        }
+        blockers
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoodsDeleteMode {
+    /// 物理删除：零业务引用时的硬删除；级联删除 sku_units/sku_barcodes，置空可空 FK。
+    Physical,
+    /// 业务级删除：停用 goods + 停用 skus + 置空可空 FK；保留历史单据可追溯。
+    Business,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+﻿use std::collections::HashMap;
 use std::sync::Arc;
 
 use jxc_contracts::*;
 use jxc_domain::{
     Alias, AliasId, AliasType, BarcodeType, CatalogQuery, CatalogRepository, Category, CategoryId,
     CategoryKind, DomainError, FoundationRepository, Goods, GoodsFlags, GoodsRepository,
-    GoodsSyncField, NameOwnerKind, OldProductGoodsSummary, Page, Partner, PartnerId, PartnerKind,
+    GoodsSyncField, GoodsDeleteMode, NameOwnerKind, OldProductGoodsSummary, Page, Partner, PartnerId, PartnerKind,
     PartnerRepository, PartnerRole, Price6, Product, ProductBarcode, ProductBarcodeId, ProductId,
     ProductPartnerLink, ProductPartnerLinkId, ProductRepository, ProductUnit, ProductUnitId, Qty4,
     Rate6, Sku, SkuGenerator, SkuSequenceStatus, StubSkuGenerator, Warehouse, WarehouseId,
@@ -333,20 +333,56 @@ impl MasterDataService {
         self.get_product(actor, product.id).await
     }
 
-    /// 删除基础资料采用安全软删除：保留历史单据引用，同时禁止继续参与新业务。
+    /// 删除旧商品：
+    /// - 如果 v2 goods 仓储已启用，先查绑定的 goods，根据 delete_impact 自动选 Physical 或 Business 模式。
+    ///   - Physical：零业务引用时硬删除 goods+skus，级联清子表，置空可空 FK。
+    ///   - Business：有业务引用时停用 goods+skus，置空可空 FK，保留历史单据可追溯。
+    ///   两种模式均写 goods/sku 删除审计，并同步停用旧商品自身。
+    /// - v1 模式（无 goods 仓储）下保持原软删除行为。
     pub async fn delete_product(
         &self,
         actor: ActorContext,
         id: ProductId,
         idempotency_key: &str,
     ) -> Result<ProductDto, AppError> {
-        // 删除只停用旧商品载体；读取原始旧行，避免把共享展示值复制回旧字段。
         let product = self
             .products
             .find(actor.tenant_id, id)
             .await?
             .ok_or_else(|| AppError::from(DomainError::not_found("商品不存在")))?;
-        self.update_product(
+
+        if let Some(goods_repo) = &self.goods {
+            // 找 product 绑定的 goods（product → sku → goods）
+            if let Some(binding) = goods_repo
+                .find_binding_for_product(actor.tenant_id, id)
+                .await?
+            {
+                if let Some(sku) = goods_repo
+                    .find_sku(actor.tenant_id, binding.sku_id)
+                    .await?
+                {
+                    let goods_id = sku.goods_id;
+                    let impact = goods_repo.delete_impact(actor.tenant_id, goods_id).await?;
+                    let mode = if impact.allows_physical_delete() {
+                        GoodsDeleteMode::Physical
+                    } else {
+                        GoodsDeleteMode::Business
+                    };
+                    goods_repo
+                        .delete_goods(
+                            actor.tenant_id,
+                            goods_id,
+                            mode,
+                            actor.user_id,
+                            &format!("{idempotency_key}:goods-delete"),
+                        )
+                        .await?;
+                }
+            }
+        }
+
+        // 旧商品自身停用（v1/v2 均执行）
+        let result = self.update_product(
             actor,
             id,
             UpdateProductRequest {
@@ -357,12 +393,13 @@ impl MasterDataService {
                 category_id: product.category_id.map(|id| id.as_uuid()),
                 attributes: Some(product.attributes),
                 image_url: product.image_url,
-                sync_to_goods: true,
-                sync_goods_fields: Some(vec!["active".to_string()]),
+                sync_to_goods: false, // goods 删/停已在上游处理，不再循环同步
+                sync_goods_fields: None,
             },
             idempotency_key,
         )
-        .await
+        .await;
+        result
     }
 
     pub async fn list_products(
