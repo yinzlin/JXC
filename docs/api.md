@@ -5,7 +5,7 @@
 - Base path：`/api`。
 - 数据格式：JSON；数量与金额推荐使用字符串形式的定点数。
 - 认证：登录后由浏览器保存 `jxc_session` HttpOnly Cookie。
-- 写请求：除登录/退出外必须提供 `Idempotency-Key`，建议使用 UUID。
+- 写请求：除登录/退出外必须提供 `Idempotency-Key`，长度 **8–128 字符**；同一键在同一租户内复用于不同操作/对象会冲突。
 - 追踪：可传 `X-Request-ID`（1–128 字符且不含控制字符），响应总是返回该头。
 
 成功响应：
@@ -56,8 +56,8 @@
 | POST | `/api/auth/logout` | 退出 | 已登录 |
 | GET | `/api/auth/me` | 当前用户 | 已登录 |
 | GET | `/api/auth/permissions` | 当前角色权限 | 已登录 |
-| GET/POST | `/api/products` | 商品分页/创建 | 查询已登录；创建管理员 |
-| GET/PUT/DELETE | `/api/products/{id}` | 商品详情/更新/软删除 | 查询已登录；写管理员 |
+| GET/POST | `/api/products` | 旧商品分页/创建；`create_shared_goods` 默认 true 时同时创建 goods/SKU/绑定 | 查询已登录；创建管理员 |
+| GET/PUT/DELETE | `/api/products/{id}` | 旧商品详情/更新/删除（绑定 goods 时联动停用或按引用物理删除） | 查询已登录；写管理员 |
 | GET/POST | `/api/warehouses` | 仓库分页/创建 | 查询已登录；创建管理员 |
 | GET/PUT/DELETE | `/api/warehouses/{id}` | 仓库详情/更新/软删除 | 查询已登录；写管理员 |
 | GET/POST | `/api/partners` | 往来单位分页/创建 | 查询已登录；创建管理员 |
@@ -103,9 +103,39 @@
 | GET/POST | `/api/partner-categories` | 往来单位分类树/创建 | 查询已登录；创建管理员 |
 | POST | `/api/partner-categories/reorder` | 同层相邻分类交换排序 | 管理员 |
 | PUT/DELETE | `/api/partner-categories/{id}` | 修改/物理删除空分类 | 管理员 |
-| GET | `/api/inventory/balances` | 库存余额分页 | 已登录 |
-| GET | `/api/inventory/movements` | 库存台账分页 | 已登录 |
-| POST | `/api/inventory/adjustments` | 正/负向库存调整 | 仓库/管理员 |
+| GET | `/api/inventory/balances` | 旧库存余额分页（兼容入口） | 已登录 |
+| GET | `/api/inventory/movements` | 旧库存台账分页（兼容入口） | 已登录 |
+| POST | `/api/inventory/adjustments` | 旧商品正/负向库存调整 | 仓库/管理员 |
+| GET/POST | `/api/v2/goods`、`/api/v2/goods/search` | v2 物料列表/服务端搜索；`/search` 分页，普通列表供选择器使用 | 已登录 |
+| POST | `/api/v2/goods/with-default-sku` | 简易创建物料 + rate=1 默认 SKU | 主数据写权限 |
+| GET/PUT | `/api/v2/goods/{id}` | 物料详情/编辑（含参考价、图片、开关） | 查询已登录；写需主数据权限 |
+| GET | `/api/v2/goods/{id}/deactivation-impact` | 物料停用前未审核单据影响 | 已登录 |
+| GET/POST | `/api/v2/goods/{id}/merge-impact`、`/api/v2/goods/{id}/merge` | 合并预览/事务化合并 | 管理员/主数据写权限 |
+| GET/POST | `/api/v2/skus`、`/api/v2/skus/scan` | SKU 列表/创建、统一扫码解析 | 已登录 / 主数据写权限 |
+| GET/PUT | `/api/v2/skus/{id}` | SKU 详情/编辑 | 查询已登录；写需主数据权限 |
+| GET | `/api/v2/skus/{id}/deactivation-impact` | SKU 停用影响 | 已登录 |
+| GET/POST | `/api/v2/skus/{id}/legacy-product`、`.../ensure` | 查询/显式创建旧商品载体 | 查询已登录 / 主数据写权限 |
+| GET/POST | `/api/v2/product-sku-bindings`、`/api/v2/product-sku-bindings/ensure-default` | 旧商品↔SKU 绑定/生成默认物料 | 读已登录；写需主数据权限 |
+| GET/POST | `/api/v2/skus/{id}/scale-codes`，PUT/DELETE `.../{code_id}` | 以 SKU 为中心的电子秤 PLU 维护 | 管理员/主数据写权限 |
+| GET/POST/DELETE | `/api/v2/external-mappings`、`/source`、`/{id}` | 外部编码映射查询、手工绑定/解绑 | 查询已登录；绑定/解绑管理员 |
+| GET | `/api/v2/master-data-audits` | 物料/SKU 及旧主数据字段差异审计 | 管理员 |
+| GET/POST | `/api/stock-bills`，GET `/api/stock-bills/export` | 统一库存单据分页/创建、CSV 导出 | 按单据类型与仓库权限 |
+| GET | `/api/stock-bills/{id}` | 单据详情与执行记录 | 源/目标/在途仓可读 |
+| POST | `/api/stock-bills/{id}/submit`、`/approve`、`/void`、`/execute`、`/recount` | 提交/审核/作废/执行/重算盘点快照 | 按类型、角色与仓库写权限 |
+| POST | `/api/stock-bills/{id}/receive-transit` | 在途调拨分批到货/差额核销 | 仓库/管理员及三仓权限 |
+| GET | `/api/stock-bills/count-policy` | 盘点冻结与盘盈成本策略 | 已登录 |
+| GET/POST | `/api/v2/stocks`、`/api/v2/stock-flows` | v2 批次库存/流水查询 | 可读仓库范围 |
+| GET | `/api/v2/stocks/reconciliation` | 数量/金额/逐笔余额只读对账 | 可读仓库范围 |
+| GET | `/api/v2/stocks/expiring` | 临期/过期批次 | 可读仓库范围 |
+| GET | `/api/v2/stocks/expired-release-audits` | 过期放行审计查询 | 管理员/仓库 |
+| GET/POST | `/api/v2/stock-reservations`；POST `.../{id}/release`、`.../{id}/consume` | 预占创建/释放/消耗；GET 详情与事件 | 仓库权限 |
+| GET/POST | `/api/v2/expiry-alerts`、`/summary`、`/{id}/read`、`/{id}/handle`、`/read-all` | 效期预警、已读与处理 | 仓库范围；处理管理员/仓库 |
+| GET/PUT | `/api/v2/expiry-alerts/webhook-config`，POST `/scan` | Webhook 配置与管理员立即扫描 | 管理员 |
+| GET/POST | `/api/price-strategies`，PUT/DELETE `/api/price-strategies/{id}` | 旧商品价格策略 CRUD（可按 `sku_id` 过滤） | 管理员 |
+| GET/POST | `/api/products/{id}/barcodes`，PUT/DELETE `.../{barcode_id}` | 旧商品条码；绑定商品默认同步 SKU 关联 | 查询已登录；写管理员 |
+| GET | `/api/barcodes/resolve` | 条码/编码解析旧商品 | 已登录 |
+| GET/POST | `/api/scale-devices`、`/api/products/{id}/scale-codes` | 电子秤设备与旧商品 PLU（绑定后委托 SKU 用例） | 查询已登录；写管理员 |
+| POST | `/api/scale/barcodes/parse` | 电子秤条码解析 | 已登录 |
 | GET | `/health/live` | 存活检查 | 匿名 |
 | GET | `/health/ready` | 数据库就绪检查 | 匿名 |
 
@@ -119,8 +149,18 @@
 - 单位组是单位定义模板，不会自动复制到商品；商品实际换算仍由商品单位接口维护。
 - 部门树禁止环，人员必须引用当前租户的有效部门；仓库负责人必须引用当前租户的有效人员。
 - 字典类型为 `region`、`settlement_method`、`movement_type`、`currency`、`price_level`；字典项创建后不能修改类型。
-- 系统参数值为任意 JSON，序列化后不超过 16 KiB。`inventory.costing_method` 仅接受 `moving_average`、`monthly_average`、`fifo`；当前版本仅提供参数脚手架，不表示已实现对应成本核算算法。
+- 系统参数值为任意 JSON，序列化后不超过 16 KiB。`inventory.costing_method` 接受 `moving_average`、`monthly_average`、`fifo`；当前实际落地的是移动加权平均，`monthly_average`/`fifo` 仍属于后续成本方法，不应把参数可保存解读为算法已实现。
+- `inventory.check.freeze_mode` 支持 `strict|snapshot`，`inventory.check.gain_cost_method` 支持 `average|last_receipt|specified`；`stock.expiry.warning_days` 默认 30。
 - 所有引用在应用层或写事务内按 `tenant_id` 复查；跨租户 ID 视为不存在或校验失败。
+
+### 旧商品与共享 goods/SKU 的双轨口径
+
+- 多个旧商品可通过各自 SKU 绑定同一 goods，**不选主旧商品**；goods 是名称、规格、分类、单位、启停和共享参考价的唯一事实源。
+- 旧商品列表/详情的 `name`、无展示别名时的 `display_name`、`specification`、`unit`、`category_id`、`active` 在存在绑定时由 goods 覆盖；goods 的 NULL 规格/分类不会回退到旧商品残留值。
+- `GET /api/products/{id}` 的 `image_url` 与 `attributes.reference_purchase_price/reference_sale_price` 仍是 **legacy 商品载体字段**，不保证等于 goods 当前图片/参考价；共享口径读取 `GET /api/v2/goods/{id}`。列表按既有约定不返回图片。
+- 旧商品创建 `create_shared_goods` 默认 true，会在同事务创建 goods、默认 SKU、绑定，并把图片/参考价等带入 goods。
+- 旧商品更新只有 `sync_to_goods=true` 时才同步 goods；`sync_goods_fields` 可显式指定 `name`、`unit`、`active`、`specification`、`category_id`、`image_url`、`reference_purchase_price`、`reference_sale_price`。省略字段清单时按旧商品前后差异推断。省略 `sync_to_goods` 的旧客户端保持只写旧商品的兼容行为。
+- 删除绑定 goods 的旧商品会先执行 goods 删除影响检查：零引用可 Physical 删除；有库存/单据等历史引用时 Business 停用。rename 历史别名和合并源指针等不可清空引用会阻止 Physical 删除并返回 409。
 
 ### 公司（租户）档案
 
@@ -146,11 +186,11 @@
 
 ### 食品行业可选扩展
 
-食品扩展默认关闭，通过系统参数 `industry.food.enabled` 显式启用。食品档案使用独立表，不向通用商品主表增加批次、效期、产地或检疫字段。停用扩展后档案数据保留，重新启用后可继续维护。`track_batch`、`track_expiry`、`require_origin`、`require_quarantine` 当前仅是能力边界配置；完整批次库存、效期预警和检疫流程尚未实现，也不会改变通用库存流水结构。
+食品扩展默认关闭，通过系统参数 `industry.food.enabled` 显式启用。食品档案使用独立表，不向通用商品主表增加批次、效期、产地或检疫字段。停用扩展后档案数据保留，重新启用后可继续维护。`track_batch`、`track_expiry`、`require_origin`、`require_quarantine` 中，批次库存与效期能力已由 v2 `stocks`/`stock_flows`、效期预警和过期拦截实现；`require_origin`、检疫流程及食品行业专用的完整合规作业仍未实现，食品档案开关本身不等于这些行业流程已启用。
 
 ## 4. 幂等语义
 
-幂等唯一键是 `(tenant_id, idempotency_key)`。同一租户内把键复用于不同对象或不同操作会返回冲突。创建、提交、取消、入库、出库和调整重复提交不会产生重复业务记录或库存流水；创建重放返回首次持久化实体，提交/取消重放在数据库状态校验前识别并返回当前实体。PostgreSQL 按租户和幂等键使用事务咨询锁串行化同键写入，SQLite 通过 `BEGIN IMMEDIATE` 达到同样效果。
+幂等唯一键是 `(tenant_id, idempotency_key)`，请求头长度必须为 8–128 字符。同一租户内把键复用于不同对象或不同操作会返回冲突。创建、更新、提交、审核、执行、取消、入库、出库、调整、合并和绑定重复提交不会产生重复业务记录或库存流水；0039 后部分 v2 主数据写接口保存首次响应 JSON，重放返回首次实体快照，而不是用后续修改后的实体重新生成。PostgreSQL 按租户和幂等键使用事务咨询锁串行化同键写入，SQLite 通过 `BEGIN IMMEDIATE` 达到同样效果。
 
 分类排序请求使用 `category_id` 与 `sibling_id`，只允许交换相同父分类下相邻的节点，成功后同层按稳定顺序重新编号为 `0, 10, 20...`。同一幂等键重放只返回当前分类树，不再次移动。分类最多 16 层，禁止环；删除仅允许无子分类且未被商品、仓库或往来单位引用的空分类。
 

@@ -33,7 +33,7 @@
 | 单机生产运行 | Windows 10/11 x86_64 原生进程 | SQLite + 内嵌 Web 单二进制，不需要容器 |
 | 原生开发 | Windows 10/11、Linux | 安装 Rust 1.94+（workspace 最低 1.94）、PostgreSQL 16+；Redis 7+ 可选 |
 | Windows 容器开发 | Windows 10/11 + Docker Desktop/WSL2 | 实际服务仍运行在 Linux 容器中 |
-| Windows 7 | 不支持 | Rust Edition 2024、Dioxus CLI、PostgreSQL 16、Redis 7 和 Docker Desktop 均无受支持组合 |
+| Windows 7 | 未完成验收 | 已完成 nightly 交叉编译尝试，但 CRT/PE 依赖与 Win7 SP1 实机核心流程未验证；不得宣称支持。Docker、PostgreSQL 16、Redis 7 亦无受支持的 Win7 组合 |
 
 当前生产 Compose 是**单机多容器基线**：PostgreSQL 持久化、Redis、每日备份、独立迁移、API/Web 多副本模板。它不包含 PostgreSQL 主备、跨可用区故障转移或备份异地容灾。普通 `docker compose` 会忽略 `deploy.replicas`；API 必须显式使用 `--scale api=2`，Web 本地验收保持一份以避免主机端口冲突。Web 双副本应使用 Swarm/Kubernetes 或前置负载均衡。数据库高可用需要另行引入托管 PostgreSQL、Patroni 等方案并重新验收。
 
@@ -116,7 +116,7 @@
 ### 3.1 首次部署
 
 1. 在 Linux 主机安装 Docker Engine 与 Compose 插件，创建 `.env` 并设置强随机 `POSTGRES_PASSWORD`、`BOOTSTRAP_ADMIN_PASSWORD`。
-2. 审核 `migrations/`，构建并推送带不可变标签的 API/Web 镜像。
+2. 审核 `migrations-v2/postgres/`，构建并推送带不可变标签的 API/Web 镜像。
 3. 执行 `docker compose -f docker/compose.prod.yaml config --quiet`，再运行一次性 migrate 服务（`RUN_MIGRATIONS=true`, `MIGRATE_ONLY=true`）。
 4. 以 `RUN_MIGRATIONS=false` 启动两个 API 副本：`docker compose -f docker/compose.prod.yaml up -d --build --scale api=2`。
 5. 在反向代理终止 TLS，设置 `FRONTEND_ORIGIN=https://实际域名` 与 `COOKIE_SECURE=true`，只经代理开放 Web。
@@ -229,4 +229,4 @@ docker build -f docker/Dockerfile.web -t jxc-web:verify .
 docker compose -f docker/compose.prod.yaml config --quiet
 ```
 
-数据库测试和 k6 的前置条件见 [README](../README.md) 与上文。PostgreSQL 幂等矩阵与迁移约束测试默认忽略；设置 `JXC_INFRA_TEST_DATABASE_URL` 且数据库名包含 `_test` 后，可执行 `cargo test -p jxc-infrastructure --no-default-features --features postgres --test postgres -- --ignored --nocapture`。SQLite 回归覆盖分类删除/排序、并发同键创建、最新树校验、多单位订单和完整库存重放矩阵。所有命令必须保留退出码和原始输出；不能以“文件存在”代替运行证据。
+数据库测试和 k6 的前置条件见 [README](../README.md) 与上文。PostgreSQL 主数据/库存/单据等 ignored 测试设置 `JXC_INFRA_TEST_DATABASE_URL` 且数据库名以 `_test` 结尾后，必须使用 `--test-threads=1` 串行执行（各用例会重置 `public` schema）：`cargo test -p jxc-infrastructure --no-default-features --features postgres --test postgres -- --ignored --test-threads=1`。2026-12-16 本机 PG19 / `jxc_infra_test` 已验证 postgres 15/15、stock_bill_pg_v2 5/5 及 ledger/reservation/reconciliation/expiry/external-mapping/food/schema/foundation/opening 对应 PG 场景；`JXC_TEST_DATABASE_URL` 的 server API E2E 与 Docker/k6 仍需在具备条件的环境另行验收。SQLite 回归覆盖主数据、桥接、审计、统一单据、预占、对账、分类删除/排序、并发同键创建和完整库存重放矩阵。所有命令必须保留退出码和原始输出；不能以“文件存在”代替运行证据。

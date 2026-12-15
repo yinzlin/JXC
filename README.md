@@ -1,6 +1,6 @@
-# JXC 进销存脚手架
+# JXC 进销存系统
 
-基于 Rust、Axum、PostgreSQL/SQLite、可选 Redis 和 Dioxus 的模块化单体进销存基础框架。首版覆盖租户、认证、RBAC、基础资料、采购、销售、库存闭环、事务 Outbox 和行业扩展点。
+基于 Rust、Axum、PostgreSQL/SQLite、可选 Redis 和 Dioxus 的模块化单体进销存系统。当前同时保留旧商品/订单兼容链路与 v2 物料/SKU、批次库存、统一库存单据、移动平均成本、预占、调拨盘点、效期通知和主数据审计能力。
 
 ## 发布形态与六边形边界
 
@@ -28,11 +28,12 @@
 
 - 服务端形态使用 PostgreSQL 作为业务事实来源；Redis 只用于可选跨实例限流。
 - Windows 单机形态使用 SQLite 作为唯一业务事实来源，默认在 `jxc-server.exe` 同目录创建 `jxc.db`；Dioxus Web 静态资源编译进 `jxc.exe`，不需要外部数据库和前端服务。
-- SQLite 开启外键、WAL、`busy_timeout`，写用例使用 `BEGIN IMMEDIATE`；Decimal、UUID、时间与 JSON 的映射由基础设施适配器负责。
+- SQLite 开启外键、WAL、`busy_timeout`，写用例使用 `BEGIN IMMEDIATE`；UUID、UTC 时间、定点数量/金额与 JSON 的映射由基础设施适配器负责。
 - 所有业务查询由服务端注入 `tenant_id`，前端不能指定租户。
-- 数量与金额使用 `NUMERIC(18,4)` / `rust_decimal::Decimal`。
-- 库存写入通过应用层用例，在短事务内锁定余额、校验非负、写台账、改单据、写 Outbox。
-- 首版不包含微服务、财务总账、批次/序列号、BOM、动态插件和离线优先。
+- v2 库存与成本使用整数定点：数量 `Qty4`（4 位小数）、单价/成本 `Price6`（6 位）、金额 `Money4`（4 位），聚合使用 `i128`；API 以十进制字符串传输。旧商品/价格策略等历史边界仍有 `Decimal` 流转，不能据此宣称全系统均已去 Decimal。
+- 新库存链路通过统一单据、库存账本和成本流水记账；旧采购/销售订单经商品→SKU 绑定后也写入 v2 批次台账。
+- 当前不包含财务总账、FIFO/个别计价、全月一次加权平均、BOM、序列号全生命周期、完整导入批次/冲突回滚和运行时插件。
+- Windows 7 仅完成过 nightly 交叉编译验证，**尚无实机验收，不能宣称支持**；当前正式发布与运维材料面向 Windows 10/11 x64。
 
 ## 本地开发
 
@@ -134,7 +135,7 @@ docker compose -f docker/compose.dev.yaml up --build
 
 开发入口为 `http://localhost:8080`，API 为 `http://localhost:3000`。生产模板见 [docker/compose.prod.yaml](docker/compose.prod.yaml)，必须提供 `POSTGRES_PASSWORD` 和 `BOOTSTRAP_ADMIN_PASSWORD`。
 
-生产服务运行在 Linux x86_64 容器中；Windows 10/11 可用于原生开发或通过 Docker Desktop/WSL2 运行容器。Windows 7 不受支持。普通 `docker compose` 不采用 `deploy.replicas`，启动生产验收栈时需显式指定 `--scale api=2 --scale web=1`；Web 双副本应通过 Swarm/Kubernetes 或前置负载均衡提供，不能把两个绑定同一主机端口的容器直接扩为两份。完整运维边界见 [运行与验收手册](docs/operations.md)。
+生产服务运行在 Linux x86_64 容器中；Windows 10/11 可用于原生开发或通过 Docker Desktop/WSL2 运行容器。Windows 7 兼容仍属于未完成的验收项，不能把交叉编译成功等同于实机支持。普通 `docker compose` 不采用 `deploy.replicas`，启动生产验收栈时需显式指定 `--scale api=2 --scale web=1`；Web 双副本应通过 Swarm/Kubernetes 或前置负载均衡提供，不能把两个绑定同一主机端口的容器直接扩为两份。完整运维边界见 [运行与验收手册](docs/operations.md)。
 
 ## 验证
 
@@ -151,13 +152,14 @@ cargo check -p jxc-server --no-default-features --features sqlite
 cargo check -p jxc-server --no-default-features --features sqlite,embedded-web
 ```
 
-数据库集成测试默认忽略，必须指向数据库名包含 `_test` 的专用库：
+数据库集成测试默认忽略，必须指向数据库名以 `_test` 结尾的专用库。下方连接串仅为示例，实际凭据通过本地环境变量提供：
 
 ```powershell
-$env:JXC_INFRA_TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/jxc_infra_test'
-$env:JXC_TEST_DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/jxc_test'
-cargo test -p jxc-infrastructure --test postgres -- --ignored
-cargo test -p jxc-server --test api_e2e -- --ignored
+$env:JXC_INFRA_TEST_DATABASE_URL='postgres://用户:密码@127.0.0.1:5432/jxc_infra_test'
+$env:JXC_TEST_DATABASE_URL='postgres://用户:密码@127.0.0.1:5432/jxc_api_test'
+# PG 用例会各自重置 public schema，必须串行执行
+cargo test -p jxc-infrastructure --no-default-features --features postgres --test postgres -- --ignored --test-threads=1
+cargo test -p jxc-server --no-default-features --features postgres --test api_e2e -- --ignored --test-threads=1
 ```
 
 测试会重置指定数据库的 `public` schema。不要指向生产或共享开发库。
@@ -170,4 +172,5 @@ cargo test -p jxc-server --test api_e2e -- --ignored
 - [API 约定](docs/api.md)
 - [行业扩展指南](docs/extension-guide.md)
 - [运行与验收手册](docs/operations.md)
-- [验收报告](docs/acceptance-report.md)
+- [验收报告](docs/acceptance-report.md)（前 12 节为首版历史证据，当前状态见第 13 节）
+- [双引擎重构任务与证据](.trae/specs/jxc-dual-engine-refactor/tasks.md)

@@ -476,3 +476,8 @@
   - `rule` TR-18.1: `cargo fmt --check`、clippy `-D warnings`、workspace 测试和双引擎测试通过；无未登记的 ignored 关键测试。
   - `rule` TR-18.2: 架构依赖检查确认 domain/application/infrastructure/server/web 边界符合 AC-1，引擎分支不出现在业务层。
   - `rubric` TR-18.3: 文档与工程质量；scale 1-5；anchors 同 AC-18；threshold >= 4；evidence 为命令输出、文档链接核对和独立审查结论。
+- **2026-12-16 文档校准进展（Task 18 保持 `pending`，不提前完成）**:
+  - 已更新 `README.md`、`docs/architecture.md`、`docs/domain-model.md`、`docs/api.md`、`docs/operations.md`、`docs/extension-guide.md`、`docs/acceptance-report.md`，以及 code-wiki 的 README、10/12/13/14。重点纠正：v2 定点与旧 Decimal 边界、旧/新库存双路径、移动平均与未实现成本方法、0043 迁移与 v2 目录、PG 测试串行命令与实测、Win7“未验收”而非“已支持/仅不支持”、Task 5 不选主与图片/参考价双轨、效期/批次能力现状。
+  - `docs/acceptance-report.md` 新增第 13 节，明确前 12 节是历史证据，并登记 2026-12-16 SQLite/PG/HTTP 实测与未完成验收项。
+  - `14-文档差距清单.md` 保留 0024 历史记录，新增第 6 节列出已关闭差距和仍需 Task 16/18 全量重写的 01–09/11 章节；没有把文件级 Wiki 的全面重写误记为完成。
+  - 本轮 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`git diff --check` 通过；25 个 README/docs/Wiki 文件中的 114 个本地 Markdown 链接已脚本校验有效，并修正 API 表格中未转义的竖线。最终 AC 证据核对、server PG E2E、Docker/k6、架构边界检查和发布冻结仍待 Task 17 后完成。

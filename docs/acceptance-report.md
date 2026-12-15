@@ -364,3 +364,44 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 - 未配置专用 PostgreSQL 测试库，因此 PostgreSQL 基础配置、食品扩展、期初和 API E2E 仅完成编译，未在本轮真实数据库执行。
 - 本轮未执行 Docker/Compose、镜像、k6 和浏览器人工交互验收；上述项目不得以构建或单元测试通过替代。
 - 本轮未执行 Git 提交，也未更新或重新部署生产实例；所有变更保留在工作区。
+
+## 13. 双引擎重构当前证据（2026-12-16 校准）
+
+> 第 1–12 节记录首版及各历史轮次的验收现场，其中“成本引擎未实现”“批次/效期未实现”“PG 未真实执行”等结论只代表对应历史时点。当前状态以本节和 [tasks.md](../.trae/specs/jxc-dual-engine-refactor/tasks.md) 为准；Task 18 整体仍未完成，本节不构成最终发布验收。
+
+### 13.1 已完成的主要能力
+
+- v2 迁移双端到 0043，具备旧库代际守卫、UUIDv7/UTC、Qty4/Price6/Money4/Rate6 定点值对象和 SQLite/PG 往返测试；旧订单、期初、价格策略仍保留 Decimal 历史边界。
+- 物料/SKU 简易与标准创建、搜索、编辑、启停影响、合并、扫码、外部映射、主数据统一字段审计；旧商品创建/改名/单位/分类/参考价/图片/启停与删除已接入共享模型。
+- 0036/0037 完成别名、条码、往来关系、PLU、价格策略与 goods/SKU 的可空关联及存量回填；应用层新建记录自动桥接。
+- 批次库存、不可变数量/成本流水、移动平均成本、预占/释放/消耗、统一单据状态机、部分执行、并发幂等、旧订单经绑定写新账本、只读库存对账。
+- 即时/在途调拨、盘点冻结/快照重算/盘盈成本策略、报损报溢、退货来源成本、采购短交结案、过期拦截/放行审计、临期站内通知与签名 Webhook。
+- 仓库用户/角色授权并集、写隐含读和 SQL 层 scope 过滤；主数据审计与旧 `audit_logs` 分离。
+
+### 13.2 2026-12-16 实测记录
+
+| 检查 | 环境/命令范围 | 结果 |
+| --- | --- | --- |
+| 格式 | `cargo fmt --all -- --check` | 通过 |
+| 严格 Clippy | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 通过，0 warning |
+| 领域测试 | `cargo test -p jxc-domain --lib` | 40/40 |
+| 应用测试 | `cargo test -p jxc-application` | 15/15 |
+| SQLite 基础设施 | `--no-default-features --features sqlite` 全量 | 所有测试目标通过；`goods_v2` 21/21 |
+| SQLite HTTP | `goods_http_sqlite` / `stock_bill_http_sqlite` | 10/10、19/19 |
+| PG 主套件 | PG19，`jxc_infra_test`，`postgres -- --ignored --test-threads=1` | 15/15 |
+| PG 库存/单据 | `stock_bill_pg_v2` 等 | 5/5；ledger、reservation、reconciliation、expiry、external mapping 各 1/1 |
+| PG 其他 | food、schema generation、foundation、opening | 各对应 ignored 场景通过 |
+| PG 编译 | `--features postgres --tests` | 通过 |
+| 差异检查 | `git diff --check` | 通过（仅 Git LF/CRLF 提示） |
+
+本轮还修复了 goods Physical 删除的两个 FK 缺口：rename 历史别名不可清空、合并源 `merged_to_goods_id` 引用目标；双端 impact 均纳入阻断并返回明确冲突。对应 SQLite 与真实 PG 测试均通过。
+
+### 13.3 尚未完成的验收与能力
+
+- **Task 8B**：仓库+SKU+批次+成本的新期初、期初锁定及后续调整闭环；现有期初仍走旧 product/库存路径。
+- **Task 10–12**：成本调整、反审核/反关闭、期间结账/反结账/跨期锁、FIFO、个别计价、全月加权与月结。
+- **Task 13–15**：评分匹配与导入批次/冲突回滚、新价格表/BOM/序列号/自定义属性、日检告警/分区/SQLite→PG 迁移工具。
+- **Task 16**：Web 导航与全部新 API 页面整合、完整浏览器 E2E、390×844 移动视口验收；当前不能宣称 AC-16 ≥4。
+- **Task 17 / AC-17**：单 exe 干净目录与重启持久化尚需按发布流程复验；Win7 只有 nightly 交叉编译记录，动态 CRT/PE 依赖和 Win7 SP1 实机流程未验证，不能宣称支持。
+- **Task 18**：`cargo fmt`/clippy 已通过，但全量 workspace 测试、server `JXC_TEST_DATABASE_URL` PG E2E、Docker/Compose、镜像、k6/EXPLAIN 性能基线、完整文档链接与 AC 证据核对尚未全部执行。
+- 本地 PG 测试连接串通过用户级 `JXC_INFRA_TEST_DATABASE_URL` 提供，只指向专用 `_test` 库；不得把测试重置指向 `jxc` 开发库或任何生产库。

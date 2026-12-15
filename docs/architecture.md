@@ -1,5 +1,7 @@
 # 架构方案
 
+> 校准日期：2026-12-16。本文描述当前主干；首版旧商品/库存链路与 v2 双引擎模型并存，迁移版本已到 0043。逐任务完成证据见 [双引擎重构任务清单](../.trae/specs/jxc-dual-engine-refactor/tasks.md)。
+
 ## 1. 总体形态
 
 首版采用模块化单体：一个 Axum 进程内按身份、基础资料、采购、销售、库存、事件模块拆分。模块共享部署单元和数据库事务，但通过应用层用例、领域事件和出站端口协作。服务端形态使用 PostgreSQL，Windows 单机形态使用 SQLite；未来需要独立扩容时，可按应用层边界拆分，而不改变领域规则。
@@ -54,15 +56,15 @@ Dioxus Web ──HTTP──> Axum Server ──> Application ──> Domain
 - 所有业务表包含 `tenant_id`；仓储查询强制绑定租户。
 - 公司档案保存在 `company_profiles`，以 `tenant_id` 为主键；公司名称与 `tenants.name` 在同一事务同步，租户身份表不承载详细联系信息。
 - SKU、仓库编码、单据编号和幂等键均有租户内唯一约束。
-- 商品、仓库、往来单位的删除是安全软删除，保留历史引用并阻止新业务使用。
+- 商品、仓库、往来单位默认安全停用，保留历史引用；v2 物料删除由 `goods_delete_impact` 区分 Physical（零业务引用）与 Business（存在历史引用，停用 goods/SKU）。`source='rename'` 别名和已合并源物料的合并指针属于不可清空引用，会阻止目标物料物理删除。
 - 采购/销售状态变更使用数据库行锁和预期状态校验，避免并发覆盖。
-- 入库/出库按 `tenant_id + warehouse_id + product_id` 锁定余额，多商品按产品 UUID 稳定排序后加锁。
+- v2 库存按 `tenant_id + warehouse_id + sku_id + batch_no` 管理库存行；PG 使用行锁，SQLite 使用 `BEGIN IMMEDIATE`，多 SKU 按稳定顺序加锁。旧 `stock_balances` 仅保留给尚未切换的手工调整等兼容路径。
 - 服务端通过行锁和约束保证并发正确性；SQLite 写事务使用 `BEGIN IMMEDIATE` 获取写锁，开启 WAL、外键和 busy timeout，仅用于单进程单机部署。
-- PostgreSQL 与 SQLite 均以数据库约束保证 `stock_movements` 只能追加，触发器禁止更新和删除。
-- 幂等记录与业务写入同事务；创建、更新、提交、取消、入库、出库、调整均要求 `Idempotency-Key`。
+- PostgreSQL 与 SQLite 均以数据库约束保证 v2 `stock_flows` 只能追加；`stock_cost_flows` 只允许冲销标记，旧 `stock_movements` 的追加触发器继续保留。
+- 幂等记录与业务写入同事务；创建、更新、提交、审核、执行、出入库、调整、合并、绑定等写操作均要求 8–128 字符 `Idempotency-Key`。0039 起幂等记录可保存首次响应快照，重放返回首次 DTO。
 - PostgreSQL 按 `(tenant_id, idempotency_key)` 获取事务咨询锁，避免并发同键创建因随机实体 ID 误判冲突；SQLite 由 `BEGIN IMMEDIATE` 串行化写事务。
 - 分类树写操作按租户和分类类型串行化：PostgreSQL 使用事务咨询锁，SQLite 使用写锁。锁内重新加载最新分类树，校验父节点、环和 16 层深度后再提交；排序只交换同层相邻节点。
-- 写审计在业务响应后 best-effort 记录，不把审计库故障转成业务失败；审计失败会输出告警。
+- 主数据审计差异（0041–0043）在物料/SKU 及旧主数据业务事务内写入 `master_data_audit_log`，不可更新/删除；旧 `audit_logs` 的 best-effort 行为仍用于部分系统与库存/效期审计，两者不能混为同一套审计。
 
 ## 5. 三高措施
 
@@ -76,7 +78,7 @@ Tokio 异步 I/O、数据库连接池、有界分页、列表批量加载明细�
 
 ### 高性能
 
-复合索引覆盖租户、SKU、仓库、单据状态和业务时间；库存查询直接读取 `stock_balances`；SQLx 动态查询使用绑定参数，不拼接用户输入。性能门槛为读 P95 ≤ 300ms、写 P95 ≤ 500ms、错误率 < 0.1%，必须结合约定数据量和硬件通过 k6 验证。
+复合索引覆盖租户、SKU、仓库、单据状态和业务时间；v2 库存列表直接读取 `stocks`，流水查询读取不可变 `stock_flows`，只读对账在应用层以 i128 聚合。SQLx 动态查询使用绑定参数，不拼接用户输入。性能门槛为读 P95 ≤ 300ms、写 P95 ≤ 500ms、错误率 < 0.1%，必须结合约定数据量和硬件通过 k6 验证；当前尚无完整性能验收证据。
 
 ## 6. 安全边界
 
