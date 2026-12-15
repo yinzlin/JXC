@@ -2278,6 +2278,15 @@ async fn delete_goods_physical_deletes_zero_reference_goods() {
     let (pool, tenant, unit_id) = fixture().await;
     let repository = SqliteGoodsRepository::new(pool.clone());
     let actor = UserId::new();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES (?1,?2,'actor-del','unused','删除测试','admin',1)",
+    )
+    .bind(actor.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let mut entity = goods(tenant, unit_id);
     entity.goods_code = "DEL-PHYS-001".into();
@@ -2295,24 +2304,159 @@ async fn delete_goods_physical_deletes_zero_reference_goods() {
     .unwrap();
     repository.create_sku(&sku).await.unwrap();
 
-
     let impact = repository.delete_impact(tenant, entity.id).await.unwrap();
     assert!(impact.allows_physical_delete(), "应该允许物理删除: {impact:?}");
 
     let result = repository
-        .delete_goods(tenant, entity.id, GoodsDeleteMode::Business, actor, "del-phys-0001")
-        .await;
-    let result = match &result {
-        Ok(r) => {
-            result.unwrap()
-        }
-        Err(e) => {
-            return;
-        }
-    };
+        .delete_goods(tenant, entity.id, GoodsDeleteMode::Physical, actor, "del-phys-0001")
+        .await
+        .unwrap();
     assert!(!result.replayed);
 
-    // goods 应该真的被删了
-    let gone = repository.find_goods(tenant, entity.id).await.unwrap();
-    assert!(gone.is_none(), "goods 应该已物理删除");
+    // goods + sku 应该真的被删了
+    assert!(repository.find_goods(tenant, entity.id).await.unwrap().is_none());
+    assert!(repository.find_sku(tenant, sku.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn delete_goods_business_keeps_history_references() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let actor = UserId::new();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES (?1,?2,'actor-biz','unused','业务删除','admin',1)",
+    )
+    .bind(actor.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut entity = goods(tenant, unit_id);
+    entity.goods_code = "DEL-BIZ-001".into();
+    entity.name = "待业务级删除".into();
+    repository.create_goods(&entity).await.unwrap();
+    let sku = Sku::new(
+        tenant,
+        entity.id,
+        "SKU-DEL-BIZ-001",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    repository.create_sku(&sku).await.unwrap();
+
+    // 创建 warehouse + stock 引用阻断物理删除
+    let warehouse = WarehouseId::new();
+    sqlx::query(
+        "INSERT INTO warehouses (id,tenant_id,code,name) VALUES (?1,?2,'W-DEL-TEST','删除测试仓')",
+    )
+    .bind(warehouse.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let stock_id = uuid::Uuid::now_v7();
+    let now = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    sqlx::query(
+        "INSERT INTO stocks (id,tenant_id,warehouse_id,sku_id,batch_no,qty,reserved_qty,avg_cost,total_amount,version,created_at,updated_at) \
+         VALUES (?1,?2,?3,?4,'',1000000,0,1234567,1234567,1,?5,?5)",
+    )
+    .bind(stock_id.to_string())
+    .bind(tenant.to_string())
+    .bind(warehouse.to_string())
+    .bind(sku.id.to_string())
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let impact = repository.delete_impact(tenant, entity.id).await.unwrap();
+    assert!(!impact.allows_physical_delete(), "有库存时不应允许物理删除");
+    assert!(
+        impact.sku_with_non_null_fk_count >= 1,
+        "阻断应反映出有 sku 被库存引用"
+    );
+
+    // Business 模式：goods 停用，sku 停用，库存记录保留
+    let result = repository
+        .delete_goods(tenant, entity.id, GoodsDeleteMode::Business, actor, "del-biz-0001")
+        .await
+        .unwrap();
+    assert!(!result.replayed);
+
+    let g = repository.find_goods(tenant, entity.id).await.unwrap().unwrap();
+    assert!(!g.active, "goods 应该被停用");
+    let s = repository.find_sku(tenant, sku.id).await.unwrap().unwrap();
+    assert!(!s.active, "sku 应该被停用");
+
+    // 库存记录保留（历史追溯）
+    let still_there: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stocks WHERE id=?1 AND tenant_id=?2",
+    )
+    .bind(stock_id.to_string())
+    .bind(tenant.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(still_there, 1, "库存记录应保留");
+}
+
+#[tokio::test]
+async fn delete_goods_business_is_idempotent_with_replay() {
+    let (pool, tenant, unit_id) = fixture().await;
+    let repository = SqliteGoodsRepository::new(pool.clone());
+    let actor = UserId::new();
+    sqlx::query(
+        "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+         VALUES (?1,?2,'actor-replay','unused','重放测试','admin',1)",
+    )
+    .bind(actor.to_string())
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut entity = goods(tenant, unit_id);
+    entity.goods_code = "DEL-REPLAY-001".into();
+    entity.name = "幂等重放测试".into();
+    repository.create_goods(&entity).await.unwrap();
+    let sku = Sku::new(
+        tenant,
+        entity.id,
+        "SKU-DEL-REPLAY-001",
+        "枚",
+        Rate6::from_raw(1_000_000),
+        None,
+        None,
+    )
+    .unwrap();
+    repository.create_sku(&sku).await.unwrap();
+
+    repository
+        .delete_goods(
+            tenant,
+            entity.id,
+            GoodsDeleteMode::Business,
+            actor,
+            "del-replay-0001",
+        )
+        .await
+        .unwrap();
+
+    // 幂等重放：同一 key 第二次调用应返回 replayed=true
+    let replay = repository
+        .delete_goods(
+            tenant,
+            entity.id,
+            GoodsDeleteMode::Business,
+            actor,
+            "del-replay-0001",
+        )
+        .await
+        .unwrap();
+    assert!(replay.replayed, "同 key 重放应标记 replayed");
 }

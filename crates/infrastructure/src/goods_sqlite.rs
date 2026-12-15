@@ -1718,8 +1718,9 @@ impl GoodsRepository for SqliteGoodsRepository {
 
         if let Some(_row) = existing {
             let skus = sqlx::query(
-                "SELECT id,tenant_id,goods_id,sku_code,conversion_rate,active,updated_at \
-                 FROM skus WHERE tenant_id=?1 AND goods_id=?2 ORDER BY id",
+                "SELECT s.id,s.tenant_id,s.goods_id,s.sku_code,s.conversion_rate,s.barcode,s.is_enabled,s.package_spec,s.unit_id,s.created_at,s.updated_at, u.name AS unit_name \
+                 FROM skus s LEFT JOIN units u ON u.tenant_id=s.tenant_id AND u.id=s.unit_id \
+                 WHERE s.tenant_id=?1 AND s.goods_id=?2 ORDER BY s.id",
             )
             .bind(tenant_id.to_string())
             .bind(goods_id.to_string())
@@ -1858,7 +1859,6 @@ impl GoodsRepository for SqliteGoodsRepository {
                     .map_err(domain_db_error)?;
             }
             GoodsDeleteMode::Business => {
-                // 业务级删除：先清 bridge，再停用 goods + skus + 置空可空 FK
                 sqlx::query(
                     "DELETE FROM product_sku_bindings \
                      WHERE tenant_id=?1 AND sku_id IN (SELECT id FROM skus WHERE tenant_id=?1 AND goods_id=?2)",
