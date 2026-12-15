@@ -8,8 +8,7 @@ use std::{
 
 use jxc_contracts::{
     AliasDto, ApiError, ApiResponse, CompanyDto, LoginRequest, LoginResponse, Page, PartnerDto,
-    PermissionsDto, ProductDto, PurchaseOrderDto, SalesOrderDto, StockBalanceDto, StockMovementDto,
-    WarehouseDto,
+    PermissionsDto, ProductDto, PurchaseOrderDto, SalesOrderDto, WarehouseDto,
 };
 use reqwest::{StatusCode, blocking::Client, cookie::Jar};
 use rust_decimal::Decimal;
@@ -281,7 +280,8 @@ fn api_end_to_end_inventory_idempotency_and_concurrency() {
         "sku": "SKU-CONCURRENCY",
         "name": "并发测试商品",
         "specification": "测试规格",
-        "unit": "件"
+        "unit": "件",
+        "create_shared_goods": true
     });
     let product: ProductDto = write(
         &api,
@@ -298,6 +298,18 @@ fn api_end_to_end_inventory_idempotency_and_concurrency() {
         product_body.clone(),
     );
     assert_eq!(product.id, replay.id);
+
+    // 旧采购/销售出入库已切换到 v2 批次账本，必须通过显式商品→SKU 绑定。
+    let bindings: Vec<jxc_contracts::ProductSkuBindingDto> = decode(
+        api.get(format!("{base}/api/v2/product-sku-bindings"))
+            .send()
+            .unwrap(),
+    );
+    let sku_id = bindings
+        .into_iter()
+        .find(|binding| binding.product_id == product.id)
+        .expect("共享商品创建后应自动绑定默认 SKU")
+        .sku_id;
 
     let duplicate = api
         .post(format!("{base}/api/products"))
@@ -561,13 +573,13 @@ fn api_end_to_end_inventory_idempotency_and_concurrency() {
     );
     assert_eq!(sales.status, "completed");
 
-    let balances: Page<StockBalanceDto> = decode(
-        api.get(format!("{base}/api/inventory/balances"))
-            .query(&[("product_id", product.id.to_string())])
+    let balances: Vec<jxc_contracts::StockBalanceV2Dto> = decode(
+        api.get(format!("{base}/api/v2/stocks"))
+            .query(&[("sku_id", sku_id.to_string())])
             .send()
             .unwrap(),
     );
-    assert_eq!(balances.items[0].quantity, Decimal::from(6));
+    assert_eq!(balances[0].quantity, "6.0000");
 
     let concurrent: SalesOrderDto = write(
         &api,
@@ -628,29 +640,29 @@ fn api_end_to_end_inventory_idempotency_and_concurrency() {
         1
     );
 
-    let balances: Page<StockBalanceDto> = decode(
-        api.get(format!("{base}/api/inventory/balances"))
-            .query(&[("product_id", product.id.to_string())])
+    let balances: Vec<jxc_contracts::StockBalanceV2Dto> = decode(
+        api.get(format!("{base}/api/v2/stocks"))
+            .query(&[("sku_id", sku_id.to_string())])
             .send()
             .unwrap(),
     );
-    assert_eq!(balances.items[0].quantity, Decimal::ZERO);
+    let total_quantity: Decimal = balances
+        .iter()
+        .map(|row| row.quantity.parse::<Decimal>().unwrap())
+        .sum();
+    assert_eq!(total_quantity, Decimal::ZERO);
 
-    let movements: Page<StockMovementDto> = decode(
-        api.get(format!("{base}/api/inventory/movements"))
-            .query(&[
-                ("product_id", product.id.to_string()),
-                ("limit", "200".to_string()),
-            ])
+    let movements: Vec<jxc_contracts::StockFlowV2Dto> = decode(
+        api.get(format!("{base}/api/v2/stock-flows"))
+            .query(&[("sku_id", sku_id.to_string()), ("limit", "200".to_string())])
             .send()
             .unwrap(),
     );
-    assert_eq!(movements.total, 3);
+    assert_eq!(movements.len(), 3);
     assert!(
         movements
-            .items
             .iter()
-            .all(|movement| movement.balance_after >= Decimal::ZERO)
+            .all(|movement| movement.quantity_after.parse::<Decimal>().unwrap() >= Decimal::ZERO)
     );
 
     let pool = runtime

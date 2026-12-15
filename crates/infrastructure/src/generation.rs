@@ -8,6 +8,8 @@ use jxc_application::AppError;
 pub const SCHEMA_GENERATION: i32 = 2;
 #[cfg(feature = "postgres")]
 const LEGACY_TABLES: &[&str] = &["products", "purchase_orders", "sales_orders"];
+#[cfg(feature = "postgres")]
+const PG_GENERATION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(1936029294, 2)";
 
 fn legacy_database_error(engine: &str, detail: &str) -> AppError {
     AppError::infrastructure(format!(
@@ -82,11 +84,33 @@ pub async fn ensure_sqlite_generation(pool: &sqlx::SqlitePool) -> Result<(), App
 
 #[cfg(feature = "postgres")]
 pub async fn ensure_postgres_generation(pool: &sqlx::PgPool) -> Result<(), AppError> {
+    let mut tx = pool.begin().await.map_err(|error| {
+        AppError::infrastructure(format!("读取 PostgreSQL schema 代际失败: {error}"))
+    })?;
+    sqlx::query(PG_GENERATION_LOCK_SQL)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| {
+            AppError::infrastructure(format!("获取 PostgreSQL schema 代际锁失败: {error}"))
+        })?;
+    ensure_postgres_generation_tx(&mut tx).await?;
+    tx.commit()
+        .await
+        .map_err(|error| AppError::infrastructure(format!("提交 PostgreSQL 代际检查失败: {error}")))
+}
+
+/// Same check as [`ensure_postgres_generation`], but the caller already holds
+/// the generation advisory lock and will keep the transaction open through
+/// migration. Without this, a second API replica can observe `_sqlx_migrations`
+/// rows while migration 0000 has not committed its generation marker yet and
+/// misclassify a v2 database as legacy.
+#[cfg(feature = "postgres")]
+pub async fn ensure_postgres_generation_tx(tx: &mut sqlx::PgConnection) -> Result<(), AppError> {
     let marker: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.tables \
          WHERE table_schema='public' AND table_name='_jxc_schema_generation'",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|error| {
         AppError::infrastructure(format!("读取 PostgreSQL schema 标记失败: {error}"))
@@ -98,7 +122,7 @@ pub async fn ensure_postgres_generation(pool: &sqlx::PgPool) -> Result<(), AppEr
              WHERE table_schema='public' AND table_name = ANY($1)",
         )
         .bind(LEGACY_TABLES)
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|error| {
             AppError::infrastructure(format!("读取 PostgreSQL 旧版表结构失败: {error}"))
@@ -114,14 +138,14 @@ pub async fn ensure_postgres_generation(pool: &sqlx::PgPool) -> Result<(), AppEr
             "SELECT COUNT(*) FROM information_schema.tables \
              WHERE table_schema='public' AND table_name='_sqlx_migrations'",
         )
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|error| {
             AppError::infrastructure(format!("读取 PostgreSQL 迁移记录失败: {error}"))
         })?;
         if migration_table > 0 {
             let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
-                .fetch_one(pool)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(|error| {
                     AppError::infrastructure(format!("读取 PostgreSQL 迁移版本失败: {error}"))
@@ -135,7 +159,7 @@ pub async fn ensure_postgres_generation(pool: &sqlx::PgPool) -> Result<(), AppEr
 
     let generation: i32 =
         sqlx::query_scalar("SELECT generation FROM _jxc_schema_generation WHERE id=1")
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|error| {
                 AppError::infrastructure(format!("读取 PostgreSQL schema 代际失败: {error}"))

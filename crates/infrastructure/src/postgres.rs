@@ -22,9 +22,25 @@ pub struct PgMigrator(pub PgPool);
 #[async_trait]
 impl Migrator for PgMigrator {
     async fn migrate(&self) -> Result<(), AppError> {
-        crate::generation::ensure_postgres_generation(&self.0).await?;
+        // Hold the generation advisory lock until sqlx finishes and the whole
+        // migration transaction commits. A second replica with RUN_MIGRATIONS
+        // disabled must not inspect an half-applied v2 migration set and treat
+        // existing _sqlx_migrations rows as proof of a legacy database.
+        let mut tx = self
+            .0
+            .begin()
+            .await
+            .map_err(|error| AppError::infrastructure(error.to_string()))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(1936029294, 2)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| AppError::infrastructure(error.to_string()))?;
+        crate::generation::ensure_postgres_generation_tx(&mut tx).await?;
         sqlx::migrate!("../../migrations-v2/postgres")
-            .run(&self.0)
+            .run_direct(None, &mut *tx, false)
+            .await
+            .map_err(|error| AppError::infrastructure(error.to_string()))?;
+        tx.commit()
             .await
             .map_err(|error| AppError::infrastructure(error.to_string()))
     }

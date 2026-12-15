@@ -390,11 +390,20 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 | SQLite HTTP | `goods_http_sqlite` / `stock_bill_http_sqlite` | 10/10、19/19 |
 | PG 主套件 | PG19，`jxc_infra_test`，`postgres -- --ignored --test-threads=1` | 15/15 |
 | PG 库存/单据 | `stock_bill_pg_v2` 等 | 5/5；ledger、reservation、reconciliation、expiry、external mapping 各 1/1 |
-| PG 其他 | food、schema generation、foundation、opening | 各对应 ignored 场景通过 |
+| PG 其他 | food、schema generation（含新增并发迁移守卫）、foundation、opening | 各对应 ignored 场景通过；schema_generation 2/2 |
+| server PG E2E | `jxc-server --features postgres --test api_e2e -- --ignored`，真实双 server 副本 | **1/1 通过**：冷启动、登录/RBAC、幂等重放、并发状态/库存、v2 库存流水、跨租户 404 |
 | PG 编译 | `--features postgres --tests` | 通过 |
 | 差异检查 | `git diff --check` | 通过（仅 Git LF/CRLF 提示） |
 
 本轮还修复了 goods Physical 删除的两个 FK 缺口：rename 历史别名不可清空、合并源 `merged_to_goods_id` 引用目标；双端 impact 均纳入阻断并返回明确冲突。对应 SQLite 与真实 PG 测试均通过。
+
+**全量回归补充（同日）**：`cargo test --workspace` 默认测试全部通过；SQLite 基础设施全量通过；SQLite HTTP `expiry_notifications_http_sqlite` 1/1、`goods_http_sqlite` 10/10、`stock_bill_http_sqlite` 19/19；PG 基础设施 11 个测试文件串行复跑共 **30 个 ignored 场景全部通过**；`api_e2e` 修复后连续两次通过。
+
+**E2E 暴露并修复的三个问题**：
+
+1. `api_e2e` 仍按首版创建未绑定商品并断言旧 `stock_balances/stock_movements`，已改为 `create_shared_goods=true`、读取 `product_sku_bindings`，并断言 `/api/v2/stocks` 与 `/api/v2/stock-flows`（入库 10、出库 4 后余量 6；并发后归零；3 条流水且 `quantity_after >= 0`）。
+2. 两个 API 副本在空库并发冷启动时，generation 守卫可能在 0000 标记提交前看到 `_sqlx_migrations` 记录，误判为旧库。已将 PG 代际检查与迁移置于同一 `pg_advisory_xact_lock(1936029294, 2)`，迁移用 `run_direct` 在持锁事务内执行至提交；新增 `concurrent_postgres_migrations_and_generation_checks_agree_on_v2_database` 回归。
+3. PG `/api/v2/stocks` 将 `stocks.version INTEGER` 直接按 i64 解码导致 500，已改为先读 i32 再转 i64。
 
 ### 13.3 尚未完成的验收与能力
 
@@ -403,5 +412,5 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 - **Task 13–15**：评分匹配与导入批次/冲突回滚、新价格表/BOM/序列号/自定义属性、日检告警/分区/SQLite→PG 迁移工具。
 - **Task 16**：Web 导航与全部新 API 页面整合、完整浏览器 E2E、390×844 移动视口验收；当前不能宣称 AC-16 ≥4。
 - **Task 17 / AC-17**：单 exe 干净目录与重启持久化尚需按发布流程复验；Win7 只有 nightly 交叉编译记录，动态 CRT/PE 依赖和 Win7 SP1 实机流程未验证，不能宣称支持。
-- **Task 18**：`cargo fmt`/clippy 已通过，但全量 workspace 测试、server `JXC_TEST_DATABASE_URL` PG E2E、Docker/Compose、镜像、k6/EXPLAIN 性能基线、完整文档链接与 AC 证据核对尚未全部执行。
+- **Task 18**：`cargo fmt`/clippy、workspace 默认测试、SQLite 全量、PG 基础设施 30 个场景和 server PG E2E 已通过；但 Docker/Compose、镜像、k6/EXPLAIN 性能基线、架构依赖自动检查、完整 AC 证据核对和发布冻结尚未全部完成。
 - 本地 PG 测试连接串通过用户级 `JXC_INFRA_TEST_DATABASE_URL` 提供，只指向专用 `_test` 库；不得把测试重置指向 `jxc` 开发库或任何生产库。

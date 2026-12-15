@@ -302,7 +302,7 @@ fn map_balance(row: &sqlx::postgres::PgRow) -> Result<StockBalanceV2Dto, InfraEr
         available_quantity: quantity.checked_sub(reserved)?.to_string(),
         average_cost: price(row, "avg_cost")?.to_string(),
         total_amount: money(row, "total_amount")?.to_string(),
-        version: row.try_get("version")?,
+        version: i64::from(row.try_get::<i32, _>("version")?),
     })
 }
 
