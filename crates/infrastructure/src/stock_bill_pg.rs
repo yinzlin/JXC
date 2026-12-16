@@ -457,8 +457,8 @@ impl StockBillRepository for PgStockBillRepository {
             sqlx::query(
                 "INSERT INTO stock_bill_executions \
                  (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
-                  idempotency_key,executed_at) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                  idempotency_key,executed_at,stock_flow_id,stock_cost_flow_id) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
             )
             .bind(StockFlowId::new().as_uuid())
             .bind(tenant_id.as_uuid())
@@ -469,6 +469,8 @@ impl StockBillRepository for PgStockBillRepository {
             .bind(posted.cost_amount.to_decimal())
             .bind(&command.idempotency_key)
             .bind(executed_at)
+            .bind(posted.stock_flow_id.map(|id| id.as_uuid()))
+            .bind(posted.stock_cost_flow_id.map(|id| id.as_uuid()))
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;

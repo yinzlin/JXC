@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
+use uuid::Uuid;
 
 use jxc_application::{
     AppError, ExecuteStockBill, LedgerDirection, LedgerEntry, ReceiveTransitBill, StockBillFilter,
@@ -366,8 +367,8 @@ impl StockBillRepository for SqliteStockBillRepository {
             sqlx::query(
                 "INSERT INTO stock_bill_executions \
                  (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
-                  idempotency_key,executed_at) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                  idempotency_key,executed_at,stock_flow_id,stock_cost_flow_id) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             )
             .bind(StockFlowId::new().to_string())
             .bind(tenant_id.to_string())
@@ -378,6 +379,8 @@ impl StockBillRepository for SqliteStockBillRepository {
             .bind(posted.cost_amount.raw())
             .bind(&command.idempotency_key)
             .bind(support::timestamp(bill.updated_at))
+            .bind(posted.stock_flow_id.map(|id| id.to_string()))
+            .bind(posted.stock_cost_flow_id.map(|id| id.to_string()))
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;
@@ -1740,4 +1743,187 @@ fn map_detail(row: &sqlx::sqlite::SqliteRow) -> Result<StockBillDetail, InfraErr
         source_detail_id: support::optional_text(row, "source_detail_id")?,
         remark: support::optional_text(row, "remark")?,
     })
+}
+
+/// Reverse a previously-executed stock bill by posting the opposite direction
+/// for each bill execution line, then marking the original flows as reversed.
+/// Idempotent: a second call with the same request_key is a no-op once the
+/// first reverse has been recorded. Returns the number of execution lines
+/// that were reversed so the caller can update the bill status accordingly.
+#[allow(dead_code)] // used by PG mirror + future HTTP endpoint wiring
+pub(crate) async fn reverse_execute_stock_bill(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    bill_id: StockBillId,
+    request_key: &str,
+) -> Result<i32, AppError> {
+    let reverse_key = format!("{bill_id}-reverse-{request_key}");
+
+    // Idempotency: if we already recorded a reverse with this key, count it and return.
+    let already: Option<i64> = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_bill_executions WHERE tenant_id=?1 AND bill_id=?2 AND idempotency_key=?3",
+    )
+    .bind(tenant_id.to_string())
+    .bind(bill_id.to_string())
+    .bind(&reverse_key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    if already.unwrap_or(0) > 0 {
+        return Ok(0);
+    }
+
+    // Load original executions that have flow refs (those are the ones we can reverse).
+    #[derive(sqlx::FromRow)]
+    struct ExecRow {
+        bill_detail_id: String,
+        direction: String,
+        qty: i64,
+        cost_amount: i64,
+        stock_flow_id: Option<String>,
+        stock_cost_flow_id: Option<String>,
+    }
+    let execs: Vec<ExecRow> = sqlx::query_as(
+        "SELECT bill_detail_id, direction, qty, cost_amount, stock_flow_id, stock_cost_flow_id \
+         FROM stock_bill_executions \
+         WHERE tenant_id=?1 AND bill_id=?2 AND stock_flow_id IS NOT NULL \
+         ORDER BY executed_at ASC",
+    )
+    .bind(tenant_id.to_string())
+    .bind(bill_id.to_string())
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+
+    if execs.is_empty() {
+        return Err(AppError::conflict("没有可反审核的过账流水"));
+    }
+
+    let mut reversed_count = 0;
+
+    for exec in execs {
+        let detail_id = Uuid::parse_str(&exec.bill_detail_id)
+            .map_err(|_| AppError::infrastructure("无效 detail_id"))?;
+        let orig_flow_id = match exec.stock_flow_id {
+            Some(id) => {
+                Uuid::parse_str(&id).map_err(|_| AppError::infrastructure("无效 flow_id"))?
+            }
+            None => continue,
+        };
+        let orig_cost_flow_id = match exec.stock_cost_flow_id {
+            Some(id) => {
+                Uuid::parse_str(&id).map_err(|_| AppError::infrastructure("无效 cost_flow_id"))?
+            }
+            None => continue,
+        };
+
+        // Look up the original stock_flow for its warehouse/sku/batch so we
+        // can build the reverse entry against the same stock row.
+        #[derive(sqlx::FromRow)]
+        struct FlowRow {
+            warehouse_id: String,
+            sku_id: String,
+            batch_no: String,
+            reference_type: String,
+            reference_id: String,
+            source_line_key: String,
+        }
+        let flow_row: FlowRow = sqlx::query_as(
+            "SELECT warehouse_id, sku_id, batch_no, reference_type, reference_id, source_line_key \
+             FROM stock_flows WHERE id=?1 AND tenant_id=?2",
+        )
+        .bind(orig_flow_id.to_string())
+        .bind(tenant_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+
+        let direction = match exec.direction.as_str() {
+            "in" => LedgerDirection::Out,
+            "out" => LedgerDirection::In,
+            other => return Err(AppError::infrastructure(format!("未知方向 {other}"))),
+        };
+        let quantity = Qty4::from_raw(exec.qty);
+        let warehouse_id = WarehouseId::from_uuid(
+            Uuid::parse_str(&flow_row.warehouse_id)
+                .map_err(|_| AppError::infrastructure("无效 warehouse_id"))?,
+        );
+        let sku_id = SkuId::from_uuid(
+            Uuid::parse_str(&flow_row.sku_id)
+                .map_err(|_| AppError::infrastructure("无效 sku_id"))?,
+        );
+        let bill_detail_id = StockBillDetailId::from_uuid(detail_id);
+
+        let entry = LedgerEntry {
+            tenant_id,
+            warehouse_id,
+            sku_id,
+            batch_no: flow_row.batch_no.clone(),
+            expire_date: None,
+            direction,
+            movement_type: "reverse_original".to_string(),
+            quantity,
+            unit_cost: Price6::ZERO,
+            cost_override: None,
+            allow_negative_stock: true,
+            expired_release: false,
+            released_reserved_quantity: Qty4::ZERO,
+            reference_type: format!("{}_reverse", flow_row.reference_type),
+            reference_id: flow_row.reference_id.clone(),
+            bill_id: Some(bill_id),
+            bill_detail_id: Some(bill_detail_id),
+            source_line_key: format!("reverse:{}", flow_row.source_line_key),
+            request_key: reverse_key.clone(),
+            occurred_at: chrono::Utc::now(),
+        };
+
+        let result = crate::ledger_sqlite::post_in_transaction(&mut *tx, &entry).await?;
+
+        // Mark original flows as reversed.
+        sqlx::query(
+            "UPDATE stock_flows SET reversed=1, reversal_of=?1 WHERE id=?2 AND tenant_id=?3",
+        )
+        .bind(result.stock_flow_id.map(|id| id.to_string()))
+        .bind(orig_flow_id.to_string())
+        .bind(tenant_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+
+        sqlx::query(
+            "UPDATE stock_cost_flows SET reversed=1, reversal_of=?1 WHERE id=?2 AND tenant_id=?3",
+        )
+        .bind(result.stock_cost_flow_id.map(|id| id.to_string()))
+        .bind(orig_cost_flow_id.to_string())
+        .bind(tenant_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+
+        // Record the reverse execution so future calls are idempotent.
+        sqlx::query(
+            "INSERT INTO stock_bill_executions \
+             (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
+              idempotency_key,executed_at,stock_flow_id,stock_cost_flow_id) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        )
+        .bind(StockFlowId::new().to_string())
+        .bind(tenant_id.to_string())
+        .bind(bill_id.to_string())
+        .bind(detail_id.to_string())
+        .bind(direction.as_str())
+        .bind(quantity.raw())
+        .bind(Money4::ZERO.raw())
+        .bind(&reverse_key)
+        .bind(support::timestamp(chrono::Utc::now()))
+        .bind(result.stock_flow_id.map(|id| id.to_string()))
+        .bind(result.stock_cost_flow_id.map(|id| id.to_string()))
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+
+        reversed_count += 1;
+    }
+
+    Ok(reversed_count)
 }
