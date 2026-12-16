@@ -464,7 +464,10 @@ mod sqlite {
         assert_eq!(flow.1, "opening_initialization");
         assert_eq!(flow.2, "opening_initialization");
         assert_eq!(flow.3, 125_000);
-        assert_eq!(flow.4, 125_000, "qty_after matches qty since this is the opening");
+        assert_eq!(
+            flow.4, 125_000,
+            "qty_after matches qty since this is the opening"
+        );
 
         // stock_cost_flows row
         let cost_flow: (String, String, i64, i64, i64, String, bool, bool) = sqlx::query_as(

@@ -403,9 +403,8 @@ async fn load_product_sku_bindings(
     if product_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut query = QueryBuilder::new(
-        "SELECT product_id, sku_id FROM product_sku_bindings WHERE tenant_id = ",
-    );
+    let mut query =
+        QueryBuilder::new("SELECT product_id, sku_id FROM product_sku_bindings WHERE tenant_id = ");
     query.push_bind(&tenant);
     query.push(" AND product_id IN (");
     let mut separated = query.separated(", ");
@@ -420,7 +419,12 @@ async fn load_product_sku_bindings(
         .map_err(InfraError::from)?;
     let map: HashMap<Uuid, Uuid> = rows
         .iter()
-        .map(|row| (uuid(row, "product_id").unwrap(), uuid(row, "sku_id").unwrap()))
+        .map(|row| {
+            (
+                uuid(row, "product_id").unwrap(),
+                uuid(row, "sku_id").unwrap(),
+            )
+        })
         .collect();
 
     let missing: Vec<Uuid> = product_ids

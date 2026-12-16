@@ -246,8 +246,8 @@ impl StockBillRepository for SqliteStockBillRepository {
         // Period lock: a closed accounting period must reject new postings.
         // First-time executions only; idempotent replays already succeeded
         // before the period was closed and must keep returning the saved result.
-        if let Some(closed_period) = closed_period_for_bill(&mut tx, tenant_id, command.bill_id)
-            .await?
+        if let Some(closed_period) =
+            closed_period_for_bill(&mut tx, tenant_id, command.bill_id).await?
         {
             return Err(AppError::conflict(format!(
                 "会计期间 {closed_period} 已结账，无法执行单据，请反结账后重试或联系管理员"

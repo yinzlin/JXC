@@ -375,6 +375,7 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 - 物料/SKU 简易与标准创建、搜索、编辑、启停影响、合并、扫码、外部映射、主数据统一字段审计；旧商品创建/改名/单位/分类/参考价/图片/启停与删除已接入共享模型。
 - 0036/0037 完成别名、条码、往来关系、PLU、价格策略与 goods/SKU 的可空关联及存量回填；应用层新建记录自动桥接。
 - 批次库存、不可变数量/成本流水、移动平均成本、预占/释放/消耗、统一单据状态机、部分执行、并发幂等、旧订单经绑定写新账本、只读库存对账。
+  - **AC-8 验收**：0026 双端迁移建立 `stocks`（INTEGER/NUMERIC 定点）、`stock_flows`（INSERT-ONLY + qty_after 重算）、`stock_cost_flows`（direction/method/reversed/is_estimated）；领域 `CostBalance`/`MovingAverageCosting` 覆盖加权入库、出库结转、最后一笔清尾差、零库存重入、负库存与来源成本覆盖（**costing 5/5**）。SQLite `SqliteStockLedger`（BEGIN IMMEDIATE + 版本校验）与 PG `PgStockLedger`（行锁 + numeric 定点映射）均在同一事务写数量/成本流水。`ledger_v2`、`ledger_pg_v2`、`stock_bill_v2`、`stock_bill_pg_v2`、`reservation_*` 验证 A/B 仓不同均价样例、出库/预占消耗后的数量/金额/单位成本与幂等重放精确到四位金额/六位成本（TR-8.1）。批次维度汇总专项由 8B 期初后出库联动补充；差异巡检零值由 `stock_reconciliation_v2` 锁定注入漂移并定位（TR-8.2）。
 - 即时/在途调拨、盘点冻结/快照重算/盘盈成本策略、报损报溢、退货来源成本、采购短交结案、过期拦截/放行审计、临期站内通知与签名 Webhook。
 - 仓库用户/角色授权并集、写隐含读和 SQL 层 scope 过滤；主数据审计与旧 `audit_logs` 分离。
 
@@ -391,7 +392,9 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 | SQLite HTTP | `goods_http_sqlite` / `stock_bill_http_sqlite` | 11/11、19/19（含共享 goods 删除、legacy 单独停用绑定保护与删除鉴权回归） |
 | PG 主套件 | PG19，`jxc_infra_test`，`postgres -- --ignored --test-threads=1` | 16/16（含 Physical/Business 删除同键快照重放） |
 | PG 库存/单据 | `stock_bill_pg_v2` 等 | 5/5；ledger、reservation、reconciliation、expiry、external mapping 各 1/1 |
-| PG 其他 | food、schema generation（含新增并发迁移守卫）、foundation、opening | 各对应 ignored 场景通过；schema_generation 2/2 |
+| PG 其他 | food、schema generation（含新增并发迁移守卫）、foundation、opening | 各对应 ignored 场景通过；schema_generation 2/2；opening 1/1（0044 迁移后 bridge fixture + v2 账本断言） |
+| 期初 v2 账本 | `opening` SQLite 全量 + v2 断言 | **4/4 通过**：stocks INTEGER 定点 qty/avg_cost/total_amount、stock_flows qty_after、stock_cost_flows direction/method/reversed、opening_stock_lines 解析 sku_id；PG 端 bridge fixture 同量断言 |
+| 期间锁 | stock_bill execute closed_period_for_bill | 已加入 SQLite/PG 双端 execute（幂等重放不受影响）；accounting_periods status=closed 时拒绝新执行 |
 | server PG E2E | `jxc-server --features postgres --test api_e2e -- --ignored`，真实双 server 副本 | **1/1 通过**：冷启动、登录/RBAC、幂等重放、并发状态/库存、v2 库存流水、跨租户 404 |
 | PG 编译 | `--features postgres --tests` | 通过 |
 | 差异检查 | `git diff --check` | 通过（仅 Git LF/CRLF 提示） |
@@ -408,8 +411,9 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 
 ### 13.3 尚未完成的验收与能力
 
-- **Task 8B**：仓库+SKU+批次+成本的新期初、期初锁定及后续调整闭环；现有期初仍走旧 product/库存路径。
-- **Task 10–12**：成本调整、反审核/反关闭、期间结账/反结账/跨期锁、FIFO、个别计价、全月加权与月结。
+- **Task 8B（期初）**：0044 迁移补 opening_stock_lines 的 sku_id/batch_no/expire_date 和 INTEGER 定点副本；SQLite/PG OpeningWritePort 同时写旧表和新 stocks/stock_flows/stock_cost_flows；SQLite opening 4/4 含 v2 账本断言、PG opening 1/1（bridge fixture 已建）；仍缺期初后出库成本连续专项、并发重放、Web 切换。
+- **Task 10**：期间锁已在 SQLite/PG stock_bill execute 前置（幂等重放不受影响）；成本调整单（direction=adjust）、反审核/反关闭（反向 stock_flows/cost_flows + 状态机 unpost 转换）、结账 API 仍未实现。
+- **Task 11–12**：FIFO、个别计价、全月加权与月结差异未开始。
 - **Task 13–15**：评分匹配与导入批次/冲突回滚、新价格表/BOM/序列号/自定义属性、日检告警/分区/SQLite→PG 迁移工具。
 - **Task 16**：Web 导航与全部新 API 页面整合、完整浏览器 E2E、390×844 移动视口验收；当前不能宣称 AC-16 ≥4。
 - **Task 17 / AC-17**：单 exe 干净目录与重启持久化尚需按发布流程复验；Win7 只有 nightly 交叉编译记录，动态 CRT/PE 依赖和 Win7 SP1 实机流程未验证，不能宣称支持。

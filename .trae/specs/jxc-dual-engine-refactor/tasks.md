@@ -337,17 +337,17 @@
   - `rubric` TR-9.4: 仓储作业 Web 流程；scale 1-5；anchors 1 = 不能录入实盘/到货，3 = 可操作但缺少差异反馈，5 = 全流程清晰且移动端可完成审核；threshold >= 4。
 
 ## Task 10: 实现退货、成本调整、反审核与期间冲销基础
-- **Status**: `pending`（退货原成本回冲已在 Task 7/9 提前完成；成本调整、反审核与期间锁未开始）
+- **Status**: `in_progress`（2026-12-16：期间锁已在 SQLite/PG stock_bill execute 前置；成本调整、反审核、结账 API 未开始）
 - **Priority**: `medium`
 - **Depends On**: Task 9
 - **已提前完成并验证的子项**:
   - 销售退货强制来源单/来源明细与累计可退数量，按原出库成本回冲；采购退货按原入库成本冲减；`LedgerEntry.cost_override` 与 `MovingAverageCosting::issue_at_source_cost` 保证不使用当前均价替代。
   - 退货数量不得超过剩余可退数量，超退、无来源和跨单/跨 SKU 在提交或执行时被拒绝；SQLite/PG 与真实 HTTP 均有回归证据（见 Task 7/9）。
-  - 0027 已建立 `accounting_periods` 表（租户+月份唯一、open/closed 状态字段），但**尚无结账/反结账 API、锁期间校验或审计，不能视为 TR-10.3 已完成**。
+  - 0027 已建立 `accounting_periods` 表（租户+月份唯一、open/closed 状态字段）；SQLite/PG `stock_bill_sqlite::execute` / `stock_bill_pg::execute` 幂等重放检查后、状态校验前新增 `closed_period_for_bill` 查询——`bill_date` 提取月份 JOIN `accounting_periods`，`status='closed'` 返回明确 `AppError::Conflict`（含期间字符串）。幂等重放不受影响，已执行过的单据在期间关闭后仍能 replay。
 - **本任务剩余范围**:
-  - 只调金额不调数量的成本调整单；反关闭/反审核前置检查和反向流水；原流水只标记冲销关系，不删除。
-  - 会计期间结账、反结账、跨期补单控制与审计；明确已有 `accounting_periods` 表的迁移复用，不重复建表。
-  - TR-10.1 中退货部分已完成，新增工作聚焦成本调整与反审核；TR-10.2/10.3 全部待做。
+  - 只调金额不调数量的成本调整单（direction='adjust'，新流水类型 + 反向冲销关系）。
+  - 反关闭/反审核前置检查和反向 stock_flows/cost_flows；原流水只标记冲销关系，不删除。
+  - 会计期间结账/反结账 API、跨期补单控制与审计；明确已有 `accounting_periods` 表的迁移复用，不重复建表。
 - **Description**:
   - 实现销售退货按原出库成本回冲、采购退货按原入库成本冲减，并关联来源明细。
   - 实现只调金额不调数量的成本调整单、反关闭/反审核前置检查和反向流水；原流水只标记冲销关系，不删除。
