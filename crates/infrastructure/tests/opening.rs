@@ -16,6 +16,7 @@ mod sqlite {
         product: Product,
         warehouse: Warehouse,
         partner: Partner,
+        sku_id: SkuId,
     }
 
     async fn fixture() -> Fixture {
@@ -83,7 +84,7 @@ mod sqlite {
             .await
             .unwrap();
 
-        bridge_product_to_sku(&pool, tenant_id, &product).await;
+        let sku_id = bridge_product_to_sku(&pool, tenant_id, &product).await;
 
         Fixture {
             pool,
@@ -92,6 +93,7 @@ mod sqlite {
             product,
             warehouse,
             partner,
+            sku_id,
         }
     }
 
@@ -417,6 +419,85 @@ mod sqlite {
         );
         fixture.pool.close().await;
     }
+
+    #[tokio::test]
+    async fn opening_initialization_writes_v2_stock_ledger_with_integer_fixed_point() {
+        let fixture = fixture().await;
+        let writer = SqliteOpeningWriter::new(fixture.pool.clone());
+        let request = initialization(&fixture);
+        writer
+            .initialize(&request, "opening-v2-ledger-check")
+            .await
+            .unwrap();
+
+        // fixture: qty=12.5 (×10^4 = 125000), unit_cost=2.40 (×10^6 = 2400000), amount=30 (×10^4 = 300000)
+        let sku_id_str = fixture.sku_id.to_string();
+        let tenant_str = fixture.tenant_id.to_string();
+        let warehouse_str = fixture.warehouse.id.to_string();
+
+        // stocks row
+        let stock: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT qty, reserved_qty, avg_cost, total_amount, version FROM stocks WHERE tenant_id=?1 AND warehouse_id=?2 AND sku_id=?3",
+        )
+        .bind(&tenant_str)
+        .bind(&warehouse_str)
+        .bind(&sku_id_str)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(stock.0, 125_000, "stocks.qty = 12.5 × 10^4");
+        assert_eq!(stock.1, 0, "stocks.reserved_qty");
+        assert_eq!(stock.2, 2_400_000, "stocks.avg_cost = 2.40 × 10^6");
+        assert_eq!(stock.3, 300_000, "stocks.total_amount = 30 × 10^4");
+        assert_eq!(stock.4, 0, "stocks.version starts at 0");
+
+        // stock_flows row
+        let flow: (String, String, String, i64, i64) = sqlx::query_as(
+            "SELECT direction, movement_type, reference_type, qty, qty_after FROM stock_flows WHERE tenant_id=?1 AND sku_id=?2",
+        )
+        .bind(&tenant_str)
+        .bind(&sku_id_str)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(flow.0, "in");
+        assert_eq!(flow.1, "opening_initialization");
+        assert_eq!(flow.2, "opening_initialization");
+        assert_eq!(flow.3, 125_000);
+        assert_eq!(flow.4, 125_000, "qty_after matches qty since this is the opening");
+
+        // stock_cost_flows row
+        let cost_flow: (String, String, i64, i64, i64, String, bool, bool) = sqlx::query_as(
+            "SELECT direction, method, qty, unit_cost, amount, reversal_of, is_estimated, reversed FROM stock_cost_flows WHERE tenant_id=?1 AND sku_id=?2",
+        )
+        .bind(&tenant_str)
+        .bind(&sku_id_str)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(cost_flow.0, "in");
+        assert_eq!(cost_flow.1, "moving_avg");
+        assert_eq!(cost_flow.2, 125_000);
+        assert_eq!(cost_flow.3, 2_400_000);
+        assert_eq!(cost_flow.4, 300_000);
+        assert_eq!(cost_flow.5, "", "reversal_of is NULL/empty for opening");
+        assert!(!cost_flow.6, "is_estimated false");
+        assert!(!cost_flow.7, "reversed false");
+
+        // opening_stock_lines should carry resolved sku_id + INTEGER copies
+        let line: (Option<String>, i64, i64) = sqlx::query_as(
+            "SELECT sku_id, sku_qty, sku_unit_cost FROM opening_stock_lines WHERE tenant_id=?1",
+        )
+        .bind(&tenant_str)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(line.0, Some(sku_id_str.clone()));
+        assert_eq!(line.1, 125_000);
+        assert_eq!(line.2, 2_400_000);
+
+        fixture.pool.close().await;
+    }
 }
 
 #[cfg(feature = "postgres")]
@@ -431,9 +512,66 @@ mod postgres {
     use jxc_infrastructure::{PgOpeningWriter, PgRepositories};
     use rust_decimal::Decimal;
     use sqlx::PgPool;
+    use uuid::Uuid;
 
     fn database_url() -> String {
         support::postgres_test_database_url("JXC_INFRA_TEST_DATABASE_URL")
+    }
+
+    async fn bridge_product_to_sku_pg(pool: &PgPool, tenant_id: TenantId, product: &Product) {
+        let goods_id = Uuid::now_v7();
+        let sku_id = Uuid::now_v7();
+        let base_unit_id = product.base_unit_id.as_uuid();
+
+        sqlx::query(
+            "INSERT INTO units (id, tenant_id, code, name, active) VALUES ($1,$2,'OPENING-UNIT','件',true) ON CONFLICT DO NOTHING",
+        )
+        .bind(base_unit_id)
+        .bind(tenant_id.as_uuid())
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO goods (id, tenant_id, goods_code, name, base_unit_id, active, created_at, updated_at) VALUES ($1,$2,'OPENING-GOODS','期初物料',$3,true,now(),now())",
+        )
+        .bind(goods_id)
+        .bind(tenant_id.as_uuid())
+        .bind(base_unit_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO skus (id, tenant_id, goods_id, sku_code, unit_id, conversion_rate, is_enabled, created_at, updated_at) VALUES ($1,$2,$3,'OPENING-SKU',$4,1000000,true,now(),now())",
+        )
+        .bind(sku_id)
+        .bind(tenant_id.as_uuid())
+        .bind(goods_id)
+        .bind(base_unit_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO sku_units (id, tenant_id, sku_id, name, factor_to_base, is_base, active, created_at, updated_at) VALUES ($1,$2,$3,'件',1,true,true,now(),now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(tenant_id.as_uuid())
+        .bind(sku_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO product_sku_bindings (tenant_id, product_id, sku_id, created_at) VALUES ($1,$2,$3,now())",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(product.id.as_uuid())
+        .bind(sku_id)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -505,6 +643,8 @@ mod postgres {
             .create(&partner)
             .await
             .unwrap();
+
+        bridge_product_to_sku_pg(&pool, tenant_id, &product).await;
 
         let request = OpeningInitialization::new(
             tenant_id,

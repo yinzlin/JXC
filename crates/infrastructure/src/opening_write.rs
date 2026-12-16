@@ -169,7 +169,7 @@ impl OpeningWritePort for PgOpeningWriter {
             .bind(line.warehouse_id.as_uuid())
             .bind(sku_id)
             .bind("")
-            .bind(Option::<&str>::None)
+            .bind(Option::<chrono::NaiveDate>::None)
             .bind(qty_int)
             .bind(cost_int)
             .bind(amount_4dp)
@@ -200,7 +200,7 @@ impl OpeningWritePort for PgOpeningWriter {
 
             let cost_flow_id = Uuid::now_v7();
             sqlx::query(
-                "INSERT INTO stock_cost_flows (id, tenant_id, warehouse_id, sku_id, batch_no, bill_id, bill_detail_id, direction, qty, unit_cost, amount, method, cost_layer_id, is_estimated, reversed, reversal_of, occurred_at, created_at) VALUES ($1,$2,$3,$4,$5,NULL,NULL,'in',$6,$7,$8,'moving_avg',NULL,0,0,NULL,$9,$9)",
+                "INSERT INTO stock_cost_flows (id, tenant_id, warehouse_id, sku_id, batch_no, bill_id, bill_detail_id, direction, qty, unit_cost, amount, method, cost_layer_id, is_estimated, reversed, reversal_of, occurred_at, created_at) VALUES ($1,$2,$3,$4,$5,NULL,NULL,'in',$6,$7,$8,'moving_avg',NULL,false,false,NULL,$9,$9)",
             )
             .bind(cost_flow_id)
             .bind(initialization.tenant_id.as_uuid())
