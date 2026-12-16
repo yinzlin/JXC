@@ -243,6 +243,17 @@ impl StockBillRepository for SqliteStockBillRepository {
             return Ok(bill);
         }
 
+        // Period lock: a closed accounting period must reject new postings.
+        // First-time executions only; idempotent replays already succeeded
+        // before the period was closed and must keep returning the saved result.
+        if let Some(closed_period) = closed_period_for_bill(&mut tx, tenant_id, command.bill_id)
+            .await?
+        {
+            return Err(AppError::conflict(format!(
+                "会计期间 {closed_period} 已结账，无法执行单据，请反结账后重试或联系管理员"
+            )));
+        }
+
         if !matches!(
             bill.status,
             StockBillStatus::Approved | StockBillStatus::Executing
@@ -1632,6 +1643,31 @@ fn opt_uuid(row: &sqlx::sqlite::SqliteRow, name: &str) -> Result<Option<uuid::Uu
                 .map_err(|error| InfraError::message(format!("无效 UUID 字段 {name}: {error}")))
         })
         .transpose()
+}
+
+/// Check whether the bill's business month already has a closed accounting
+/// period. Returns the period string (e.g. "2026-12") if closed, so the
+/// caller can build a user-facing error. Returns `Ok(None)` when no closed
+/// period exists — meaning the bill may still post.
+async fn closed_period_for_bill(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    bill_id: StockBillId,
+) -> Result<Option<String>, AppError> {
+    let period: Option<String> = sqlx::query_scalar(
+        "SELECT ap.period \
+         FROM stock_bills sb \
+         JOIN accounting_periods ap \
+           ON ap.tenant_id = sb.tenant_id \
+          AND ap.period = substr(sb.bill_date, 1, 7) \
+         WHERE sb.tenant_id = ?1 AND sb.id = ?2 AND ap.status = 'closed'",
+    )
+    .bind(tenant_id.to_string())
+    .bind(bill_id.to_string())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    Ok(period)
 }
 
 fn map_bill(

@@ -306,6 +306,15 @@ impl StockBillRepository for PgStockBillRepository {
             return Ok(bill);
         }
 
+        // Period lock: a closed accounting period must reject new postings.
+        if let Some(closed_period) =
+            closed_period_for_bill(&mut tx, tenant_id, command.bill_id).await?
+        {
+            return Err(AppError::conflict(format!(
+                "会计期间 {closed_period} 已结账，无法执行单据，请反结账后重试或联系管理员"
+            )));
+        }
+
         if !matches!(
             bill.status,
             StockBillStatus::Approved | StockBillStatus::Executing
@@ -1778,6 +1787,29 @@ async fn execution_exists_for_bill(
     .await
     .map_err(InfraError::from)?;
     Ok(row.is_some())
+}
+
+/// Check whether the bill's business month already has a closed accounting
+/// period. Returns the period string if closed, `Ok(None)` otherwise.
+async fn closed_period_for_bill(
+    tx: &mut PgConnection,
+    tenant_id: TenantId,
+    bill_id: StockBillId,
+) -> Result<Option<String>, AppError> {
+    let period: Option<String> = sqlx::query_scalar(
+        "SELECT ap.period \
+         FROM stock_bills sb \
+         JOIN accounting_periods ap \
+           ON ap.tenant_id = sb.tenant_id \
+          AND ap.period = to_char(sb.bill_date AT TIME ZONE 'UTC', 'YYYY-MM') \
+         WHERE sb.tenant_id = $1 AND sb.id = $2 AND ap.status = 'closed'",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(bill_id.as_uuid())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    Ok(period)
 }
 
 async fn post_bill_entry(
