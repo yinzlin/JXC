@@ -7,6 +7,7 @@ mod sqlite {
     use jxc_infrastructure::{SqliteMigrator, SqliteOpeningWriter, SqliteRepositories};
     use rust_decimal::Decimal;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use uuid::Uuid;
 
     struct Fixture {
         pool: sqlx::SqlitePool,
@@ -82,6 +83,8 @@ mod sqlite {
             .await
             .unwrap();
 
+        bridge_product_to_sku(&pool, tenant_id, &product).await;
+
         Fixture {
             pool,
             tenant_id,
@@ -90,6 +93,72 @@ mod sqlite {
             warehouse,
             partner,
         }
+    }
+
+    /// Insert units + goods + default sku + product_sku_bindings for a legacy product,
+    /// since 0044 requires every opening product to be bridged to v2 SKUs.
+    async fn bridge_product_to_sku(
+        pool: &sqlx::SqlitePool,
+        tenant_id: TenantId,
+        product: &Product,
+    ) -> SkuId {
+        let goods_id = Uuid::now_v7().to_string();
+        let sku_id = Uuid::now_v7().to_string();
+        let sku_unit_id = Uuid::now_v7().to_string();
+        let base_unit_id = product.base_unit_id.to_string();
+
+        // goods using product's base unit
+        sqlx::query(
+            "INSERT INTO units (id, tenant_id, code, name, active) VALUES (?1,?2,'OPENING-UNIT','件',1)",
+        )
+        .bind(&base_unit_id)
+        .bind(tenant_id.to_string())
+        .execute(pool)
+        .await
+        .unwrap_or_default();
+
+        sqlx::query(
+            "INSERT INTO goods (id, tenant_id, goods_code, name, base_unit_id, active, created_at, updated_at) VALUES (?1,?2,'OPENING-GOODS','期初物料',?3,1,datetime('now'),datetime('now'))",
+        )
+        .bind(&goods_id)
+        .bind(tenant_id.to_string())
+        .bind(&base_unit_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO skus (id, tenant_id, goods_id, sku_code, unit_id, conversion_rate, is_enabled, created_at, updated_at) VALUES (?1,?2,?3,'OPENING-SKU',?4,1000000,1,datetime('now'),datetime('now'))",
+        )
+        .bind(&sku_id)
+        .bind(tenant_id.to_string())
+        .bind(&goods_id)
+        .bind(&base_unit_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO sku_units (id, tenant_id, sku_id, name, factor_to_base, is_base, active, created_at, updated_at) VALUES (?1,?2,?3,'件',1000000,1,1,datetime('now'),datetime('now'))",
+        )
+        .bind(&sku_unit_id)
+        .bind(tenant_id.to_string())
+        .bind(&sku_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO product_sku_bindings (tenant_id, product_id, sku_id, created_at) VALUES (?1,?2,?3,datetime('now'))",
+        )
+        .bind(tenant_id.to_string())
+        .bind(product.id.to_string())
+        .bind(&sku_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        SkuId::from_uuid(Uuid::parse_str(&sku_id).unwrap())
     }
 
     fn initialization(fixture: &Fixture) -> OpeningInitialization {

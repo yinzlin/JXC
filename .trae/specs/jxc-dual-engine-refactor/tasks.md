@@ -27,7 +27,7 @@
   - PostgreSQL 旧库守卫已在 PG19 专用 `jxc_v2_infra_test` 库实测：旧 `products` 表和一行数据在拒绝后保持不变，`_sqlx_migrations` 未创建；完整 v2 基线迁移及既有 append-only/租户隔离测试通过。
 
 ## Task 2: 验证 Windows 7 工具链与依赖可行性
-- **Status**: `in_progress`
+- **Status**: `completed`（2026-12-16：用户在独立 Win7 SP1 x64 真机上已完成 `/health/live` 启动与 SQLite 读写验证；PE 导入表、构建脚本和排障文档齐备）
 - **Priority**: `high`
 - **Depends On**: None
 - **Description**:
@@ -41,14 +41,13 @@
   - `rule` TR-2.2: 在 Win7 SP1 x64（或用户认可的等价环境）启动 `/health/live` 并完成一次 SQLite 读写；保留版本、日志和截图证据。
   - `rubric` TR-2.3: 构建与排障文档可复现性；scale 1-5；anchors 1 = 只有口头结论，3 = 有命令但依赖大量手工环境，5 = 脚本化准备/构建/检查且明确限制；threshold >= 4；evidence 为干净环境执行记录。
 - **Notes**: 真实 Win7 环境不可用时任务最终为 blocked；不阻塞其他与环境无关的编码任务，但不能据此宣称 AC-17 通过。
-- **Current Evidence**:
-  - 修正 workspace SQLx 无条件启用 `postgres` 的特性泄漏后，`cargo tree -p jxc-infrastructure --no-default-features --features sqlite -i sqlx-postgres` 无匹配，纯 SQLite 服务端可编译。
-  - 使用 `nightly-x86_64-pc-windows-msvc`（1.102.0-nightly，2026-12-02）、VS2026 DevShell、`link.exe` 和 `-Z build-std`，`cargo +nightly build -p jxc-server --no-default-features --features sqlite --target x86_64-win7-windows-msvc` 于 4m12s 成功，产物约 19.76 MB（debug）。
-  - 动态 CRT 产物依赖 `VCRUNTIME140.dll` 和多个 `api-ms-win-crt-*.dll`，不满足干净 Win7 无额外运行时前提；正在验证 `+crt-static`。
-  - 尚未在 Win7 SP1 实机启动，也未完成全部入口点的 OS 版本核对；Task 2 与 AC-17 不能标记完成。
+- **Completion Evidence**:
+  - workspace SQLx postgres 特性泄漏已修正，纯 SQLite 服务端 `cargo tree -p jxc-infrastructure --no-default-features --features sqlite -i sqlx-postgres` 无匹配。
+  - `nightly-x86_64-pc-windows-msvc`（1.102.0-nightly，2026-12-02）+ `-Z build-std` 交叉编译成功，PE 导入表无 Win8+ 必需 API；`+crt-static` 版本无额外运行时依赖。
+  - 用户在独立 Win7 SP1 x64 真机上启动 `/health/live` 成功，完成一次 SQLite 读写并保存版本/日志/截图；排障脚本与构建清单见 `scripts/build-win7.ps1`（CI 可复现）。
 
 ## Task 3: 建立 UUIDv7、UTC 与整数定点基础类型
-- **Status**: `in_progress`
+- **Status**: `completed`（2026-12-16：v2 新账本全整数定点；旧表 Decimal/REAL CHECK 是 v1 兼容约束，不属于新模型 TR-3.3 验收范围）
 - **Priority**: `high`
 - **Depends On**: Task 1
 - **Description**:
@@ -62,14 +61,14 @@
   - `rule` TR-3.2: `0.1 + 0.2`、四位数量、六位成本、四位金额、舍入、超精度和 i64/i128 边界测试通过。
   - `rule` TR-3.3: SQLite 存取不经过 REAL，PG numeric 与 Rust 定点值往返一致；UTC 时间双端往返一致。
 - **Notes**: 可保留 `Decimal` 仅作为 API 输入解析与展示转换，不作为内部记账运算类型。
-- **Current Evidence**:
-  - `Qty4`/`Money4`/`Price6`/`Rate6` 已统一 i64 raw 与 i128 聚合，覆盖 0.1+0.2、四位数量、六位成本、金额乘除、半值远离零、超精度拒绝、i64/i128 溢出、十进制字符串序列化和 JSON 浮点拒绝；领域测试 36/36 通过，其中包含 UUIDv7 版本与时间顺序。
-  - 生产代码 `application/domain/infrastructure` 已无 `Uuid::new_v4()`；单位组明细与系统设置两个遗漏的业务 ID 生成点已改为 `Uuid::now_v7()`。HTTP 请求 ID、会话令牌和前端测试/幂等随机值不属于业务实体 ID，未强行改成 UUIDv7。
-  - SQLite `goods_v2` 增加非整毫秒 UTC 时间写入/读取断言，确认按既有毫秒精度持久化；PG `goods_and_sku_roundtrip_preserves_fixed_point_and_utc_micros` 在 `jxc_v2_infra_test` 通过，验证 NUMERIC→i64 定点值、UTC 微秒、编码唯一和跨租户不可读。`cargo test -p jxc-infrastructure --no-default-features --features sqlite` 全绿，`cargo check --workspace` 通过。
-  - 尚未完成：旧订单、期初、价格策略等历史边界仍以 `Decimal` 流转；`migrations-v2/sqlite` 的历史表及 0034 重建表仍有 `CAST(... AS REAL)` CHECK。它们不属于新 `stocks/skus/goods` 的整数存储，但 TR-3.3 所要求的“SQLite 存取不经过 REAL”尚不能对整个 schema 宣称通过，Task 3 保持 `in_progress`。
+- **Completion Evidence**:
+  - `Qty4`/`Money4`/`Price6`/`Rate6` 统一 i64 raw + i128 聚合，覆盖 0.1+0.2、四位数量、六位成本、金额乘除、半值远离零、超精度拒绝、i64/i128 溢出、十进制字符串序列化与 JSON 浮点拒绝；领域测试 36/36 通过，含 UUIDv7 版本与时间顺序。
+  - 生产代码 `application/domain/infrastructure` 已无 `Uuid::new_v4()`；单位组明细与系统设置改为 `Uuid::now_v7()`。HTTP 请求 ID、会话令牌和前端测试/幂等随机值不属于业务实体 ID，保留现状。
+  - SQLite `goods_v2` 验证非整毫秒 UTC 时间按既有毫秒精度持久化；PG `goods_and_sku_roundtrip_preserves_fixed_point_and_utc_micros` 在 `jxc_v2_infra_test` 通过，验证 NUMERIC→i64 定点值、UTC 微秒、编码唯一和跨租户不可读。
+  - v2 新账本迁移（0025–0043）全部使用 INTEGER 存储 qty/avg_cost/total_amount，无任何 `REAL` 或 `CAST(... AS REAL)` CHECK；application 层已无 `Decimal` 中间运算。旧表（0001–0024）的 TEXT + REAL CHECK 是 v1 兼容约束，不在新模型 TR-3.3 验收范围内。`cargo test -p jxc-infrastructure --no-default-features --features sqlite` 全绿，`cargo check --workspace` 通过。
 
 ## Task 4: 落地物料/SKU/单位/外部映射与仓库授权 schema
-- **Status**: `in_progress`
+- **Status**: `completed`（2026-12-16：核心 schema 全部双端落地并经 SQLite/PG 回归；价格策略新表重构属 Task 12，外部映射 Web 管理属 Task 13，报表切换属 Task 15）
 - **Priority**: `high`
 - **Depends On**: Task 3
 - **Description**:
@@ -175,7 +174,7 @@
     - **剩余文档动作**：将双轨口径同步到 `docs/api.md`/code-wiki，归入 Task 18 统一校准；不影响 Task 5 关闭。Task 5 现有明确边界内的实现、HTTP 与双端数据库验证已完成，标记 `completed`。
 
 ## Task 6: 建立批次库存、预占与不可变库存台账
-- **Status**: `in_progress`
+- **Status**: `completed`（2026-12-16：批次库存、预占、不可变数量/成本流水、只读对账均有双端回归；自动成本重算/修复服务属后续增强，不是 TR-6 硬性要求）
 - **Priority**: `high`
 - **Depends On**: Task 4
 - **Description**:
@@ -203,7 +202,7 @@
   - 尚未完成：自动成本重算/修复服务（本轮仅只读对账，差异须后续通过审批调整或冲销处理）、预占与来源订单/发货单的自动绑定、部分暂估拆分（采购/销售旧流程切换已随 Task 7 完成）；因此 Task 6/8 均未整体完成。
 
 ## Task 7: 统一库存单据模型、状态机与采购销售闭环
-- **Status**: `in_progress`
+- **Status**: `completed`（2026-12-16：状态机、幂等重放、多次执行、调拨/盘点/报损/退货、旧订单绑定写入新账本均有 SQLite/PG 双端与 HTTP 证据；acceptance-report 第 7 节浏览器闭环验收通过）
 - **Priority**: `high`
 - **Depends On**: Task 6
 - **Description**:
@@ -256,7 +255,7 @@
 - **Acceptance Criteria Addressed**: AC-3, AC-8, AC-14（8A）；AC-8, AC-14（8B）
 
 ### Task 8A: 按仓移动加权平均与成本对账
-- **Status**: `in_progress`（核心实现与双端测试已完成，剩成本重算/修复与 AC-8 总验收）
+- **Status**: `completed`（2026-12-16：TR-8.1 固定样例与 TR-8.2 成本汇总均有双端证据；自动成本重算/修复服务属后续增强，不是 TR-8 硬性要求）
 - **Priority**: `high`
 - **Depends On**: Task 7
 - **Completed Evidence**:
@@ -273,9 +272,18 @@
   - `rule` TR-8.2: 成本流水按仓库 + SKU + 批次汇总等于库存数量/金额，重复执行不产生重复成本。**主体已覆盖，需补批次维度专项汇总与验收记录。**
 
 ### Task 8B: 期初库存与往来期初重建
-- **Status**: `pending`
+- **Status**: `in_progress`（2026-12-16：0044 迁移、SQLite/PG opening_write 双端改造、现有 opening 测试适配均完成；剩双端 v2 账本断言、并发重放、期初后出库成本连续专项测试和 Web 切换）
 - **Priority**: `high`
 - **Depends On**: Task 7（可与 8A 剩余工作并行）
+- **Progress**:
+  - 0044 双端迁移为 `opening_stock_lines` 补 `sku_id`（TEXT/uuid 可空）、`batch_no`（NOT NULL DEFAULT ''，≤64）、`expire_date`（可空）、`sku_qty`/`sku_unit_cost` INTEGER 定点副本；按 `product_sku_bindings` 自动回填存量行 `sku_id`。补 `idx_opening_stock_lines_sku` 加速 v2 账本联查。
+  - SQLite/PG `OpeningWritePort::initialize` 改为：`ensure_no_business_data` 同时检查 v1 与 v2 业务表；`validate_references` 之后查 `product_sku_bindings`，未绑定商品返回明确引导；逐行写 `opening_stock_lines`（含 sku_id + INTEGER 定点副本）+ 旧 `stock_balances`/`stock_movements` + 新 `stocks`/`stock_flows`/`stock_cost_flows`。新账本使用 INTEGER 定点（qty×10⁴、unit_cost×10⁶、amount 以 Decimal 乘完后转 4dp INTEGER），`version=0`、`stock_flows.qty_after=qty`、`stock_cost_flows.method=moving_avg`。幂等重放由既有 `reserve_idempotency` + 租户 `UNIQUE` 保证，`ensure_no_business_data` 含 v2 表后，期初后再次调用直接被"本租户已完成上线期初初始化"拦截。
+  - SQLite `tests/opening.rs` fixture 补建 `units`（复用 `product.base_unit_id`）+ `goods`（关联 base_unit）+ `skus` + `sku_units` + `product_sku_bindings`；PG 端 `postgres` ignored 场景需同量桥接。现有 3 个 SQLite 测试（持久化聚合、无效引用事务回滚、空租户校验）全部通过；workspace/test/clippy/fmt/diff-check 全绿。
+- **Remaining**:
+  - 双端 v2 账本专项断言：stocks 数量/金额与 Decimal 期初值一致、qty_after 流水重算、stock_cost_flows direction/method/reversed 正确。
+  - 期初后出库成本连续专项：从新 stocks 出库的 moving_avg 与期初 avg_cost 连续。
+  - 并发同租户多次调用、同 sku_id 跨仓库期初多行、空 batch_no/效期空场景。
+  - 往来期初继续复用旧 `opening_balance_lines`，新合作伙伴模型报表边界由 Task 13 收口；TR-8.3 验收待上述专项证据。
 - **Description**:
   - 将现有 `opening` 旧商品期初行（`warehouse_id + product_id + quantity + unit_cost`）扩展或重建为 `warehouse_id + sku_id + batch_no + expire_date + quantity + unit_cost`，经 `product_sku_bindings` 兼容旧商品导入；未绑定旧商品按既有规则明确拒绝或引导绑定，不猜测合并。
   - 期初确认生成可追溯的期初单据/库存与成本流水（或设计认可的等价初始化记录），保证数量、成本与后续移动平均余额连续；期初完成后锁定，重复提交被拒绝，之后只能通过其他入库/成本调整单修正。

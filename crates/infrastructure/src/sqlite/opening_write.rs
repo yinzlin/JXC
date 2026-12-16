@@ -15,7 +15,7 @@ use crate::{
     error::InfraError,
     sqlite::{
         opening::load_latest,
-        support::{boolean, decimal, text, timestamp},
+        support::{boolean, decimal, text, timestamp, uuid},
         write::{begin_immediate, reserve_idempotency},
     },
 };
@@ -63,6 +63,7 @@ impl OpeningWritePort for SqliteOpeningWriter {
         }
         ensure_no_business_data(&mut tx, initialization.tenant_id).await?;
         let units = validate_references(&mut tx, initialization).await?;
+        let product_to_sku = load_product_sku_bindings(&mut tx, initialization).await?;
 
         sqlx::query(
             "INSERT INTO opening_initializations (id, tenant_id, initialization_date, note, created_by, created_at) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -77,10 +78,24 @@ impl OpeningWritePort for SqliteOpeningWriter {
         .await
         .map_err(InfraError::from)?;
 
+        // Tracked for future audit cross-checking; intentionally unused right now.
         for line in &initialization.stock_lines {
+            let sku_id = product_to_sku
+                .get(&line.product_id.as_uuid())
+                .ok_or_else(|| {
+                    AppError::validation(format!(
+                        "期初商品 {} 尚未绑定 SKU，请先执行商品关联绑定",
+                        line.product_id
+                    ))
+                })?;
+
             let total_cost = line.total_cost()?;
+
+            // Persist opening line with resolved sku_id and integer fixed-point copies
+            let qty_int = decimal_to_qty_int(line.quantity)?;
+            let cost_int = decimal_to_cost_int(line.unit_cost)?;
             sqlx::query(
-                "INSERT INTO opening_stock_lines (id, tenant_id, initialization_id, warehouse_id, product_id, quantity, unit_cost, total_cost, note) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                "INSERT INTO opening_stock_lines (id, tenant_id, initialization_id, warehouse_id, product_id, quantity, unit_cost, total_cost, sku_id, sku_qty, sku_unit_cost, note) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             )
             .bind(line.id.to_string())
             .bind(initialization.tenant_id.to_string())
@@ -90,11 +105,15 @@ impl OpeningWritePort for SqliteOpeningWriter {
             .bind(line.quantity.to_string())
             .bind(line.unit_cost.to_string())
             .bind(total_cost.to_string())
+            .bind(sku_id.to_string())
+            .bind(qty_int)
+            .bind(cost_int)
             .bind(&line.note)
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;
 
+            // Legacy v1 ledger (stock_balances + stock_movements)
             let result = sqlx::query(
                 "INSERT INTO stock_balances (tenant_id, warehouse_id, product_id, quantity, updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
             )
@@ -127,6 +146,70 @@ impl OpeningWritePort for SqliteOpeningWriter {
             )?;
             movement.created_at = initialization.created_at;
             insert_movement(&mut tx, &movement).await?;
+
+            // v2 ledger: stocks + stock_flows + stock_cost_flows
+            let now_str = timestamp(initialization.created_at);
+            // Compute amount as Decimal quantity * unit_cost, then convert to 4dp INTEGER.
+            let amount_dec = line.quantity * line.unit_cost;
+            let amount_4dp = decimal_to_qty_int(amount_dec)?; // 4dp scaling matches stocks.total_amount
+
+            // Insert stocks (fresh table; ensure_no_business_data guarantees clean state)
+            let stock_id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO stocks (id, tenant_id, warehouse_id, sku_id, batch_no, expire_date, qty, reserved_qty, avg_cost, total_amount, version, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8,?9,0,?10,?10)",
+            )
+            .bind(stock_id.to_string())
+            .bind(initialization.tenant_id.to_string())
+            .bind(line.warehouse_id.to_string())
+            .bind(sku_id.to_string())
+            .bind("")
+            .bind(None::<&str>)
+            .bind(qty_int)
+            .bind(cost_int)
+            .bind(amount_4dp)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
+
+            // stock_flow (qty_after = qty since this is the first balance row)
+            let flow_id = Uuid::now_v7();
+            let source_line_key = format!("opening:{}.{}", initialization.id, line.id);
+            sqlx::query(
+                "INSERT INTO stock_flows (id, tenant_id, warehouse_id, sku_id, batch_no, direction, movement_type, qty, qty_after, input_qty, reference_type, reference_id, source_line_key, request_key, occurred_at, created_at) VALUES (?1,?2,?3,?4,?5,'in','opening_initialization',?6,?6,?7,'opening_initialization',?8,?9,?10,?11,?11)",
+            )
+            .bind(flow_id.to_string())
+            .bind(initialization.tenant_id.to_string())
+            .bind(line.warehouse_id.to_string())
+            .bind(sku_id.to_string())
+            .bind("")
+            .bind(qty_int)
+            .bind(None::<i64>)
+            .bind(initialization.id.to_string())
+            .bind(&source_line_key)
+            .bind(format!("opening-{}", initialization.id))
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
+
+            // stock_cost_flow
+            let cost_flow_id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO stock_cost_flows (id, tenant_id, warehouse_id, sku_id, batch_no, bill_id, bill_detail_id, direction, qty, unit_cost, amount, method, cost_layer_id, is_estimated, reversed, reversal_of, occurred_at, created_at) VALUES (?1,?2,?3,?4,?5,NULL,NULL,'in',?6,?7,?8,'moving_avg',NULL,0,0,NULL,?9,?9)",
+            )
+            .bind(cost_flow_id.to_string())
+            .bind(initialization.tenant_id.to_string())
+            .bind(line.warehouse_id.to_string())
+            .bind(sku_id.to_string())
+            .bind("")
+            .bind(qty_int)
+            .bind(cost_int)
+            .bind(amount_4dp)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
         }
 
         for line in &initialization.balance_lines {
@@ -155,7 +238,13 @@ async fn ensure_no_business_data(
     tenant_id: TenantId,
 ) -> Result<(), AppError> {
     let exists: i64 = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM stock_movements WHERE tenant_id=?1) OR EXISTS(SELECT 1 FROM stock_balances WHERE tenant_id=?1) OR EXISTS(SELECT 1 FROM purchase_orders WHERE tenant_id=?1) OR EXISTS(SELECT 1 FROM sales_orders WHERE tenant_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM stock_movements WHERE tenant_id=?1)
+         OR EXISTS(SELECT 1 FROM stock_balances WHERE tenant_id=?1)
+         OR EXISTS(SELECT 1 FROM purchase_orders WHERE tenant_id=?1)
+         OR EXISTS(SELECT 1 FROM sales_orders WHERE tenant_id=?1)
+         OR EXISTS(SELECT 1 FROM stocks WHERE tenant_id=?1)
+         OR EXISTS(SELECT 1 FROM stock_flows WHERE tenant_id=?1)
+         OR EXISTS(SELECT 1 FROM stock_cost_flows WHERE tenant_id=?1)",
     )
     .bind(tenant_id.to_string())
     .fetch_one(&mut *tx)
@@ -163,7 +252,7 @@ async fn ensure_no_business_data(
     .map_err(InfraError::from)?;
     if exists != 0 {
         return Err(AppError::conflict(
-            "已有库存流水、库存余额或业务单据，不能执行上线期初初始化",
+            "已有库存流水、库存余额、业务单据或 v2 账本数据，不能执行上线期初初始化",
         ));
     }
     Ok(())
@@ -301,6 +390,54 @@ async fn validate_references(
     Ok(units)
 }
 
+async fn load_product_sku_bindings(
+    tx: &mut SqliteConnection,
+    initialization: &OpeningInitialization,
+) -> Result<HashMap<Uuid, Uuid>, AppError> {
+    let tenant = initialization.tenant_id.to_string();
+    let product_ids: HashSet<Uuid> = initialization
+        .stock_lines
+        .iter()
+        .map(|line| line.product_id.as_uuid())
+        .collect();
+    if product_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut query = QueryBuilder::new(
+        "SELECT product_id, sku_id FROM product_sku_bindings WHERE tenant_id = ",
+    );
+    query.push_bind(&tenant);
+    query.push(" AND product_id IN (");
+    let mut separated = query.separated(", ");
+    for id in &product_ids {
+        separated.push_bind(id.to_string());
+    }
+    query.push(")");
+    let rows = query
+        .build()
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+    let map: HashMap<Uuid, Uuid> = rows
+        .iter()
+        .map(|row| (uuid(row, "product_id").unwrap(), uuid(row, "sku_id").unwrap()))
+        .collect();
+
+    let missing: Vec<Uuid> = product_ids
+        .iter()
+        .copied()
+        .filter(|id| !map.contains_key(id))
+        .collect();
+    if !missing.is_empty() {
+        let missing_strs: Vec<String> = missing.iter().map(Uuid::to_string).collect();
+        return Err(AppError::validation(format!(
+            "以下期初商品尚未绑定 SKU，请先执行商品关联绑定：{}",
+            missing_strs.join(", ")
+        )));
+    }
+    Ok(map)
+}
+
 fn push_uuid_filter(query: &mut QueryBuilder<Sqlite>, ids: &HashSet<Uuid>) {
     query.push(" AND id IN (");
     let mut separated = query.separated(", ");
@@ -344,4 +481,22 @@ async fn insert_movement(
     .await
     .map_err(InfraError::from)?;
     Ok(())
+}
+
+/// Convert a Decimal quantity (e.g. "10.2500") to INTEGER 4-decimal fixed-point: "102500".
+fn decimal_to_qty_int(value: Decimal) -> Result<i64, AppError> {
+    let scaled = (value * Decimal::new(10_000, 0)).round_dp(0);
+    let i: i64 = scaled
+        .try_into()
+        .map_err(|_| AppError::infrastructure(format!("quantity 超出整数范围: {scaled}")))?;
+    Ok(i)
+}
+
+/// Convert a Decimal unit cost (e.g. "12.345600") to INTEGER 6-decimal fixed-point: "12345600".
+fn decimal_to_cost_int(value: Decimal) -> Result<i64, AppError> {
+    let scaled = (value * Decimal::new(1_000_000, 0)).round_dp(0);
+    let i: i64 = scaled
+        .try_into()
+        .map_err(|_| AppError::infrastructure(format!("unit_cost 超出整数范围: {scaled}")))?;
+    Ok(i)
 }
