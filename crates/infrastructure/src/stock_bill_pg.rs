@@ -1958,6 +1958,7 @@ async fn post_bill_entry(
         return Err(AppError::conflict("库存行已被其他事务修改，请重试"));
     }
 
+    let flow_id = StockFlowId::new();
     sqlx::query(
         "INSERT INTO stock_flows \
          (id,tenant_id,warehouse_id,sku_id,batch_no,direction,movement_type,qty,qty_after, \
@@ -1965,7 +1966,7 @@ async fn post_bill_entry(
           bill_id,bill_detail_id) \
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$14,$15,$16)",
     )
-    .bind(StockFlowId::new().as_uuid())
+    .bind(flow_id.as_uuid())
     .bind(entry.tenant_id.as_uuid())
     .bind(entry.warehouse_id.as_uuid())
     .bind(entry.sku_id.as_uuid())
@@ -1985,13 +1986,14 @@ async fn post_bill_entry(
     .await
     .map_err(InfraError::from)?;
 
+    let cost_flow_id = StockCostFlowId::new();
     sqlx::query(
         "INSERT INTO stock_cost_flows \
          (id,tenant_id,warehouse_id,sku_id,batch_no,direction,qty,unit_cost,amount,method, \
           is_estimated,reversed,occurred_at,created_at,bill_id,bill_detail_id) \
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'moving_avg',$10,FALSE,$11,$11,$12,$13)",
     )
-    .bind(StockCostFlowId::new().as_uuid())
+    .bind(cost_flow_id.as_uuid())
     .bind(entry.tenant_id.as_uuid())
     .bind(entry.warehouse_id.as_uuid())
     .bind(entry.sku_id.as_uuid())
@@ -2016,6 +2018,8 @@ async fn post_bill_entry(
         cost_amount: movement.amount,
         cost_unit_price: movement.unit_cost,
         replayed: false,
+        stock_flow_id: Some(flow_id),
+        stock_cost_flow_id: Some(cost_flow_id),
     })
 }
 
@@ -2084,5 +2088,7 @@ async fn find_replay(
         cost_amount: Money4::ZERO,
         cost_unit_price: Price6::ZERO,
         replayed: true,
+        stock_flow_id: None,
+        stock_cost_flow_id: None,
     }))
 }

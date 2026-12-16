@@ -501,6 +501,159 @@ mod sqlite {
 
         fixture.pool.close().await;
     }
+
+    #[tokio::test]
+    async fn opening_initialization_survives_concurrent_replays_with_same_aggregate() {
+        // Two parallel calls with the same idempotency key must both succeed
+        // and return the same OpeningInitialization aggregate — opening is
+        // idempotent across concurrent callers.
+        let fixture = fixture().await;
+        let request = initialization(&fixture);
+
+        let key = "opening-concurrent-replay";
+        let pool_a = fixture.pool.clone();
+        let pool_b = fixture.pool.clone();
+        let writer_a = SqliteOpeningWriter::new(pool_a);
+        let writer_b = SqliteOpeningWriter::new(pool_b);
+        let req_a = request.clone();
+        let req_b = request.clone();
+
+        let (a, b) = tokio::join!(
+            writer_a.initialize(&req_a, key),
+            writer_b.initialize(&req_b, key),
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!(a.id, b.id, "replays return same aggregate");
+        assert_eq!(a.stock_lines.len(), 1);
+        assert_eq!(b.stock_lines.len(), 1);
+        let cnt: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM opening_initializations WHERE tenant_id=?1")
+                .bind(fixture.tenant_id.to_string())
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(cnt, 1, "only one row is inserted");
+        let sku_cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stocks")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+        assert_eq!(sku_cnt, 1, "only one stocks row");
+        fixture.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn opening_then_outbound_uses_moving_avg_cost_continuously() {
+        // After opening seeds stocks with INTEGER fixed-point, a subsequent
+        // SalesShipmentOut must consume qty at the current avg_cost (opening
+        // value) — this is the cost continuity guarantee from Task 8A/8B.
+        use jxc_application::{ExecuteStockBill, StockBillRepository};
+        use jxc_infrastructure::SqliteStockBillRepository;
+
+        let fixture = fixture().await;
+        let writer = SqliteOpeningWriter::new(fixture.pool.clone());
+        let opening = initialization(&fixture);
+        writer
+            .initialize(&opening, "opening-cost-continuity")
+            .await
+            .unwrap();
+
+        // Verify pre-condition: stocks row has opening INTEGER values
+        let sku_id_str = fixture.sku_id.to_string();
+        let tenant_str = fixture.tenant_id.to_string();
+        let pre_qty_avg: (i64, i64) =
+            sqlx::query_as("SELECT qty, avg_cost FROM stocks WHERE tenant_id=?1 AND sku_id=?2")
+                .bind(&tenant_str)
+                .bind(&sku_id_str)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(pre_qty_avg.0, 125_000, "期初 qty");
+        assert_eq!(pre_qty_avg.1, 2_400_000, "期初 avg_cost（2.40×10^6）");
+
+        // Build and execute a SalesShipmentOut for 4.0 (40000 INTEGER qty)
+        let repo = SqliteStockBillRepository::new(fixture.pool.clone());
+        let detail = StockBillDetail::new(
+            fixture.tenant_id,
+            StockBillId::new(),
+            1,
+            fixture.sku_id,
+            None,
+            Qty4::from_raw(40_000),
+            Some(Price6::from_raw(2_400_000)),
+        )
+        .unwrap();
+        let mut bill = StockBill::new(
+            fixture.tenant_id,
+            StockBillType::SaleOut,
+            "SS-OUT-001".to_string(),
+            Some(fixture.warehouse.id),
+            None,
+            vec![detail],
+        )
+        .unwrap();
+        repo.create(&bill, "bill-create-ss").await.unwrap();
+        bill.transition(StockBillStatus::Submitted).unwrap();
+        repo.save_status(&bill, "bill-submit-ss").await.unwrap();
+        bill.version += 1;
+        bill.transition(StockBillStatus::Approved).unwrap();
+        repo.save_status(&bill, "bill-approve-ss").await.unwrap();
+
+        repo.execute(
+            fixture.tenant_id,
+            ExecuteStockBill {
+                bill_id: bill.id,
+                lines: vec![],
+                idempotency_key: "bill-execute-ss".into(),
+                release_expired: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        // After execute: qty reduced by 40000, avg_cost still 2_400_000
+        let post_qty_avg: (i64, i64, i64) = sqlx::query_as(
+            "SELECT qty, avg_cost, total_amount FROM stocks WHERE tenant_id=?1 AND sku_id=?2",
+        )
+        .bind(&tenant_str)
+        .bind(&sku_id_str)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(post_qty_avg.0, 85_000, "出库后剩余 qty = 125000 - 40000");
+        assert_eq!(post_qty_avg.1, 2_400_000, "avg_cost 保持期初均价 2.40");
+        // total_amount: qty(4dp) × avg_cost(6dp) = 10dp, divide by 10^6 to get 4dp amount
+        assert_eq!(
+            post_qty_avg.2,
+            (85_000_i64 * 2_400_000) / 1_000_000,
+            "total_amount = (qty × avg_cost) / 10^6 → 4dp"
+        );
+
+        // Verify stock_flows: two rows now (opening 'in' + shipment 'out')
+        let flow_cnt: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stock_flows WHERE tenant_id=?1 AND sku_id=?2")
+                .bind(&tenant_str)
+                .bind(&sku_id_str)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(flow_cnt, 2, "期初 'in' + 出库 'out' = 2 条流水");
+
+        // Verify outbound stock_cost_flow qty_at_source_cost
+        let out_cost: (String, i64, i64) = sqlx::query_as(
+            "SELECT direction, qty, unit_cost FROM stock_cost_flows WHERE tenant_id=?1 AND sku_id=?2 AND direction='out'",
+        )
+        .bind(&tenant_str)
+        .bind(&sku_id_str)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(out_cost.0, "out");
+        assert_eq!(out_cost.1, 40_000);
+        assert_eq!(out_cost.2, 2_400_000, "出库成本 = 期初均价（移动平均）");
+
+        fixture.pool.close().await;
+    }
 }
 
 #[cfg(feature = "postgres")]

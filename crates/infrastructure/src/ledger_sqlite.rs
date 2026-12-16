@@ -76,6 +76,8 @@ pub(crate) async fn post_in_transaction(
             cost_amount: Money4::ZERO,
             cost_unit_price: Price6::ZERO,
             replayed: true,
+            stock_flow_id: None,
+            stock_cost_flow_id: None,
         });
     }
 
@@ -272,13 +274,14 @@ pub(crate) async fn post_in_transaction(
     .await
     .map_err(InfraError::from)?;
 
+    let cost_flow_id = StockCostFlowId::new();
     sqlx::query(
         "INSERT INTO stock_cost_flows \
              (id,tenant_id,warehouse_id,sku_id,batch_no,direction,qty,unit_cost,amount,method, \
               is_estimated,reversed,occurred_at,created_at,bill_id,bill_detail_id) \
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'moving_avg',?10,0,?11,?11,?12,?13)",
     )
-    .bind(StockCostFlowId::new().to_string())
+    .bind(cost_flow_id.to_string())
     .bind(entry.tenant_id.to_string())
     .bind(entry.warehouse_id.to_string())
     .bind(entry.sku_id.to_string())
@@ -303,6 +306,8 @@ pub(crate) async fn post_in_transaction(
         cost_amount: movement.amount,
         cost_unit_price: movement.unit_cost,
         replayed: false,
+        stock_flow_id: Some(flow_id),
+        stock_cost_flow_id: Some(cost_flow_id),
     })
 }
 

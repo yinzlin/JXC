@@ -66,6 +66,11 @@ pub struct LedgerResult {
     pub cost_amount: Money4,
     pub cost_unit_price: Price6,
     pub replayed: bool,
+    /// References the exact stock_flow row produced by this posting; filled
+    /// by the SQLite/PG ledger implementations. Optional so callers that do
+    /// not need it (or pure replay paths) keep constructing the result unchanged.
+    pub stock_flow_id: Option<jxc_domain::StockFlowId>,
+    pub stock_cost_flow_id: Option<jxc_domain::StockCostFlowId>,
 }
 
 #[async_trait]
