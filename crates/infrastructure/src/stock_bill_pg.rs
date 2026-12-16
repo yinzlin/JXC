@@ -2094,3 +2094,164 @@ async fn find_replay(
         stock_cost_flow_id: None,
     }))
 }
+
+/// PG 镜像：反向过账一个已执行单据。语义见 SQLite 同名函数。
+#[allow(dead_code)]
+pub(crate) async fn reverse_execute_stock_bill(
+    tx: &mut PgConnection,
+    tenant_id: TenantId,
+    bill_id: StockBillId,
+    request_key: &str,
+) -> Result<i32, AppError> {
+    let reverse_key = format!("{bill_id}-reverse-{request_key}");
+
+    let already: Option<i64> = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_bill_executions WHERE tenant_id=$1 AND bill_id=$2 AND idempotency_key=$3",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(bill_id.as_uuid())
+    .bind(&reverse_key)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    if already.unwrap_or(0) > 0 {
+        return Ok(0);
+    }
+
+    #[derive(FromRow)]
+    struct ExecRow {
+        bill_detail_id: Uuid,
+        direction: String,
+        qty: Decimal,
+        cost_amount: Decimal,
+        stock_flow_id: Option<Uuid>,
+        stock_cost_flow_id: Option<Uuid>,
+    }
+    let execs: Vec<ExecRow> = sqlx::query_as(
+        "SELECT bill_detail_id, direction, qty, cost_amount, stock_flow_id, stock_cost_flow_id \
+         FROM stock_bill_executions \
+         WHERE tenant_id=$1 AND bill_id=$2 AND stock_flow_id IS NOT NULL \
+         ORDER BY executed_at ASC",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(bill_id.as_uuid())
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+
+    if execs.is_empty() {
+        return Err(AppError::conflict("没有可反审核的过账流水"));
+    }
+
+    let mut reversed_count = 0;
+
+    for exec in execs {
+        let orig_flow_id = match exec.stock_flow_id {
+            Some(id) => id,
+            None => continue,
+        };
+        let orig_cost_flow_id = match exec.stock_cost_flow_id {
+            Some(id) => id,
+            None => continue,
+        };
+
+        #[derive(FromRow)]
+        struct FlowRow {
+            warehouse_id: Uuid,
+            sku_id: Uuid,
+            batch_no: String,
+            reference_type: String,
+            reference_id: String,
+            source_line_key: String,
+        }
+        let flow_row: FlowRow = sqlx::query_as(
+            "SELECT warehouse_id, sku_id, batch_no, reference_type, reference_id, source_line_key \
+             FROM stock_flows WHERE id=$1 AND tenant_id=$2",
+        )
+        .bind(orig_flow_id)
+        .bind(tenant_id.as_uuid())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+
+        let direction = match exec.direction.as_str() {
+            "in" => LedgerDirection::Out,
+            "out" => LedgerDirection::In,
+            other => return Err(AppError::infrastructure(format!("未知方向 {other}"))),
+        };
+        let quantity = Qty4::from_decimal(exec.qty)?;
+        let warehouse_id = WarehouseId::from_uuid(flow_row.warehouse_id);
+        let sku_id = SkuId::from_uuid(flow_row.sku_id);
+        let bill_detail_id = StockBillDetailId::from_uuid(exec.bill_detail_id);
+
+        let entry = LedgerEntry {
+            tenant_id,
+            warehouse_id,
+            sku_id,
+            batch_no: flow_row.batch_no.clone(),
+            expire_date: None,
+            direction,
+            movement_type: "reverse_original".to_string(),
+            quantity,
+            unit_cost: Price6::ZERO,
+            cost_override: None,
+            allow_negative_stock: true,
+            expired_release: false,
+            released_reserved_quantity: Qty4::ZERO,
+            reference_type: format!("{}_reverse", flow_row.reference_type),
+            reference_id: flow_row.reference_id.clone(),
+            bill_id: Some(bill_id),
+            bill_detail_id: Some(bill_detail_id),
+            source_line_key: format!("reverse:{}", flow_row.source_line_key),
+            request_key: reverse_key.clone(),
+            occurred_at: chrono::Utc::now(),
+        };
+
+        let result = crate::ledger_pg::post_in_transaction(&mut *tx, &entry).await?;
+
+        sqlx::query(
+            "UPDATE stock_flows SET reversed=TRUE, reversal_of=$1 WHERE id=$2 AND tenant_id=$3",
+        )
+        .bind(result.stock_flow_id.map(|id| id.as_uuid()))
+        .bind(orig_flow_id)
+        .bind(tenant_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+
+        sqlx::query(
+            "UPDATE stock_cost_flows SET reversed=TRUE, reversal_of=$1 WHERE id=$2 AND tenant_id=$3",
+        )
+        .bind(result.stock_cost_flow_id.map(|id| id.as_uuid()))
+        .bind(orig_cost_flow_id)
+        .bind(tenant_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+
+        sqlx::query(
+            "INSERT INTO stock_bill_executions \
+             (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
+              idempotency_key,executed_at,stock_flow_id,stock_cost_flow_id) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+        )
+        .bind(StockFlowId::new().as_uuid())
+        .bind(tenant_id.as_uuid())
+        .bind(bill_id.as_uuid())
+        .bind(exec.bill_detail_id)
+        .bind(direction.as_str())
+        .bind(quantity.to_decimal())
+        .bind(Money4::ZERO.to_decimal())
+        .bind(&reverse_key)
+        .bind(chrono::Utc::now())
+        .bind(result.stock_flow_id.map(|id| id.as_uuid()))
+        .bind(result.stock_cost_flow_id.map(|id| id.as_uuid()))
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+
+        reversed_count += 1;
+    }
+
+    Ok(reversed_count)
+}
