@@ -84,7 +84,7 @@ pub fn json(row: &SqliteRow, name: &str) -> Result<Value, InfraError> {
         .map_err(|error| InfraError::message(format!("无效 JSON 字段 {name}: {error}")))
 }
 
-fn parse_datetime(value: &str) -> Result<DateTime<Utc>, String> {
+pub fn parse_datetime(value: &str) -> Result<DateTime<Utc>, String> {
     if let Ok(value) = DateTime::parse_from_rfc3339(value) {
         return Ok(value.with_timezone(&Utc));
     }

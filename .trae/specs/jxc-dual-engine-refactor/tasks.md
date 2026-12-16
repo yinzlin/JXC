@@ -337,7 +337,7 @@
   - `rubric` TR-9.4: 仓储作业 Web 流程；scale 1-5；anchors 1 = 不能录入实盘/到货，3 = 可操作但缺少差异反馈，5 = 全流程清晰且移动端可完成审核；threshold >= 4。
 
 ## Task 10: 实现退货、成本调整、反审核与期间冲销基础
-- **Status**: `in_progress`（2026-12-16：期间锁已落地；反向过账/反审核双端完整实现；成本调整单与结账 API 未开始）
+- **Status**: `in_progress`（2026-12-17：成本调整单、结账/反结账 API 与跨期锁已落地并通过 SQLite/PG 定向回归；反审核服务入口与“后续成本消耗”拦截仍待收口）
 - **Priority**: `medium`
 - **Depends On**: Task 9
 - **已提前完成并验证的子项**:
@@ -354,9 +354,15 @@
       * 调 `post_in_transaction` 反向过账，新 LedgerResult 带回反向 flow ids。
       * UPDATE 原 `stock_flows.reversed=true, reversal_of=新flow_id`；`stock_cost_flows` 同理。
       * 插入反向执行记录，幂等安全。
+- **本轮新增并验证**:
+  - **成本调整单**：`StockBillType::CostAdjust` / `BillDirection::Adjust` / `LedgerDirection::Adjust`；明细 `unit_price` 表示目标新均价，名义数量只用于单据完成状态，账本数量恒为 0。调整后 `total_amount = qty × target_avg_cost`（四位金额舍入），`stock_flows` 与 `stock_cost_flows` 写 `direction='adjust'`、`qty=0`，成本流水 `amount` 为新旧总额差额；同一明细禁止用新幂等键重复调整。
+  - 0046 双端迁移：`stock_bills.is_cost_adjust` 标记 + 部分索引；SQLite 重建 `stock_flows`（允许 adjust/0 数量、补 reversed/reversal_of 与仅允许冲销标记的触发器）和 `stock_bill_executions`（允许 adjust、保留 0031 stage 与 0045 flow refs）；PG 放开对应 CHECK、补 stock_flows 冲销标记列并替换 append-only 触发器的窄例外。
+  - 存储兼容：因历史 `stock_bills.bill_type` CHECK 不含 `cost_adjust`，落库复用 `'other_in'` + `is_cost_adjust=1`，读取和列表筛选还原真实类型；其他入库筛选排除成本调整单。
+  - **结账 API**：`GET /api/v2/accounting-periods?from=YYYY-MM&to=YYYY-MM`（所有登录操作员可读）、`POST /api/v2/accounting-periods/{period}/close|reopen`（仅 admin）；close/reopen 幂等，reopen 必须填写原因。0046 新增 `accounting_period_audits`，期间状态变更与统一 `audit_logs` 在同一事务写入，重复操作不重复审计。
+  - **跨期控制**：创建（支持可选 `bill_date` 补录历史月份）、状态提交/审核/作废、执行、在途到货、盘点重算均检查单据业务月份；旧采购收货/销售发货的共享过账入口检查当前 UTC 月份。幂等创建/状态/执行重放放行，失败事务不写订单或库存。
+  - 验证：SQLite `opening` 7/7（含成本调整数量不变/均价与金额更新/adjust 零数量流水）、`accounting_periods_v2` 2/2；PG 期间与成本调整 ignored 2/2；真实 HTTP 新增“历史月份关账→补单/提交 409、无原因反结账 400、反结账后成本调整成功、双审计”场景通过；application 权限/原因测试通过。
 - **本任务剩余范围**:
-  - 只调金额不调数量的成本调整单（direction='adjust'）。
-  - 会计期间结账/反结账 API，跨期补单控制与审计；明确已有 `accounting_periods` 表的迁移复用，不重复建表。
+  - 将已有 `reverse_execute_stock_bill` 接到服务/HTTP 反审核入口，恢复单据执行数量与状态；按 TR-10.2 拦截已结账期间及存在后续成本消耗的反审核。当前数据库反向过账函数已存在，但尚无应用层调用方与完整端到端回归。
 - **Description**:
   - 实现销售退货按原出库成本回冲、采购退货按原入库成本冲减，并关联来源明细。
   - 实现只调金额不调数量的成本调整单、反关闭/反审核前置检查和反向流水；原流水只标记冲销关系，不删除。

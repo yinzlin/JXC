@@ -3,6 +3,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateStockBillRequest {
     pub bill_type: String,
+    /// Optional business timestamp; backdated documents are subject to the
+    /// accounting-period lock. Defaults to the current UTC time.
+    pub bill_date: Option<chrono::DateTime<chrono::Utc>>,
     pub warehouse_id: Option<Uuid>,
     pub target_warehouse_id: Option<Uuid>,
     /// Set for an in-transit transfer; stock ships to this virtual warehouse

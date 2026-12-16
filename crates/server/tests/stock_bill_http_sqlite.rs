@@ -3056,3 +3056,151 @@ fn check_gain_cost_policy_supports_specified_and_last_receipt() {
     // latest non-check receipt cost (3.5), not at the specified 4.25.
     assert_eq!(second.details[0].cost_amount.as_deref(), Some("3.5000"));
 }
+
+#[test]
+fn cost_adjust_http_and_accounting_period_close_reopen_audit() {
+    let server = TestServer::start();
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "PERIOD-A");
+    let (_, sku) = create_sku(&server, &admin);
+
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "period-receipt-create-0001",
+        json!({
+            "bill_type": "purchase_in",
+            "bill_date": "2026-11-15T00:00:00Z",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "quantity": "10", "unit_price": "2.5" }]
+        }),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "period-receipt");
+
+    let adjust: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "period-cost-adjust-create-0001",
+        json!({
+            "bill_type": "cost_adjust",
+            "bill_date": "2026-11-16T00:00:00Z",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "quantity": "1", "unit_price": "3.60" }]
+        }),
+    );
+    assert_eq!(adjust.bill_type, "cost_adjust");
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    let period = "2026-11".to_string();
+
+    let closed: jxc_contracts::AccountingPeriodDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/v2/accounting-periods/{period}/close"),
+        "period-close-key-0001",
+        json!({ "reason": "月结" }),
+    );
+    assert_eq!(closed.status, "closed");
+    let closed_again: jxc_contracts::AccountingPeriodDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/v2/accounting-periods/{period}/close"),
+        "period-close-key-0002",
+        json!({}),
+    );
+    assert_eq!(closed_again.status, "closed");
+
+    let blocked = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/submit", adjust.id),
+        "period-adjust-submit-blocked",
+        json!({}),
+    );
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    let blocked_create = server.write_response(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "period-create-blocked-0001",
+        json!({
+            "bill_type": "purchase_in",
+            "bill_date": "2026-11-20T00:00:00Z",
+            "warehouse_id": warehouse,
+            "lines": [{ "sku_id": sku, "quantity": "1", "unit_price": "2.5" }]
+        }),
+    );
+    assert_eq!(blocked_create.status(), StatusCode::CONFLICT);
+
+    let missing_reason = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/v2/accounting-periods/{period}/reopen"),
+        "period-reopen-no-reason",
+        json!({}),
+    );
+    assert_eq!(missing_reason.status(), StatusCode::BAD_REQUEST);
+
+    let reopened: jxc_contracts::AccountingPeriodDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/v2/accounting-periods/{period}/reopen"),
+        "period-reopen-key-0001",
+        json!({ "reason": "补录成本调整单" }),
+    );
+    assert_eq!(reopened.status, "open");
+    approve(&server, &admin, &adjust, "period-adjust");
+    let adjusted = execute_lines(&server, &admin, &adjust, "period-adjust-execute", json!([]));
+    assert_eq!(adjusted.status, "closed");
+
+    let (stock, flow, audit_count, app_audit_count) = runtime.block_on(async {
+        let stock: (i64, i64, i64) =
+            sqlx::query_as("SELECT qty,avg_cost,total_amount FROM stocks WHERE sku_id=?1")
+                .bind(sku.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let flow: (String, i64) = sqlx::query_as(
+            "SELECT direction,qty FROM stock_flows WHERE bill_id=?1 AND direction='adjust'",
+        )
+        .bind(adjust.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let audit_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM accounting_period_audits WHERE period=?1")
+                .bind(&period)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let app_audit_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs \
+             WHERE object_type='accounting_period' AND object_id=?1",
+        )
+        .bind(&period)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        (stock, flow, audit_count, app_audit_count)
+    });
+    assert_eq!(stock, (100_000, 3_600_000, 360_000));
+    assert_eq!(flow, ("adjust".to_string(), 0));
+    assert_eq!(audit_count, 2, "重复结账不重复审计");
+    assert_eq!(app_audit_count, 2, "close/reopen 均进入统一审计");
+
+    let listed: jxc_contracts::AccountingPeriodListResponse = decode(server.get_response(
+        &admin,
+        &format!("/api/v2/accounting-periods?from={period}&to={period}"),
+    ));
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].status, "open");
+    runtime.block_on(pool.close());
+}

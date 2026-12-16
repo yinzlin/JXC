@@ -52,16 +52,21 @@ impl StockBillRepository for SqliteStockBillRepository {
             &bill.id.to_string(),
         )
         .await?;
+        if let Some(closed_period) =
+            closed_period_for_date(&mut tx, bill.tenant_id, bill.bill_date).await?
+        {
+            return Err(closed_period_error(&closed_period));
+        }
         sqlx::query(
             "INSERT INTO stock_bills \
              (id,tenant_id,bill_type,bill_no,bill_date,partner_id,warehouse_id, \
               target_warehouse_id,transit_warehouse_id,status,source_bill_id,source_doc_no, \
-              remark,reason,responsible_employee_id,version,created_at,updated_at) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+              remark,reason,responsible_employee_id,version,created_at,updated_at,is_cost_adjust) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         )
         .bind(bill.id.to_string())
         .bind(bill.tenant_id.to_string())
-        .bind(bill.bill_type.as_str())
+        .bind(stored_bill_type(bill.bill_type))
         .bind(&bill.bill_no)
         .bind(support::timestamp(bill.bill_date))
         .bind(bill.partner_id.map(|id| id.to_string()))
@@ -77,6 +82,7 @@ impl StockBillRepository for SqliteStockBillRepository {
         .bind(bill.version)
         .bind(support::timestamp(bill.created_at))
         .bind(support::timestamp(bill.updated_at))
+        .bind(i64::from(bill.bill_type == StockBillType::CostAdjust))
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
@@ -170,6 +176,11 @@ impl StockBillRepository for SqliteStockBillRepository {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(existing);
         }
+        if let Some(closed_period) =
+            closed_period_for_bill(&mut tx, bill.tenant_id, bill.id).await?
+        {
+            return Err(closed_period_error(&closed_period));
+        }
         reserve_bill_key(
             &mut tx,
             bill.tenant_id,
@@ -250,9 +261,7 @@ impl StockBillRepository for SqliteStockBillRepository {
         if let Some(closed_period) =
             closed_period_for_bill(&mut tx, tenant_id, command.bill_id).await?
         {
-            return Err(AppError::conflict(format!(
-                "会计期间 {closed_period} 已结账，无法执行单据，请反结账后重试或联系管理员"
-            )));
+            return Err(closed_period_error(&closed_period));
         }
 
         if !matches!(
@@ -278,10 +287,26 @@ impl StockBillRepository for SqliteStockBillRepository {
             return Ok(result);
         }
 
+        let is_cost_adjust_type = bill.bill_type == StockBillType::CostAdjust;
         let requested: HashMap<StockBillDetailId, Qty4> = if command.lines.is_empty() {
             bill.details
                 .iter()
-                .map(|line| (line.id, line.remaining_quantity().unwrap_or(Qty4::ZERO)))
+                .map(|line| {
+                    (
+                        line.id,
+                        if is_cost_adjust_type {
+                            // CostAdjust executes each line exactly once; the
+                            // nominal quantity is not used by the ledger.
+                            if line.executed_quantity.raw() == 0 {
+                                line.quantity
+                            } else {
+                                Qty4::ZERO
+                            }
+                        } else {
+                            line.remaining_quantity().unwrap_or(Qty4::ZERO)
+                        },
+                    )
+                })
                 .filter(|(_, qty)| qty.raw() > 0)
                 .collect()
         } else {
@@ -298,6 +323,7 @@ impl StockBillRepository for SqliteStockBillRepository {
         let direction = match bill.bill_type.direction() {
             BillDirection::In => LedgerDirection::In,
             BillDirection::Out => LedgerDirection::Out,
+            BillDirection::Adjust => LedgerDirection::Adjust,
             BillDirection::Mixed => {
                 return Err(AppError::validation(
                     "调拨/盘点/报损必须使用专用执行路径，不能按单一方向过账",
@@ -309,10 +335,24 @@ impl StockBillRepository for SqliteStockBillRepository {
             .ok_or_else(|| AppError::validation("单据缺少记账仓库"))?;
 
         for line in &mut bill.details {
+            let is_cost_adjust = bill.bill_type == StockBillType::CostAdjust;
             let Some(&quantity) = requested.get(&line.id) else {
                 continue;
             };
-            if quantity.raw() <= 0 || quantity > line.remaining_quantity()? {
+            if is_cost_adjust {
+                if line.executed_quantity.raw() > 0 {
+                    return Err(AppError::conflict(format!(
+                        "成本调整行 {} 已执行，不能重复调整；如需更正请新建调整单或反审核原单",
+                        line.line_no
+                    )));
+                }
+                if line.unit_price.is_none() {
+                    return Err(AppError::validation(format!(
+                        "成本调整行 {} 必须在 unit_price 中给出目标新均价",
+                        line.line_no
+                    )));
+                }
+            } else if quantity.raw() <= 0 || quantity > line.remaining_quantity()? {
                 return Err(AppError::validation(format!(
                     "单据行 {} 的执行数量超过剩余数量",
                     line.line_no
@@ -326,7 +366,9 @@ impl StockBillRepository for SqliteStockBillRepository {
                 expire_date: line.expire_date,
                 direction,
                 movement_type: bill.bill_type.as_str().into(),
-                quantity,
+                // CostAdjust never moves quantity even if the detail carried
+                // a nominal quantity for approval/documentation purposes.
+                quantity: if is_cost_adjust { Qty4::ZERO } else { quantity },
                 unit_cost: line.unit_price.unwrap_or(Price6::ZERO),
                 cost_override: None,
                 allow_negative_stock: false,
@@ -347,11 +389,20 @@ impl StockBillRepository for SqliteStockBillRepository {
                     .unwrap_or(Money4::ZERO)
                     .checked_add(posted.cost_amount)?,
             );
-            line.record_execution(quantity)?;
-            line.cost_price = Some(Price6::from_amount_and_qty(
-                line.cost_amount.unwrap_or(Money4::ZERO),
-                line.executed_quantity,
-            )?);
+            // A cost-adjust line is a one-shot operation. Ignore the nominal
+            // quantity supplied in ExecuteStockBillLine for completion too.
+            let execution_qty = if is_cost_adjust {
+                line.quantity
+            } else {
+                quantity
+            };
+            line.record_execution(execution_qty)?;
+            if line.executed_quantity.raw() > 0 {
+                line.cost_price = Some(Price6::from_amount_and_qty(
+                    line.cost_amount.unwrap_or(Money4::ZERO),
+                    line.executed_quantity,
+                )?);
+            }
             sqlx::query(
                 "UPDATE stock_bill_details SET executed_qty=?3,cost_price=?4,cost_amount=?5 \
                  WHERE tenant_id=?1 AND id=?2",
@@ -375,7 +426,7 @@ impl StockBillRepository for SqliteStockBillRepository {
             .bind(bill.id.to_string())
             .bind(line.id.to_string())
             .bind(direction.as_str())
-            .bind(quantity.raw())
+            .bind(if is_cost_adjust { 0 } else { quantity.raw() })
             .bind(posted.cost_amount.raw())
             .bind(&command.idempotency_key)
             .bind(support::timestamp(bill.updated_at))
@@ -529,6 +580,11 @@ impl StockBillRepository for SqliteStockBillRepository {
             // update is performed on this path.
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(bill);
+        }
+        if let Some(closed_period) =
+            closed_period_for_bill(&mut tx, tenant_id, command.bill_id).await?
+        {
+            return Err(closed_period_error(&closed_period));
         }
         if !matches!(
             bill.status,
@@ -778,6 +834,9 @@ impl StockBillRepository for SqliteStockBillRepository {
         if bill.bill_type != StockBillType::Check {
             return Err(AppError::validation("只有盘点单可以重算快照"));
         }
+        if let Some(closed_period) = closed_period_for_bill(&mut tx, tenant_id, bill_id).await? {
+            return Err(closed_period_error(&closed_period));
+        }
         if !matches!(
             bill.status,
             StockBillStatus::Submitted | StockBillStatus::Approved
@@ -944,9 +1003,14 @@ fn push_filters(
     }
     separated.push_unseparated("))");
     if let Some(bill_type) = filter.bill_type {
-        query
-            .push(" AND b.bill_type=")
-            .push_bind(bill_type.as_str());
+        if bill_type == StockBillType::CostAdjust {
+            query.push(" AND b.is_cost_adjust=1");
+        } else {
+            query
+                .push(" AND b.bill_type=")
+                .push_bind(bill_type.as_str())
+                .push(" AND b.is_cost_adjust=0");
+        }
     }
     if let Some(status) = filter.status {
         query.push(" AND b.status=").push_bind(status.as_str());
@@ -1055,6 +1119,7 @@ async fn execute_special(
                 .and_then(|direction| match direction {
                     BillDirection::In => Some(LedgerDirection::In),
                     BillDirection::Out => Some(LedgerDirection::Out),
+                    BillDirection::Adjust => Some(LedgerDirection::Adjust),
                     BillDirection::Mixed => None,
                 })
                 .ok_or_else(|| AppError::validation("报损明细方向无效"))?,
@@ -1673,6 +1738,40 @@ async fn closed_period_for_bill(
     Ok(period)
 }
 
+async fn closed_period_for_date(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    date: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<String>, AppError> {
+    let period = date.format("%Y-%m").to_string();
+    let closed: Option<String> = sqlx::query_scalar(
+        "SELECT period FROM accounting_periods \
+         WHERE tenant_id=?1 AND period=?2 AND status='closed'",
+    )
+    .bind(tenant_id.to_string())
+    .bind(&period)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    Ok(closed)
+}
+
+fn closed_period_error(period: &str) -> AppError {
+    AppError::conflict(format!(
+        "会计期间 {period} 已结账，禁止新增或修改单据，请反结账后重试或联系管理员"
+    ))
+}
+
+fn stored_bill_type(bill_type: StockBillType) -> &'static str {
+    if bill_type == StockBillType::CostAdjust {
+        // SQLite's historical stock_bills CHECK does not include cost_adjust;
+        // is_cost_adjust=1 preserves the real type on read.
+        StockBillType::OtherIn.as_str()
+    } else {
+        bill_type.as_str()
+    }
+}
+
 fn map_bill(
     row: &sqlx::sqlite::SqliteRow,
     details: Vec<StockBillDetail>,
@@ -1687,7 +1786,16 @@ fn map_bill(
         "void" => StockBillStatus::Void,
         other => return Err(DomainError::infrastructure(format!("未知单据状态 {other}")).into()),
     };
-    let bill_type = StockBillType::parse(&support::text(row, "bill_type")?)?;
+    let stored_type = StockBillType::parse(&support::text(row, "bill_type")?)?;
+    let is_cost_adjust = row
+        .try_get::<i64, _>("is_cost_adjust")
+        .map_err(InfraError::from)?
+        != 0;
+    let bill_type = if is_cost_adjust {
+        StockBillType::CostAdjust
+    } else {
+        stored_type
+    };
     Ok(StockBill {
         id: parse_uuid(row, "id")?.into(),
         tenant_id: parse_uuid(row, "tenant_id")?.into(),

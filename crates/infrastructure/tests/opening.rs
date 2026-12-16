@@ -654,6 +654,99 @@ mod sqlite {
 
         fixture.pool.close().await;
     }
+
+    #[tokio::test]
+    async fn cost_adjust_changes_avg_cost_without_moving_quantity() {
+        use jxc_application::{ExecuteStockBill, StockBillRepository};
+        use jxc_infrastructure::SqliteStockBillRepository;
+
+        let fixture = fixture().await;
+        let writer = SqliteOpeningWriter::new(fixture.pool.clone());
+        writer
+            .initialize(&initialization(&fixture), "opening-before-adjust")
+            .await
+            .unwrap();
+
+        let tenant_str = fixture.tenant_id.to_string();
+        let sku_str = fixture.sku_id.to_string();
+
+        // Before: qty=12.5 (125000), avg_cost=2.40 (2400000), amount=30 (300000)
+        let before: (i64, i64, i64) = sqlx::query_as(
+            "SELECT qty, avg_cost, total_amount FROM stocks WHERE tenant_id=?1 AND sku_id=?2",
+        )
+        .bind(&tenant_str)
+        .bind(&sku_str)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(before, (125_000, 2_400_000, 300_000));
+
+        // CostAdjust: target new avg_cost = 3.60 (3600000); nominal qty 1.
+        let repo = SqliteStockBillRepository::new(fixture.pool.clone());
+        let detail = StockBillDetail::new(
+            fixture.tenant_id,
+            StockBillId::new(),
+            1,
+            fixture.sku_id,
+            None,
+            Qty4::from_raw(10_000),
+            Some(Price6::from_raw(3_600_000)),
+        )
+        .unwrap();
+        let mut bill = StockBill::new(
+            fixture.tenant_id,
+            StockBillType::CostAdjust,
+            "CA-001".to_string(),
+            Some(fixture.warehouse.id),
+            None,
+            vec![detail],
+        )
+        .unwrap();
+        repo.create(&bill, "ca-create").await.unwrap();
+        bill.transition(StockBillStatus::Submitted).unwrap();
+        repo.save_status(&bill, "ca-submit").await.unwrap();
+        bill.version += 1;
+        bill.transition(StockBillStatus::Approved).unwrap();
+        repo.save_status(&bill, "ca-approve").await.unwrap();
+
+        repo.execute(
+            fixture.tenant_id,
+            ExecuteStockBill {
+                bill_id: bill.id,
+                lines: vec![],
+                idempotency_key: "ca-execute".into(),
+                release_expired: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        let after: (i64, i64, i64) = sqlx::query_as(
+            "SELECT qty, avg_cost, total_amount FROM stocks WHERE tenant_id=?1 AND sku_id=?2",
+        )
+        .bind(&tenant_str)
+        .bind(&sku_str)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(after.0, 125_000, "数量不变");
+        assert_eq!(after.1, 3_600_000, "均价调整为 3.60");
+        assert_eq!(after.2, 450_000, "total = 12.5 × 3.60 = 45.00");
+
+        // stock_flows records direction='adjust' with qty=0
+        let flow: (String, i64) = sqlx::query_as(
+            "SELECT direction, qty FROM stock_flows WHERE tenant_id=?1 AND sku_id=?2 AND direction='adjust'",
+        )
+        .bind(&tenant_str)
+        .bind(&sku_str)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(flow.0, "adjust");
+        assert_eq!(flow.1, 0, "调整流水不移动数量");
+
+        fixture.pool.close().await;
+    }
 }
 
 #[cfg(feature = "postgres")]

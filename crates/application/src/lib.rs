@@ -1,3 +1,5 @@
+mod accounting_period_service;
+mod accounting_periods;
 mod auth;
 mod error;
 mod events;
@@ -19,6 +21,8 @@ mod stock_query;
 mod stock_reconciliation;
 mod stock_reservations;
 
+pub use accounting_period_service::*;
+pub use accounting_periods::*;
 pub use auth::*;
 pub use error::AppError;
 pub use events::*;

@@ -19,10 +19,15 @@ pub enum StockBillType {
     Damage,
     OtherIn,
     OtherOut,
+    /// Adjusts the cost (total_amount / avg_cost) of an existing SKU without
+    /// moving any quantity. The detail carries the **target new avg_cost** in
+    /// `unit_price`; its nominal quantity is used only for completion state
+    /// and is ignored by the ledger.
+    CostAdjust,
 }
 
 impl StockBillType {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::PurchaseIn,
         Self::SaleOut,
         Self::MaterialOut,
@@ -34,6 +39,7 @@ impl StockBillType {
         Self::Damage,
         Self::OtherIn,
         Self::OtherOut,
+        Self::CostAdjust,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -49,6 +55,7 @@ impl StockBillType {
             Self::Damage => "damage",
             Self::OtherIn => "other_in",
             Self::OtherOut => "other_out",
+            Self::CostAdjust => "cost_adjust",
         }
     }
 
@@ -68,6 +75,7 @@ impl StockBillType {
                 BillDirection::Out
             }
             Self::Transfer | Self::Check | Self::Damage => BillDirection::Mixed,
+            Self::CostAdjust => BillDirection::Adjust,
         }
     }
 }
@@ -78,6 +86,8 @@ pub enum BillDirection {
     In,
     Out,
     Mixed,
+    /// Cost adjustment only — quantity stays the same, avg_cost / total_amount change.
+    Adjust,
 }
 
 impl BillDirection {
@@ -86,6 +96,7 @@ impl BillDirection {
             Self::In => "in",
             Self::Out => "out",
             Self::Mixed => "mixed",
+            Self::Adjust => "adjust",
         }
     }
 
@@ -384,6 +395,16 @@ impl StockBill {
 
     pub fn validate_operation_requirements(&self) -> Result<(), DomainError> {
         self.validate_transit()?;
+        if self.bill_type == StockBillType::CostAdjust {
+            if self.warehouse_id.is_none() {
+                return Err(DomainError::validation("成本调整单必须指定仓库"));
+            }
+            if self.details.iter().any(|line| line.unit_price.is_none()) {
+                return Err(DomainError::validation(
+                    "成本调整明细必须在 unit_price 中给出目标新均价",
+                ));
+            }
+        }
         if self.bill_type == StockBillType::Damage
             && (self.reason.as_deref().unwrap_or("").trim().is_empty()
                 || self.responsible_employee_id.is_none())

@@ -174,6 +174,9 @@ pub(crate) async fn post_in_transaction(
     let balance = CostBalance::new(quantity, total_amount, avg_cost);
     let balance = CostBalance { version, ..balance };
 
+    let old_qty = quantity;
+    let old_total = total_amount;
+
     let (next, movement) = match entry.direction {
         LedgerDirection::In => {
             MovingAverageCosting::receive(balance, entry.quantity, entry.unit_cost)
@@ -220,6 +223,26 @@ pub(crate) async fn post_in_transaction(
                 )
             }
         }
+        LedgerDirection::Adjust => {
+            // Cost adjustment: quantity stays the same, avg_cost / total_amount
+            // are replaced directly by the target values carried on the entry.
+            // flow qty is zero; cost_flow.amount records the delta.
+            if old_qty.raw() <= 0 {
+                return Err(AppError::validation("零库存或负库存批次不能进行成本调整"));
+            }
+            let new_cost = entry.unit_cost;
+            new_cost.require_non_negative()?;
+            let new_total = Money4::from_qty_and_price(old_qty, new_cost)?;
+            let next_balance = CostBalance::new(old_qty, new_total, new_cost);
+            let delta = new_total.checked_sub(old_total)?;
+            let mv = jxc_domain::costing::CostMovement {
+                quantity: Qty4::ZERO,
+                unit_cost: new_cost,
+                amount: delta,
+                estimated: false,
+            };
+            Ok((next_balance, mv))
+        }
     }
     .map_err(AppError::from)?;
 
@@ -261,7 +284,7 @@ pub(crate) async fn post_in_transaction(
     .bind(&entry.batch_no)
     .bind(entry.direction.as_str())
     .bind(&entry.movement_type)
-    .bind(entry.quantity.raw())
+    .bind(movement.quantity.raw())
     .bind(next.quantity.raw())
     .bind(&entry.reference_type)
     .bind(&entry.reference_id)
@@ -287,7 +310,7 @@ pub(crate) async fn post_in_transaction(
     .bind(entry.sku_id.to_string())
     .bind(&entry.batch_no)
     .bind(entry.direction.as_str())
-    .bind(entry.quantity.raw())
+    .bind(movement.quantity.raw())
     .bind(movement.unit_cost.raw())
     .bind(movement.amount.raw())
     .bind(i64::from(movement.estimated))

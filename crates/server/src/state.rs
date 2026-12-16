@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use jxc_application::{
-    AuthService, CatalogService, DatabaseHealth, ExpiryNotificationService, ExternalMappingService,
-    FoundationService, GoodsService, InventoryService, MasterDataAuditService, MasterDataService,
-    OpeningService, PriceStrategyService, PurchaseService, SalesService, ScaleService,
-    StockBillService, StockQueryService, StockReservationService,
+    AccountingPeriodService, AuthService, CatalogService, DatabaseHealth,
+    ExpiryNotificationService, ExternalMappingService, FoundationService, GoodsService,
+    InventoryService, MasterDataAuditService, MasterDataService, OpeningService,
+    PriceStrategyService, PurchaseService, SalesService, ScaleService, StockBillService,
+    StockQueryService, StockReservationService,
 };
 use jxc_domain::{AuditLogRepository, SessionRepository};
 
@@ -24,6 +25,7 @@ pub struct AppState {
     pub scale: Arc<ScaleService>,
     pub price_strategy: Arc<PriceStrategyService>,
     pub stock_bills: Arc<StockBillService>,
+    pub accounting_periods: Arc<AccountingPeriodService>,
     pub goods: Arc<GoodsService>,
     pub external_mappings: Arc<ExternalMappingService>,
     pub stock_query: Arc<StockQueryService>,

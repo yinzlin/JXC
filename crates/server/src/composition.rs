@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use jxc_application::{
-    AdminBootstrap, AppError, AuthService, CatalogService, DatabaseHealth,
+    AccountingPeriodService, AdminBootstrap, AppError, AuthService, CatalogService, DatabaseHealth,
     DefaultDocumentNumberGenerator, DefaultPriceStrategy, DocumentNumberGenerator,
     ExpiryNotificationRepository, ExpiryNotificationService, ExternalMappingService,
     FoundationService, GoodsService, InventoryService, MasterDataAuditService, MasterDataService,
@@ -247,6 +247,7 @@ struct RepositoryHandles {
     price_strategy: Arc<dyn jxc_domain::PriceStrategyRepository>,
     warehouse_scopes: Arc<dyn WarehouseScopeRepository>,
     stock_bill_repository: Arc<dyn jxc_application::StockBillRepository>,
+    accounting_period_repository: Arc<dyn jxc_application::AccountingPeriodRepository>,
     goods: Arc<dyn GoodsRepository>,
     units: Arc<dyn UnitRepository>,
     external_mappings: Arc<dyn ExternalMappingRepository>,
@@ -283,6 +284,9 @@ impl RepositoryHandles {
             stock_bill_repository: Arc::new(jxc_infrastructure::PgStockBillRepository::new(
                 repositories.pool.clone(),
             )),
+            accounting_period_repository: Arc::new(
+                jxc_infrastructure::PgAccountingPeriodRepository::new(repositories.pool.clone()),
+            ),
             goods: Arc::new(jxc_infrastructure::PgGoodsRepository::new(
                 repositories.pool.clone(),
             )),
@@ -333,6 +337,11 @@ impl RepositoryHandles {
             stock_bill_repository: Arc::new(jxc_infrastructure::SqliteStockBillRepository::new(
                 repositories.pool().clone(),
             )),
+            accounting_period_repository: Arc::new(
+                jxc_infrastructure::SqliteAccountingPeriodRepository::new(
+                    repositories.pool().clone(),
+                ),
+            ),
             goods: Arc::new(jxc_infrastructure::SqliteGoodsRepository::new(
                 repositories.pool().clone(),
             )),
@@ -387,6 +396,9 @@ async fn assemble_state(
         repositories.warehouse_scopes.clone(),
         numbers.clone(),
         repositories.audit_logs.clone(),
+    ));
+    let accounting_periods = Arc::new(AccountingPeriodService::new(
+        repositories.accounting_period_repository,
     ));
     let goods = Arc::new(GoodsService::new(
         repositories.goods.clone(),
@@ -463,6 +475,7 @@ async fn assemble_state(
             repositories.catalog.clone(),
         )),
         stock_bills,
+        accounting_periods,
         goods,
         external_mappings,
         stock_query,

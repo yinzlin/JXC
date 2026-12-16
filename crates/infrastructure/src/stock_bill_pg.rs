@@ -31,6 +31,7 @@ struct BillRow {
     id: Uuid,
     tenant_id: Uuid,
     bill_type: String,
+    is_cost_adjust: bool,
     bill_no: String,
     bill_date: DateTime<Utc>,
     partner_id: Option<Uuid>,
@@ -127,17 +128,24 @@ impl StockBillRepository for PgStockBillRepository {
             return Ok(existing);
         }
 
+        if let Some(closed_period) =
+            closed_period_for_date(&mut tx, bill.tenant_id, bill.bill_date).await?
+        {
+            return Err(closed_period_error(&closed_period));
+        }
+
         let version = bill_version(bill.version)?;
         sqlx::query(
             "INSERT INTO stock_bills \
              (id,tenant_id,bill_type,bill_no,bill_date,partner_id,warehouse_id, \
               target_warehouse_id,transit_warehouse_id,status,source_bill_id,legacy_order_id, \
-              source_doc_no,remark,reason,responsible_employee_id,version,created_at,updated_at) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+              source_doc_no,remark,reason,responsible_employee_id,version,created_at,updated_at, \
+              is_cost_adjust) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
         )
         .bind(bill.id.as_uuid())
         .bind(bill.tenant_id.as_uuid())
-        .bind(bill.bill_type.as_str())
+        .bind(stored_bill_type(bill.bill_type))
         .bind(&bill.bill_no)
         .bind(bill.bill_date)
         .bind(bill.partner_id.map(|id| id.as_uuid()))
@@ -154,6 +162,7 @@ impl StockBillRepository for PgStockBillRepository {
         .bind(version)
         .bind(bill.created_at)
         .bind(bill.updated_at)
+        .bind(bill.bill_type == StockBillType::CostAdjust)
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
@@ -241,6 +250,12 @@ impl StockBillRepository for PgStockBillRepository {
             return Ok(existing);
         }
 
+        if let Some(closed_period) =
+            closed_period_for_bill(&mut tx, bill.tenant_id, bill.id).await?
+        {
+            return Err(closed_period_error(&closed_period));
+        }
+
         let current = load_bill(&mut tx, bill.tenant_id, bill.id)
             .await?
             .ok_or_else(|| AppError::not_found("库存单据不存在"))?;
@@ -310,9 +325,7 @@ impl StockBillRepository for PgStockBillRepository {
         if let Some(closed_period) =
             closed_period_for_bill(&mut tx, tenant_id, command.bill_id).await?
         {
-            return Err(AppError::conflict(format!(
-                "会计期间 {closed_period} 已结账，无法执行单据，请反结账后重试或联系管理员"
-            )));
+            return Err(closed_period_error(&closed_period));
         }
 
         if !matches!(
@@ -339,10 +352,24 @@ impl StockBillRepository for PgStockBillRepository {
             return Ok(result);
         }
 
+        let is_cost_adjust_type = bill.bill_type == StockBillType::CostAdjust;
         let requested: HashMap<StockBillDetailId, Qty4> = if command.lines.is_empty() {
             bill.details
                 .iter()
-                .map(|line| (line.id, line.remaining_quantity().unwrap_or(Qty4::ZERO)))
+                .map(|line| {
+                    (
+                        line.id,
+                        if is_cost_adjust_type {
+                            if line.executed_quantity.raw() == 0 {
+                                line.quantity
+                            } else {
+                                Qty4::ZERO
+                            }
+                        } else {
+                            line.remaining_quantity().unwrap_or(Qty4::ZERO)
+                        },
+                    )
+                })
                 .filter(|(_, quantity)| quantity.raw() > 0)
                 .collect()
         } else {
@@ -377,6 +404,7 @@ impl StockBillRepository for PgStockBillRepository {
         let direction = match bill.bill_type.direction() {
             BillDirection::In => LedgerDirection::In,
             BillDirection::Out => LedgerDirection::Out,
+            BillDirection::Adjust => LedgerDirection::Adjust,
             BillDirection::Mixed => {
                 return Err(AppError::validation(
                     "调拨/盘点/报损必须使用专用执行路径，不能按单一方向过账",
@@ -390,13 +418,27 @@ impl StockBillRepository for PgStockBillRepository {
         let mut executed_any = false;
 
         for line in &mut bill.details {
+            let is_cost_adjust = bill.bill_type == StockBillType::CostAdjust;
             let Some(&quantity) = requested.get(&line.id) else {
                 continue;
             };
             if execution_exists(&mut tx, tenant_id, &command.idempotency_key, line.id).await? {
                 continue;
             }
-            if quantity.raw() <= 0 || quantity > line.remaining_quantity()? {
+            if is_cost_adjust {
+                if line.executed_quantity.raw() > 0 {
+                    return Err(AppError::conflict(format!(
+                        "成本调整行 {} 已执行，不能重复调整；如需更正请新建调整单或反审核原单",
+                        line.line_no
+                    )));
+                }
+                if line.unit_price.is_none() {
+                    return Err(AppError::validation(format!(
+                        "成本调整行 {} 必须在 unit_price 中给出目标新均价",
+                        line.line_no
+                    )));
+                }
+            } else if quantity.raw() <= 0 || quantity > line.remaining_quantity()? {
                 return Err(AppError::validation(format!(
                     "单据行 {} 的执行数量超过剩余数量",
                     line.line_no
@@ -411,7 +453,7 @@ impl StockBillRepository for PgStockBillRepository {
                 expire_date: line.expire_date,
                 direction,
                 movement_type: bill.bill_type.as_str().into(),
-                quantity,
+                quantity: if is_cost_adjust { Qty4::ZERO } else { quantity },
                 unit_cost: line.unit_price.unwrap_or(Price6::ZERO),
                 cost_override: None,
                 allow_negative_stock: false,
@@ -432,11 +474,17 @@ impl StockBillRepository for PgStockBillRepository {
                     .unwrap_or(Money4::ZERO)
                     .checked_add(posted.cost_amount)?,
             );
-            line.record_execution(quantity)?;
-            line.cost_price = Some(Price6::from_amount_and_qty(
-                line.cost_amount.unwrap_or(Money4::ZERO),
-                line.executed_quantity,
-            )?);
+            line.record_execution(if is_cost_adjust {
+                line.quantity
+            } else {
+                quantity
+            })?;
+            if line.executed_quantity.raw() > 0 {
+                line.cost_price = Some(Price6::from_amount_and_qty(
+                    line.cost_amount.unwrap_or(Money4::ZERO),
+                    line.executed_quantity,
+                )?);
+            }
 
             let updated = sqlx::query(
                 "UPDATE stock_bill_details SET executed_qty=$3,cost_price=$4,cost_amount=$5 \
@@ -465,7 +513,11 @@ impl StockBillRepository for PgStockBillRepository {
             .bind(bill.id.as_uuid())
             .bind(line.id.as_uuid())
             .bind(direction.as_str())
-            .bind(quantity.to_decimal())
+            .bind(if is_cost_adjust {
+                Decimal::ZERO
+            } else {
+                quantity.to_decimal()
+            })
             .bind(posted.cost_amount.to_decimal())
             .bind(&command.idempotency_key)
             .bind(executed_at)
@@ -615,6 +667,11 @@ impl StockBillRepository for PgStockBillRepository {
         if existing > 0 {
             tx.commit().await.map_err(InfraError::from)?;
             return Ok(bill);
+        }
+        if let Some(closed_period) =
+            closed_period_for_bill(&mut tx, tenant_id, command.bill_id).await?
+        {
+            return Err(closed_period_error(&closed_period));
         }
         if !matches!(
             bill.status,
@@ -860,6 +917,9 @@ impl StockBillRepository for PgStockBillRepository {
         if bill.bill_type != StockBillType::Check {
             return Err(AppError::validation("只有盘点单可以重算快照"));
         }
+        if let Some(closed_period) = closed_period_for_bill(&mut tx, tenant_id, bill_id).await? {
+            return Err(closed_period_error(&closed_period));
+        }
         if !matches!(
             bill.status,
             StockBillStatus::Submitted | StockBillStatus::Approved
@@ -1023,9 +1083,14 @@ fn push_filters(
     }
     separated.push_unseparated("))");
     if let Some(bill_type) = filter.bill_type {
-        query
-            .push(" AND b.bill_type=")
-            .push_bind(bill_type.as_str());
+        if bill_type == StockBillType::CostAdjust {
+            query.push(" AND b.is_cost_adjust=TRUE");
+        } else {
+            query
+                .push(" AND b.bill_type=")
+                .push_bind(bill_type.as_str())
+                .push(" AND b.is_cost_adjust=FALSE");
+        }
     }
     if let Some(status) = filter.status {
         query.push(" AND b.status=").push_bind(status.as_str());
@@ -1134,6 +1199,7 @@ async fn execute_special(
                 .and_then(|direction| match direction {
                     BillDirection::In => Some(LedgerDirection::In),
                     BillDirection::Out => Some(LedgerDirection::Out),
+                    BillDirection::Adjust => Some(LedgerDirection::Adjust),
                     BillDirection::Mixed => None,
                 })
                 .ok_or_else(|| AppError::validation("报损明细方向无效"))?,
@@ -1697,6 +1763,14 @@ async fn load_details(
     rows.into_iter().map(map_detail).collect()
 }
 
+fn stored_bill_type(bill_type: StockBillType) -> &'static str {
+    if bill_type == StockBillType::CostAdjust {
+        StockBillType::OtherIn.as_str()
+    } else {
+        bill_type.as_str()
+    }
+}
+
 fn map_bill(row: BillRow, details: Vec<StockBillDetail>) -> Result<StockBill, AppError> {
     let status = match row.status.as_str() {
         "draft" => StockBillStatus::Draft,
@@ -1710,7 +1784,11 @@ fn map_bill(row: BillRow, details: Vec<StockBillDetail>) -> Result<StockBill, Ap
     Ok(StockBill {
         id: row.id.into(),
         tenant_id: row.tenant_id.into(),
-        bill_type: StockBillType::parse(&row.bill_type)?,
+        bill_type: if row.is_cost_adjust {
+            StockBillType::CostAdjust
+        } else {
+            StockBillType::parse(&row.bill_type)?
+        },
         bill_no: row.bill_no,
         bill_date: row.bill_date,
         partner_id: row.partner_id.map(Into::into),
@@ -1812,6 +1890,30 @@ async fn closed_period_for_bill(
     .await
     .map_err(InfraError::from)?;
     Ok(period)
+}
+
+async fn closed_period_for_date(
+    tx: &mut PgConnection,
+    tenant_id: TenantId,
+    date: DateTime<Utc>,
+) -> Result<Option<String>, AppError> {
+    let period = date.format("%Y-%m").to_string();
+    let closed: Option<String> = sqlx::query_scalar(
+        "SELECT period FROM accounting_periods \
+         WHERE tenant_id=$1 AND period=$2 AND status='closed'",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(&period)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    Ok(closed)
+}
+
+fn closed_period_error(period: &str) -> AppError {
+    AppError::conflict(format!(
+        "会计期间 {period} 已结账，禁止新增或修改单据，请反结账后重试或联系管理员"
+    ))
 }
 
 async fn post_bill_entry(
@@ -1936,6 +2038,23 @@ async fn post_bill_entry(
                 )
             }
         }
+        LedgerDirection::Adjust => {
+            if stock.quantity.raw() <= 0 {
+                return Err(AppError::validation("零库存或负库存批次不能进行成本调整"));
+            }
+            let new_cost = entry.unit_cost;
+            new_cost.require_non_negative()?;
+            let new_total = Money4::from_qty_and_price(stock.quantity, new_cost)?;
+            let next_balance = CostBalance::new(stock.quantity, new_total, new_cost);
+            let delta = new_total.checked_sub(stock.total_amount)?;
+            let mv = jxc_domain::costing::CostMovement {
+                quantity: Qty4::ZERO,
+                unit_cost: new_cost,
+                amount: delta,
+                estimated: false,
+            };
+            Ok((next_balance, mv))
+        }
     }
     .map_err(AppError::from)?;
 
@@ -1975,7 +2094,11 @@ async fn post_bill_entry(
     .bind(&entry.batch_no)
     .bind(entry.direction.as_str())
     .bind(&entry.movement_type)
-    .bind(entry.quantity.to_decimal())
+    .bind(if entry.direction == LedgerDirection::Adjust {
+        Qty4::ZERO.to_decimal()
+    } else {
+        entry.quantity.to_decimal()
+    })
     .bind(next.quantity.to_decimal())
     .bind(&entry.reference_type)
     .bind(&entry.reference_id)
@@ -2001,7 +2124,11 @@ async fn post_bill_entry(
     .bind(entry.sku_id.as_uuid())
     .bind(&entry.batch_no)
     .bind(entry.direction.as_str())
-    .bind(entry.quantity.to_decimal())
+    .bind(if entry.direction == LedgerDirection::Adjust {
+        Qty4::ZERO.to_decimal()
+    } else {
+        entry.quantity.to_decimal()
+    })
     .bind(movement.unit_cost.to_decimal())
     .bind(movement.amount.to_decimal())
     .bind(movement.estimated)

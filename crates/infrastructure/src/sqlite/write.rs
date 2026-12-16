@@ -1290,6 +1290,24 @@ async fn post_legacy_order_line(
     let quantity = Qty4::from_decimal(base_quantity)?;
     let unit_price = Price6::from_decimal(transaction_price)?;
     let now = Utc::now();
+    // Legacy purchase receipts / sales shipments create unified bills through
+    // this helper rather than StockBillRepository::execute. Enforce the same
+    // current-period lock here; the outer order operation has already handled
+    // idempotent replay before reaching this point.
+    let closed_period: Option<String> = sqlx::query_scalar(
+        "SELECT period FROM accounting_periods \
+         WHERE tenant_id=?1 AND period=substr(?2,1,7) AND status='closed'",
+    )
+    .bind(tenant_id.to_string())
+    .bind(timestamp(now))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    if let Some(period) = closed_period {
+        return Err(AppError::conflict(format!(
+            "会计期间 {period} 已结账，禁止新增或修改单据，请反结账后重试或联系管理员"
+        )));
+    }
     let direction = match context.kind {
         LegacyOrderKind::Purchase => LedgerDirection::In,
         LegacyOrderKind::Sales => LedgerDirection::Out,

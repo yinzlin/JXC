@@ -251,6 +251,19 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
             "/stock-bills/{id}/receive-transit",
             post(receive_transit_stock_bill),
         )
+        .route("/v2/accounting-periods", get(list_accounting_periods))
+        .route(
+            "/v2/accounting-periods/{period}",
+            get(get_accounting_period),
+        )
+        .route(
+            "/v2/accounting-periods/{period}/close",
+            post(close_accounting_period),
+        )
+        .route(
+            "/v2/accounting-periods/{period}/reopen",
+            post(reopen_accounting_period),
+        )
         .route("/v2/expiry-alerts", get(list_expiry_alerts))
         .route("/v2/expiry-alerts/summary", get(expiry_alert_summary))
         .route(

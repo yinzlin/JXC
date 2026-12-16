@@ -124,6 +124,8 @@
 | POST | `/api/stock-bills/{id}/submit`、`/approve`、`/void`、`/execute`、`/recount` | 提交/审核/作废/执行/重算盘点快照 | 按类型、角色与仓库写权限 |
 | POST | `/api/stock-bills/{id}/receive-transit` | 在途调拨分批到货/差额核销 | 仓库/管理员及三仓权限 |
 | GET | `/api/stock-bills/count-policy` | 盘点冻结与盘盈成本策略 | 已登录 |
+| GET | `/api/v2/accounting-periods`、`/api/v2/accounting-periods/{YYYY-MM}` | 期间列表（可选 from/to）或单月状态；无记录月份为 implicit open | 已登录 |
+| POST | `/api/v2/accounting-periods/{YYYY-MM}/close`、`/reopen` | 结账/反结账；幂等，反结账必须在 JSON body 写 `reason` | 管理员；同事务审计 |
 | GET/POST | `/api/v2/stocks`、`/api/v2/stock-flows` | v2 批次库存/流水查询 | 可读仓库范围 |
 | GET | `/api/v2/stocks/reconciliation` | 数量/金额/逐笔余额只读对账 | 可读仓库范围 |
 | GET | `/api/v2/stocks/expiring` | 临期/过期批次 | 可读仓库范围 |

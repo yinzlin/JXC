@@ -12,7 +12,7 @@ use crate::{
     layout::Pagination,
 };
 
-const BILL_TYPES: [(&str, &str); 11] = [
+const BILL_TYPES: [(&str, &str); 12] = [
     ("purchase_in", "采购入库"),
     ("sale_out", "销售出库"),
     ("material_out", "领料出库"),
@@ -24,6 +24,7 @@ const BILL_TYPES: [(&str, &str); 11] = [
     ("damage", "报损报溢"),
     ("other_in", "其他入库"),
     ("other_out", "其他出库"),
+    ("cost_adjust", "成本调整"),
 ];
 
 const STATUSES: [(&str, &str); 6] = [
@@ -334,10 +335,11 @@ fn StockBillForm(
     let needs_target = kind == "transfer";
     let is_check = kind == "check";
     let is_damage = kind == "damage";
+    let is_cost_adjust = kind == "cost_adjust";
     let returns = is_return(&kind);
     let needs_price = matches!(
         kind.as_str(),
-        "purchase_in" | "sale_out" | "return_in" | "return_out" | "check"
+        "purchase_in" | "sale_out" | "return_in" | "return_out" | "check" | "cost_adjust"
     );
     let active_warehouses: Vec<_> = warehouses
         .iter()
@@ -464,6 +466,7 @@ fn StockBillForm(
                 }
                 let request = CreateStockBillRequest {
                     bill_type: kind.clone(),
+                    bill_date: None,
                     warehouse_id: Some(warehouse),
                     target_warehouse_id: target,
                     transit_warehouse_id: transit,
@@ -568,7 +571,7 @@ fn StockBillForm(
                         }
                     }
                 }
-                if !returns && !is_check {
+                if !returns && !is_check && !is_cost_adjust {
                     label { "往来单位（可选）"
                         select { value: "{partner_id}", onchange: move |event| partner_id.set(event.value()),
                             option { value: "", "不指定" }
@@ -599,12 +602,15 @@ fn StockBillForm(
             if is_check {
                 p { class: "muted", "盘点单创建时自动冻结账面数量，执行时录入实盘数。" }
             }
+            if is_cost_adjust {
+                p { class: "muted", "成本调整不改变库存数量；单价填写目标新均价，数量仅用于单据执行完成状态。" }
+            }
             div { class: "table-wrap",
                 table {
                     thead { tr {
                         th { "SKU" } th { "批次" } th { "效期" }
                         if !is_check { th { "数量" } }
-                        if needs_price { th { if is_check { "盘盈单价（可选）" } else { "单价" } } }
+                        if needs_price { th { if is_cost_adjust { "目标新均价" } else if is_check { "盘盈单价（可选）" } else { "单价" } } }
                         if is_damage { th { "方向" } }
                         if returns { th { "来源明细" } }
                         th { "" }

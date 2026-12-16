@@ -1,3 +1,4 @@
+mod accounting_periods;
 mod auth;
 mod expiry_notifications;
 mod external_mappings;
@@ -17,6 +18,7 @@ mod stock_ledger;
 mod stock_reconciliation;
 mod stock_reservations;
 
+pub use accounting_periods::*;
 pub use auth::*;
 pub use expiry_notifications::*;
 pub use external_mappings::*;

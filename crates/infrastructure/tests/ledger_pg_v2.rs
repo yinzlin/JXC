@@ -90,6 +90,7 @@ fn entry(
         movement_type: match direction {
             LedgerDirection::In => "purchase_receipt".into(),
             LedgerDirection::Out => "sales_shipment".into(),
+            LedgerDirection::Adjust => "cost_adjust".into(),
         },
         quantity: qty.parse().unwrap(),
         unit_cost: cost.parse().unwrap(),

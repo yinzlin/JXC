@@ -187,6 +187,9 @@ impl StockBillService {
             details,
         )?;
         bill.partner_id = request.partner_id.map(Into::into);
+        if let Some(bill_date) = request.bill_date {
+            bill.bill_date = bill_date;
+        }
         bill.transit_warehouse_id = transit_warehouse_id;
         bill.source_bill_id = request.source_bill_id.map(Into::into);
         bill.source_doc_no = request.source_doc_no;

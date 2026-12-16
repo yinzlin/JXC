@@ -10,6 +10,10 @@ use crate::AppError;
 pub enum LedgerDirection {
     In,
     Out,
+    /// Cost adjustment only — quantity stays the same, avg_cost / total_amount
+    /// change directly to target values carried on the detail. No quantity
+    /// movement is performed; stock_flows.qty and stock_cost_flows.qty are zero.
+    Adjust,
 }
 
 impl LedgerDirection {
@@ -17,6 +21,7 @@ impl LedgerDirection {
         match self {
             Self::In => "in",
             Self::Out => "out",
+            Self::Adjust => "adjust",
         }
     }
 }
@@ -81,7 +86,10 @@ pub trait StockLedger: Send + Sync {
 }
 
 pub fn validate_entry(entry: &LedgerEntry) -> Result<(), AppError> {
-    if entry.quantity.raw() <= 0 {
+    // A cost adjustment intentionally posts qty=0 while replacing the target
+    // average cost; every other direction must move a positive quantity.
+    let is_adjust = entry.direction == LedgerDirection::Adjust;
+    if entry.quantity.raw() < 0 || (entry.quantity.raw() == 0 && !is_adjust) {
         return Err(AppError::from(DomainError::validation(
             "库存记账数量必须大于 0",
         )));

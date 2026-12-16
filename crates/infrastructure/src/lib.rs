@@ -1,3 +1,7 @@
+#[cfg(feature = "postgres")]
+pub mod accounting_period_pg;
+#[cfg(feature = "sqlite")]
+pub mod accounting_period_sqlite;
 pub mod error;
 pub mod generation;
 pub mod mapping;
@@ -73,6 +77,10 @@ pub mod warehouse_scope_sqlite;
 #[cfg(feature = "postgres")]
 pub mod write;
 
+#[cfg(feature = "postgres")]
+pub use accounting_period_pg::PgAccountingPeriodRepository;
+#[cfg(feature = "sqlite")]
+pub use accounting_period_sqlite::SqliteAccountingPeriodRepository;
 #[cfg(feature = "postgres")]
 pub use bundle::PgRepositories;
 pub use error::InfraError;

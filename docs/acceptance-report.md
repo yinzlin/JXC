@@ -412,7 +412,7 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 ### 13.3 尚未完成的验收与能力
 
 - **Task 8B（期初）**：0044 迁移补 opening_stock_lines 的 sku_id/batch_no/expire_date 和 INTEGER 定点副本；SQLite/PG OpeningWritePort 同时写旧表和新 stocks/stock_flows/stock_cost_flows；SQLite opening 4/4 含 v2 账本断言、PG opening 1/1（bridge fixture 已建）；仍缺期初后出库成本连续专项、并发重放、Web 切换。
-- **Task 10**：期间锁已在 SQLite/PG stock_bill execute 前置（幂等重放不受影响）；成本调整单（direction=adjust）、反审核/反关闭（反向 stock_flows/cost_flows + 状态机 unpost 转换）、结账 API 仍未实现。
+- **Task 10**：成本调整单（adjust、零数量、目标均价与差额成本流水）、结账/反结账/期间查询 API、管理员写权限、反结账原因、同事务期间+统一审计、创建/状态/执行/到货/重算及旧订单入口的期间锁均已实现；0046 双端迁移与 SQLite/PG 定向测试、真实 HTTP 历史月份场景通过。反向过账函数已存在，但反审核服务/HTTP 入口、状态恢复及“后续成本消耗”拦截仍未收口，不能宣称 TR-10.2 全部完成。
 - **Task 11–12**：FIFO、个别计价、全月加权与月结差异未开始。
 - **Task 13–15**：评分匹配与导入批次/冲突回滚、新价格表/BOM/序列号/自定义属性、日检告警/分区/SQLite→PG 迁移工具。
 - **Task 16**：Web 导航与全部新 API 页面整合、完整浏览器 E2E、390×844 移动视口验收；当前不能宣称 AC-16 ≥4。

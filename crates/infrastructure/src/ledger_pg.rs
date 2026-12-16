@@ -172,6 +172,25 @@ pub(crate) async fn post_in_transaction(
                 )
             }
         }
+        LedgerDirection::Adjust => {
+            // Cost adjustment: quantity stays the same, avg_cost / total_amount
+            // are replaced directly by the target values.
+            if quantity.raw() <= 0 {
+                return Err(AppError::validation("零库存或负库存批次不能进行成本调整"));
+            }
+            let new_cost = entry.unit_cost;
+            new_cost.require_non_negative()?;
+            let new_total = Money4::from_qty_and_price(quantity, new_cost)?;
+            let next_balance = CostBalance::new(quantity, new_total, new_cost);
+            let delta = new_total.checked_sub(balance.total_amount)?;
+            let mv = jxc_domain::costing::CostMovement {
+                quantity: Qty4::ZERO,
+                unit_cost: new_cost,
+                amount: delta,
+                estimated: false,
+            };
+            Ok((next_balance, mv))
+        }
     }
     .map_err(AppError::from)?;
 
@@ -213,7 +232,7 @@ pub(crate) async fn post_in_transaction(
     .bind(&entry.batch_no)
     .bind(entry.direction.as_str())
     .bind(&entry.movement_type)
-    .bind(entry.quantity.to_decimal())
+    .bind(movement.quantity.to_decimal())
     .bind(next.quantity.to_decimal())
     .bind(&entry.reference_type)
     .bind(&entry.reference_id)
@@ -239,7 +258,7 @@ pub(crate) async fn post_in_transaction(
     .bind(entry.sku_id.as_uuid())
     .bind(&entry.batch_no)
     .bind(entry.direction.as_str())
-    .bind(entry.quantity.to_decimal())
+    .bind(movement.quantity.to_decimal())
     .bind(movement.unit_cost.to_decimal())
     .bind(movement.amount.to_decimal())
     .bind(movement.estimated)
