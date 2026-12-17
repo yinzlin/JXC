@@ -1,5 +1,6 @@
 mod accounting_periods;
 mod auth;
+mod costing_method_changes;
 mod expiry_notifications;
 mod external_mappings;
 mod foundation;
@@ -17,6 +18,7 @@ mod stock_reservations;
 
 pub use accounting_periods::*;
 pub use auth::*;
+pub use costing_method_changes::*;
 pub use expiry_notifications::*;
 pub use external_mappings::*;
 pub use foundation::*;

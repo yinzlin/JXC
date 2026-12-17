@@ -5,8 +5,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    DepartmentId, DictionaryEntryId, DomainError, EmployeeId, FOOD_EXTENSION_SETTING_KEY, TenantId,
-    UnitGroupId, UserId,
+    CostingMethod, DepartmentId, DictionaryEntryId, DomainError, EmployeeId,
+    FOOD_EXTENSION_SETTING_KEY, TenantId, UnitGroupId, UserId,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -552,14 +552,16 @@ impl SystemSetting {
         {
             return Err(DomainError::validation("配置说明不能超过 500 个字符"));
         }
-        if self.setting_key == "inventory.costing_method" {
-            let method = self
+        if self.setting_key == CostingMethod::SETTING_KEY
+            && self
                 .value
                 .as_str()
-                .ok_or_else(|| DomainError::validation("成本核算方式必须是字符串"))?;
-            if !matches!(method, "moving_average" | "monthly_average" | "fifo") {
-                return Err(DomainError::validation("成本核算方式无效"));
-            }
+                .and_then(CostingMethod::parse_setting)
+                .is_none()
+        {
+            return Err(DomainError::validation(
+                "成本核算方式必须是 moving_average、monthly_average、fifo 或 specific",
+            ));
         }
         if self.setting_key == CHECK_FREEZE_MODE_SETTING_KEY
             && self
@@ -884,6 +886,33 @@ mod tests {
         }
         setting.value = serde_json::json!("fifo");
         assert!(setting.validate().is_err());
+    }
+
+    #[test]
+    fn costing_method_setting_accepts_all_ledger_methods() {
+        let now = Utc::now();
+        let mut setting = SystemSetting {
+            id: Uuid::now_v7(),
+            tenant_id: TenantId::new(),
+            setting_key: CostingMethod::SETTING_KEY.into(),
+            value: serde_json::json!("moving_average"),
+            description: None,
+            updated_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        for method in ["moving_average", "monthly_average", "fifo", "specific"] {
+            setting.value = serde_json::json!(method);
+            setting.validate().unwrap();
+        }
+        for invalid in [
+            serde_json::json!("average"),
+            serde_json::json!(1),
+            serde_json::json!(true),
+        ] {
+            setting.value = invalid;
+            assert!(setting.validate().is_err());
+        }
     }
 
     #[test]

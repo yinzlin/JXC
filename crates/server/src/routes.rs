@@ -332,6 +332,12 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/settings", get(list_settings))
         .route("/settings/{key}", put(save_setting))
         .route(
+            "/costing-method-changes",
+            get(list_changes).post(request_change),
+        )
+        .route("/costing-method-changes/{id}", get(get_change))
+        .route("/costing-method-changes/{id}/decide", post(decide_change))
+        .route(
             "/price-strategies",
             get(list_price_strategies).post(create_price_strategy),
         )

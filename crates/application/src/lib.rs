@@ -1,6 +1,7 @@
 mod accounting_period_service;
 mod accounting_periods;
 mod auth;
+mod costing_method_changes;
 mod error;
 mod events;
 mod expiry_notifications;
@@ -24,6 +25,7 @@ mod stock_reservations;
 pub use accounting_period_service::*;
 pub use accounting_periods::*;
 pub use auth::*;
+pub use costing_method_changes::*;
 pub use error::AppError;
 pub use events::*;
 pub use expiry_notifications::*;

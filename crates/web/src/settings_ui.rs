@@ -24,7 +24,10 @@ fn setting_key_label(key: &str) -> String {
 fn setting_value_display(key: &str, value: &Value) -> String {
     match key {
         "inventory.costing_method" => match value.as_str() {
-            Some("moving_average") => "移动平均法".into(),
+            Some("moving_average") => "移动加权平均法".into(),
+            Some("fifo") => "先进先出（FIFO）".into(),
+            Some("specific") => "个别计价".into(),
+            Some("monthly_average") => "全月一次加权平均（尚未启用月结）".into(),
             Some(other) => other.to_string(),
             None => value.to_string(),
         },
@@ -98,7 +101,7 @@ pub(super) fn SettingsPanel(
             div { class: "panel-header",
                 div {
                     h3 { "系统参数" }
-                    span { class: "muted", "配置值使用 JSON；成本核算参数当前不改变库存成本流水" }
+                    span { class: "muted", "配置值使用 JSON；成本核算方式变更请走下方审批流程并按生效日期启用" }
                 }
                 div { class: "toolbar",
                     button { class: "ghost", onclick: move |_| revision.set(revision() + 1), "刷新" }
@@ -151,6 +154,9 @@ pub(super) fn SettingsPanel(
                     }
                 } }
                 if items().is_empty() { div { class: "empty", "暂无系统参数。" } }
+            }
+            if admin {
+                CostingMethodChangePanel { revision }
             }
         }
     }
@@ -227,5 +233,187 @@ fn SettingEditor(
             if let Some(message) = error() { div { class: "alert error", "{message}" } }
             div { class: "form-actions", button { class: "primary", disabled: busy(), "保存参数" } }
         }
+    }
+}
+
+#[component]
+fn CostingMethodChangePanel(revision: Signal<u64>) -> Element {
+    let mut changes = use_signal(Vec::<CostingMethodChangeDto>::new);
+    let mut error = use_signal(|| None::<String>);
+    let mut busy = use_signal(|| false);
+    let mut target_method = use_signal(|| "fifo".to_string());
+    let mut effective_date = use_signal(String::new);
+    let mut reason = use_signal(String::new);
+    let tz_offset = use_context::<Signal<i64>>();
+
+    use_effect(move || {
+        let _ = revision();
+        spawn(async move {
+            match ApiClient::new().costing_method_changes(None).await {
+                Ok(page) => changes.set(page.items),
+                Err(message) => error.set(Some(message)),
+            }
+        });
+    });
+
+    let reload = move || {
+        revision.set(revision() + 1);
+    };
+
+    rsx! {
+        div { class: "panel costing-method-changes",
+            div { class: "panel-header",
+                div {
+                    h3 { "成本核算方式变更审批" }
+                    span { class: "muted", "变更按生效日期启用，历史成本流水不回溯；已结账期间禁止生效" }
+                }
+            }
+            form {
+                class: "form-grid",
+                onsubmit: move |event| {
+                    event.prevent_default();
+                    if effective_date().trim().is_empty() || reason().trim().is_empty() {
+                        error.set(Some("请填写生效日期与变更原因".into()));
+                        return;
+                    }
+                    let request = RequestCostingMethodChange {
+                        target_method: target_method(),
+                        effective_date: effective_date(),
+                        reason: reason(),
+                    };
+                    busy.set(true);
+                    error.set(None);
+                    spawn(async move {
+                        match ApiClient::new().request_costing_method_change(request).await {
+                            Ok(_) => {
+                                effective_date.set(String::new());
+                                reason.set(String::new());
+                                revision.set(revision() + 1);
+                            }
+                            Err(message) => error.set(Some(message)),
+                        }
+                        busy.set(false);
+                    });
+                },
+                label { "目标方法"
+                    select { value: "{target_method}", oninput: move |event| target_method.set(event.value()),
+                        option { value: "fifo", "先进先出（FIFO）" }
+                        option { value: "specific", "个别计价" }
+                        option { value: "moving_average", "移动加权平均" }
+                        option { value: "monthly_average", "全月一次加权平均" }
+                    }
+                }
+                label { "生效日期" input { r#type: "date", value: "{effective_date}", oninput: move |event| effective_date.set(event.value()) } }
+                label { class: "span-2", "变更原因" input { value: "{reason}", oninput: move |event| reason.set(event.value()) } }
+                div { class: "span-2 form-actions", button { class: "primary", disabled: busy(), "提交变更申请" } }
+            }
+            if let Some(message) = error() { div { class: "alert error", "{message}" } }
+            div { class: "table-wrap", table {
+                thead { tr { th { "生效日期" } th { "目标方法" } th { "状态" } th { "原因/审批意见" } th { "申请人/时间" } th { "操作" } } }
+                tbody {
+                    for item in changes() {
+                        tr { key: "{item.id}",
+                            td { "{item.effective_date}" }
+                            td { "{costing_method_label(&item.target_method)}" }
+                            td { "{change_status_label(&item.status)}" }
+                            td {
+                                div { "{item.reason}" }
+                                if let Some(decision) = item.decision_reason.clone() {
+                                    if !decision.is_empty() { div { class: "muted", "审批：{decision}" } }
+                                }
+                            }
+                            td {
+                                div { "{item.requested_by}" }
+                                div { class: "muted", "{format_local(&item.requested_at, tz_offset())}" }
+                            }
+                            td {
+                                if item.status == "pending" {
+                                    ChangeDecisionButtons { id: item.id.clone(), on_done: reload }
+                                } else { "—" }
+                            }
+                        }
+                    }
+                }
+            } }
+            if changes().is_empty() { div { class: "empty", "暂无成本方法变更申请。" } }
+        }
+    }
+}
+
+#[component]
+fn ChangeDecisionButtons(id: String, on_done: EventHandler<()>) -> Element {
+    let mut busy = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    let mut opinion = use_signal(String::new);
+    let change_id = id.clone();
+
+    rsx! {
+        div { class: "decision-form",
+            input { value: "{opinion}", placeholder: "审批意见", oninput: move |event| opinion.set(event.value()) }
+            button {
+                class: "primary", disabled: busy(),
+                onclick: move |_| {
+                    let id = change_id.clone();
+                    let request = DecideCostingMethodChange { approve: true, reason: opinion() };
+                    busy.set(true);
+                    error.set(None);
+                    spawn(async move {
+                        match ApiClient::new().decide_costing_method_change(&id, request).await {
+                            Ok(_) => on_done.call(()),
+                            Err(message) => error.set(Some(message)),
+                        }
+                        busy.set(false);
+                    });
+                },
+                "批准"
+            }
+            button {
+                class: "ghost", disabled: busy(),
+                onclick: move |_| {
+                    let id = id.clone();
+                    let request = DecideCostingMethodChange { approve: false, reason: opinion() };
+                    busy.set(true);
+                    error.set(None);
+                    spawn(async move {
+                        match ApiClient::new().decide_costing_method_change(&id, request).await {
+                            Ok(_) => on_done.call(()),
+                            Err(message) => error.set(Some(message)),
+                        }
+                        busy.set(false);
+                    });
+                },
+                "驳回"
+            }
+            if let Some(message) = error() { div { class: "alert error", "{message}" } }
+        }
+    }
+}
+
+fn costing_method_label(method: &str) -> &'static str {
+    match method {
+        "fifo" => "先进先出（FIFO）",
+        "specific" => "个别计价",
+        "monthly_average" => "全月一次加权平均",
+        _ => "移动加权平均",
+    }
+}
+
+fn change_status_label(status: &str) -> &'static str {
+    match status {
+        "approved" => "已批准",
+        "rejected" => "已驳回",
+        _ => "待审批",
+    }
+}
+
+fn format_local(value: &str, offset_hours: i64) -> String {
+    let offset = chrono::FixedOffset::east_opt((offset_hours as i32) * 3600)
+        .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+    match chrono::DateTime::parse_from_rfc3339(value) {
+        Ok(dt) => dt
+            .with_timezone(&offset)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+        Err(_) => value.to_string(),
     }
 }

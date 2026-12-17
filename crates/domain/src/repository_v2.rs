@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 
 use crate::{
+    CostingMethod, CostingMethodChange, CostingMethodChangeId, CostingMethodChangeStatus,
     ExternalMappingId, Goods, GoodsId, MasterDataAuditLog, MasterDataAuditTargetType, Page,
     Product, ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId, UserId, WarehouseId,
     WarehouseScopeId,
@@ -666,4 +667,39 @@ pub trait ExternalMappingRepository: Send + Sync {
         id: ExternalMappingId,
         idempotency_key: &str,
     ) -> Result<(), crate::DomainError>;
+}
+
+/// 计价方法变更申请仓储。裁决用状态 CAS 防止并发重复审批；审批通过后由
+/// 应用层把目标方法写入 system_settings，账本据生效日期择法。
+#[async_trait]
+pub trait CostingMethodChangeRepository: Send + Sync {
+    async fn create(&self, change: &CostingMethodChange) -> Result<(), crate::DomainError>;
+
+    async fn get(
+        &self,
+        tenant_id: TenantId,
+        id: CostingMethodChangeId,
+    ) -> Result<Option<CostingMethodChange>, crate::DomainError>;
+
+    async fn list(
+        &self,
+        tenant_id: TenantId,
+        status: Option<CostingMethodChangeStatus>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<CostingMethodChange>, crate::DomainError>;
+
+    /// 仅当记录仍为 pending 时写入裁决结果，返回受影响行数用于冲突判定。
+    async fn decide(
+        &self,
+        tenant_id: TenantId,
+        decision: &CostingMethodChange,
+    ) -> Result<u64, crate::DomainError>;
+
+    /// 取租户下最近一条已批准且生效日期不晚于 on_date 的目标方法。
+    async fn effective_method_on(
+        &self,
+        tenant_id: TenantId,
+        on_date: chrono::NaiveDate,
+    ) -> Result<Option<CostingMethod>, crate::DomainError>;
 }

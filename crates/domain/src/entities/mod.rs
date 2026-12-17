@@ -1,4 +1,5 @@
 mod category;
+mod costing_method_change;
 mod food;
 mod foundation;
 mod goods;
@@ -21,6 +22,7 @@ mod stock_reservation;
 mod warehouse;
 
 pub use category::*;
+pub use costing_method_change::*;
 pub use food::*;
 pub use foundation::*;
 pub use goods::*;

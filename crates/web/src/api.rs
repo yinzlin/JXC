@@ -472,6 +472,38 @@ impl ApiClient {
             .await
     }
 
+    pub async fn costing_method_changes(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Page<CostingMethodChangeDto>, String> {
+        let path = match status {
+            Some(value) => format!("/api/costing-method-changes?status={value}&limit=100&offset=0"),
+            None => "/api/costing-method-changes?limit=100&offset=0".to_string(),
+        };
+        self.send(Method::GET, &path, None, true).await
+    }
+
+    pub async fn request_costing_method_change(
+        &self,
+        request: RequestCostingMethodChange,
+    ) -> Result<CostingMethodChangeDto, String> {
+        self.write(Method::POST, "/api/costing-method-changes", request)
+            .await
+    }
+
+    pub async fn decide_costing_method_change(
+        &self,
+        id: &str,
+        request: DecideCostingMethodChange,
+    ) -> Result<CostingMethodChangeDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/costing-method-changes/{id}/decide"),
+            request,
+        )
+        .await
+    }
+
     pub async fn food_extension_state(&self) -> Result<FoodExtensionStateDto, String> {
         self.send(Method::GET, "/api/foundation/food-extension", None, true)
             .await

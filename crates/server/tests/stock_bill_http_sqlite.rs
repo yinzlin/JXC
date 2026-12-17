@@ -3332,3 +3332,129 @@ fn cost_layers_endpoint_is_authenticated_and_warehouse_scoped() {
     );
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 }
+
+#[test]
+fn costing_method_change_requires_admin_approves_and_respects_closed_period() {
+    let server = TestServer::start();
+    let anonymous = server.client();
+    assert_eq!(
+        server
+            .get_response(&anonymous, "/api/costing-method-changes")
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let admin = server.client();
+    let _login = server.login(&admin, "admin");
+    let today = chrono::Utc::now()
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+
+    // 非管理员不能提交变更。
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    let password_hash: String = runtime.block_on(async {
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    let tenant_id: String = runtime.block_on(async {
+        sqlx::query_scalar("SELECT tenant_id FROM users WHERE username='admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    runtime.block_on(async {
+        sqlx::query(
+            "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+             VALUES (?1,?2,'sales-cmc',?3,'销售','sales',1)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(&tenant_id)
+        .bind(&password_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+    });
+    let sales = server.client();
+    server.login(&sales, "sales-cmc");
+    let forbidden = server.write_response(
+        &sales,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-sales-forbidden",
+        json!({ "target_method": "fifo", "effective_date": today, "reason": "切换" }),
+    );
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    // 管理员提交并审批通过。
+    let change: jxc_contracts::CostingMethodChangeDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-request-1",
+        json!({ "target_method": "fifo", "effective_date": today, "reason": "期初切换" }),
+    );
+    assert_eq!(change.status, "pending");
+    let list: jxc_contracts::Page<jxc_contracts::CostingMethodChangeDto> =
+        decode(server.get_response(&admin, "/api/costing-method-changes?limit=50&offset=0"));
+    assert_eq!(list.total, 1);
+
+    let approved: jxc_contracts::CostingMethodChangeDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/costing-method-changes/{}/decide", change.id),
+        "cmc-approve-1",
+        json!({ "approve": true, "reason": "同意切换" }),
+    );
+    assert_eq!(approved.status, "approved");
+    let duplicate = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/costing-method-changes/{}/decide", change.id),
+        "cmc-approve-2",
+        json!({ "approve": true, "reason": "再次同意" }),
+    );
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    let audit_count: i64 = runtime.block_on(async {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_logs WHERE action='costing_method_change.approve'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    });
+    assert_eq!(audit_count, 1);
+
+    // 生效日期所在期间已结账时，审批被拒绝。
+    let period = chrono::Utc::now().format("%Y-%m").to_string();
+    let _: jxc_contracts::AccountingPeriodDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/v2/accounting-periods/{period}/close"),
+        "cmc-close-period",
+        json!({ "reason": "月结" }),
+    );
+    let change2: jxc_contracts::CostingMethodChangeDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-request-2",
+        json!({ "target_method": "specific", "effective_date": today, "reason": "再次切换" }),
+    );
+    let blocked = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/costing-method-changes/{}/decide", change2.id),
+        "cmc-approve-blocked",
+        json!({ "approve": true, "reason": "同意" }),
+    );
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    runtime.block_on(pool.close());
+}

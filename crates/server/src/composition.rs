@@ -2,13 +2,14 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use jxc_application::{
-    AccountingPeriodService, AdminBootstrap, AppError, AuthService, CatalogService, DatabaseHealth,
-    DefaultDocumentNumberGenerator, DefaultPriceStrategy, DocumentNumberGenerator,
-    ExpiryNotificationRepository, ExpiryNotificationService, ExternalMappingService,
-    FoundationService, GoodsService, InventoryService, MasterDataAuditService, MasterDataService,
-    OpeningService, OutboxDispatcher, OutboxRepository, PasswordHasher, PriceStrategy,
-    PriceStrategyService, PurchaseService, RateLimitStore, SalesService, ScaleService,
-    StockBillService, StockQueryService, StockReservationService,
+    AccountingPeriodService, AdminBootstrap, AppError, AuthService, CatalogService,
+    CostingMethodChangeService, DatabaseHealth, DefaultDocumentNumberGenerator,
+    DefaultPriceStrategy, DocumentNumberGenerator, ExpiryNotificationRepository,
+    ExpiryNotificationService, ExternalMappingService, FoundationService, GoodsService,
+    InventoryService, MasterDataAuditService, MasterDataService, OpeningService, OutboxDispatcher,
+    OutboxRepository, PasswordHasher, PriceStrategy, PriceStrategyService, PurchaseService,
+    RateLimitStore, SalesService, ScaleService, StockBillService, StockQueryService,
+    StockReservationService,
 };
 use jxc_domain::*;
 use jxc_infrastructure::Argon2PasswordHasher;
@@ -254,6 +255,7 @@ struct RepositoryHandles {
     stock_query: Arc<dyn jxc_application::StockLedgerQueryRepository>,
     expiry_notifications: Arc<dyn ExpiryNotificationRepository>,
     stock_reservations: Arc<dyn jxc_application::StockReservationRepository>,
+    costing_method_changes: Arc<dyn jxc_domain::CostingMethodChangeRepository>,
 }
 
 #[cfg(feature = "postgres")]
@@ -305,6 +307,9 @@ impl RepositoryHandles {
             stock_reservations: Arc::new(jxc_infrastructure::PgStockReservationRepository::new(
                 repositories.pool.clone(),
             )),
+            costing_method_changes: Arc::new(
+                jxc_infrastructure::PgCostingMethodChangeRepository::new(repositories.pool.clone()),
+            ),
         }
     }
 }
@@ -364,6 +369,11 @@ impl RepositoryHandles {
                     repositories.pool().clone(),
                 ),
             ),
+            costing_method_changes: Arc::new(
+                jxc_infrastructure::SqliteCostingMethodChangeRepository::new(
+                    repositories.pool().clone(),
+                ),
+            ),
         }
     }
 }
@@ -395,6 +405,11 @@ async fn assemble_state(
         repositories.stock_bill_repository,
         repositories.warehouse_scopes.clone(),
         numbers.clone(),
+        repositories.audit_logs.clone(),
+    ));
+    let costing_method_changes = Arc::new(CostingMethodChangeService::new(
+        repositories.costing_method_changes,
+        repositories.accounting_period_repository.clone(),
         repositories.audit_logs.clone(),
     ));
     let accounting_periods = Arc::new(AccountingPeriodService::new(
@@ -505,6 +520,7 @@ async fn assemble_state(
             .with_catalog_repository(repositories.catalog.clone()),
         ),
         auth: auth.clone(),
+        costing_method_changes,
         sessions: repositories.sessions,
         audit_logs: repositories.audit_logs,
         database,

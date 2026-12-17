@@ -53,12 +53,29 @@ pub(crate) async fn post_reversal_in_transaction(
 }
 
 /// Method selection is read inside the posting transaction so it observes the
-/// same committed setting as the locked stock row. Unknown values fall back to
-/// the historical moving-average engine.
+/// same committed state as the locked stock row. An approved, effective change
+/// whose effective date is not later than the bill date overrides the tenant
+/// baseline; earlier bills keep the baseline (or an earlier change), so history
+/// is never recomputed. With no such change the baseline system setting is used,
+/// preserving direct-setting callers. Unknown values fail closed to moving average.
 async fn load_costing_method(
     tx: &mut PgConnection,
     tenant_id: TenantId,
+    on_date: chrono::NaiveDate,
 ) -> Result<CostingMethod, AppError> {
+    let approved: Option<String> = sqlx::query_scalar(
+        "SELECT target_method FROM costing_method_changes \
+         WHERE tenant_id=$1 AND status='approved' AND effective_date<=$2 \
+         ORDER BY effective_date DESC, decided_at DESC, id DESC LIMIT 1",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(on_date)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    if let Some(method) = approved.as_deref().and_then(CostingMethod::parse_setting) {
+        return Ok(method);
+    }
     let value: Option<String> = sqlx::query_scalar(
         "SELECT s.value_json #>> '{}' FROM system_settings s \
          WHERE s.tenant_id=$1 AND s.setting_key=$2",
@@ -248,7 +265,7 @@ async fn post_in_transaction_with_reversal(
         version: i64::from(stock.version),
     };
 
-    let method = load_costing_method(tx, entry.tenant_id).await?;
+    let method = load_costing_method(tx, entry.tenant_id, entry.occurred_at.date_naive()).await?;
     let layered = matches!(method, CostingMethod::Fifo | CostingMethod::Specific);
 
     let (next, postings): (CostBalance, Vec<PostingMovement>) = if let Some(original_amount) =

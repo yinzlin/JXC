@@ -2,6 +2,10 @@
 pub mod accounting_period_pg;
 #[cfg(feature = "sqlite")]
 pub mod accounting_period_sqlite;
+#[cfg(feature = "postgres")]
+pub mod costing_method_change_pg;
+#[cfg(feature = "sqlite")]
+pub mod costing_method_change_sqlite;
 pub mod error;
 pub mod generation;
 pub mod mapping;
@@ -87,6 +91,10 @@ pub use accounting_period_pg::PgAccountingPeriodRepository;
 pub use accounting_period_sqlite::SqliteAccountingPeriodRepository;
 #[cfg(feature = "postgres")]
 pub use bundle::PgRepositories;
+#[cfg(feature = "postgres")]
+pub use costing_method_change_pg::PgCostingMethodChangeRepository;
+#[cfg(feature = "sqlite")]
+pub use costing_method_change_sqlite::SqliteCostingMethodChangeRepository;
 pub use error::InfraError;
 #[cfg(feature = "postgres")]
 pub use expiry_notifications_pg::PgExpiryNotificationRepository;
