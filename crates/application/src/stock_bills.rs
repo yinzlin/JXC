@@ -27,6 +27,15 @@ pub trait StockBillRepository: Send + Sync {
         tenant_id: TenantId,
         command: ExecuteStockBill,
     ) -> Result<StockBill, AppError>;
+    /// Reverse all active postings of an executed bill in reverse chronological
+    /// order, restore detail execution quantities and return it to approved.
+    async fn reverse_execute(
+        &self,
+        tenant_id: TenantId,
+        bill_id: StockBillId,
+        actor_id: jxc_domain::UserId,
+        idempotency_key: &str,
+    ) -> Result<StockBill, AppError>;
     async fn list(
         &self,
         tenant_id: TenantId,

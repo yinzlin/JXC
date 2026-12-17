@@ -80,6 +80,19 @@ pub async fn execute_stock_bill(
         .await?)
 }
 
+pub async fn reverse_execute_stock_bill(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(id): Path<String>,
+    IdempotencyKey(key): IdempotencyKey,
+) -> Result<Json<ApiResponse<StockBillDto>>, ApiErrorResponse> {
+    let id = parse_id(&id)?;
+    ok(state
+        .stock_bills
+        .reverse_execute(context.actor, id, &key)
+        .await?)
+}
+
 pub async fn receive_transit_stock_bill(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,

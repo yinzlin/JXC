@@ -463,6 +463,33 @@ impl StockBillRepository for SqliteStockBillRepository {
         Ok(bill)
     }
 
+    async fn reverse_execute(
+        &self,
+        tenant_id: TenantId,
+        bill_id: StockBillId,
+        actor_id: UserId,
+        idempotency_key: &str,
+    ) -> Result<StockBill, AppError> {
+        if idempotency_key.trim().is_empty() {
+            return Err(AppError::validation("反审核需要 Idempotency-Key"));
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(InfraError::from)?;
+        let bill = super::stock_bill_reverse_sqlite::reverse_execute(
+            &mut tx,
+            tenant_id,
+            bill_id,
+            actor_id,
+            idempotency_key,
+        )
+        .await?;
+        tx.commit().await.map_err(InfraError::from)?;
+        Ok(bill)
+    }
+
     async fn list(
         &self,
         tenant_id: TenantId,
@@ -966,7 +993,8 @@ async fn stage_qty(
 ) -> Result<Qty4, AppError> {
     let raw: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(qty),0) FROM stock_bill_executions \
-         WHERE tenant_id=?1 AND bill_detail_id=?2 AND stage=?3",
+         WHERE tenant_id=?1 AND bill_detail_id=?2 AND stage=?3 \
+           AND reversed=0 AND reversal_key IS NULL",
     )
     .bind(tenant_id.to_string())
     .bind(detail_id.to_string())
@@ -1501,7 +1529,8 @@ async fn validate_return_quantity(
     let already_returned = sqlx::query_scalar::<_, i64>(
         "SELECT COALESCE(SUM(e.qty),0) FROM stock_bill_executions e \
          JOIN stock_bill_details d ON d.tenant_id=e.tenant_id AND d.id=e.bill_detail_id \
-         WHERE e.tenant_id=?1 AND d.source_detail_id=?2 AND e.bill_id<>?3",
+         WHERE e.tenant_id=?1 AND d.source_detail_id=?2 AND e.bill_id<>?3 \
+           AND e.reversed=0 AND e.reversal_key IS NULL",
     )
     .bind(tenant_id.to_string())
     .bind(source_detail_id)
@@ -1535,7 +1564,8 @@ async fn return_source_cost(
     let row = sqlx::query(
         "SELECT direction,SUM(cost_amount) AS cost_amount,SUM(qty) AS qty \
          FROM stock_bill_executions \
-         WHERE tenant_id=?1 AND bill_detail_id=?2 GROUP BY direction",
+         WHERE tenant_id=?1 AND bill_detail_id=?2 \
+           AND reversed=0 AND reversal_key IS NULL GROUP BY direction",
     )
     .bind(tenant_id.to_string())
     .bind(source_detail_id)
@@ -1682,7 +1712,7 @@ async fn insert_detail(
     Ok(())
 }
 
-async fn load_details_tx(
+pub(crate) async fn load_details_tx(
     tx: &mut sqlx::SqliteConnection,
     tenant_id: TenantId,
     bill_id: StockBillId,
@@ -1717,7 +1747,7 @@ fn opt_uuid(row: &sqlx::sqlite::SqliteRow, name: &str) -> Result<Option<uuid::Uu
 /// period. Returns the period string (e.g. "2026-12") if closed, so the
 /// caller can build a user-facing error. Returns `Ok(None)` when no closed
 /// period exists — meaning the bill may still post.
-async fn closed_period_for_bill(
+pub(crate) async fn closed_period_for_bill(
     tx: &mut sqlx::SqliteConnection,
     tenant_id: TenantId,
     bill_id: StockBillId,
@@ -1772,7 +1802,7 @@ fn stored_bill_type(bill_type: StockBillType) -> &'static str {
     }
 }
 
-fn map_bill(
+pub(crate) fn map_bill(
     row: &sqlx::sqlite::SqliteRow,
     details: Vec<StockBillDetail>,
 ) -> Result<StockBill, AppError> {

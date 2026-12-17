@@ -158,6 +158,11 @@ impl StockBillStatus {
                 | (Approved, Submitted)
                 | (Executing, Closed)
                 | (Closed, Approved)
+                // Reverse-execute reopens a fully/partially posted bill for
+                // correction; the repository only allows it when no later
+                // stock consumption depends on the original postings.
+                | (Closed, Executing)
+                | (Executing, Approved)
         )
     }
 
@@ -474,6 +479,8 @@ mod tests {
                         | (Approved, Submitted)
                         | (Executing, Closed)
                         | (Closed, Approved)
+                        | (Closed, Executing)
+                        | (Executing, Approved)
                 );
                 assert_eq!(
                     from.can_transition_to(to),

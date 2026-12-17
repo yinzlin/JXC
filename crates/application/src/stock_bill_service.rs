@@ -344,6 +344,33 @@ impl StockBillService {
         Ok(stock_bill_dto(&bill))
     }
 
+    pub async fn reverse_execute(
+        &self,
+        actor: ActorContext,
+        id: StockBillId,
+        idempotency_key: &str,
+    ) -> Result<StockBillDto, AppError> {
+        let bill = self.load(actor.tenant_id, id).await?;
+        Self::require_bill_role(&actor, bill.bill_type)?;
+        if actor.role != Role::Admin {
+            return Err(AppError::Forbidden);
+        }
+        if let Some(warehouse_id) = bill.warehouse_id {
+            self.require_warehouse_write(&actor, warehouse_id).await?;
+        }
+        if let Some(target) = bill.target_warehouse_id {
+            self.require_warehouse_write(&actor, target).await?;
+        }
+        if let Some(transit) = bill.transit_warehouse_id {
+            self.require_warehouse_write(&actor, transit).await?;
+        }
+        let reversed = self
+            .repository
+            .reverse_execute(actor.tenant_id, id, actor.user_id, idempotency_key)
+            .await?;
+        Ok(stock_bill_dto(&reversed))
+    }
+
     /// Second stage of an in-transit transfer: confirm arrival at the target
     /// warehouse and optionally write off the transit shortage.
     pub async fn receive(

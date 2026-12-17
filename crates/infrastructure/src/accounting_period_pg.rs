@@ -135,15 +135,38 @@ impl AccountingPeriodRepository for PgAccountingPeriodRepository {
     }
 }
 
-async fn lock_period(
+pub(crate) async fn lock_period(
     tx: &mut sqlx::PgConnection,
     tenant_id: TenantId,
     period: &str,
 ) -> Result<(), AppError> {
+    lock_period_mode(tx, tenant_id, period, false).await
+}
+
+pub(crate) async fn lock_period_for_check(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    period: &str,
+) -> Result<(), AppError> {
+    lock_period_mode(tx, tenant_id, period, true).await
+}
+
+async fn lock_period_mode(
+    tx: &mut sqlx::PgConnection,
+    tenant_id: TenantId,
+    period: &str,
+    shared: bool,
+) -> Result<(), AppError> {
     // Row locks do not serialize insertion when the period row does not yet
     // exist. A transaction-scoped advisory lock covers both insert and update.
+    // Posting takes the shared lock; close/reopen takes the exclusive lock.
     let key = format!("{tenant_id}:{period}");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+    let sql = if shared {
+        "SELECT pg_advisory_xact_lock_shared(hashtext($1))"
+    } else {
+        "SELECT pg_advisory_xact_lock(hashtext($1))"
+    };
+    sqlx::query(sql)
         .bind(key)
         .execute(&mut *tx)
         .await

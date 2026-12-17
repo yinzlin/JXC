@@ -111,6 +111,87 @@ impl MovingAverageCosting {
         Self::issue_inner(balance, quantity, false, None, Some(source_cost))
     }
 
+    /// Reverse one original posting at its exact historical cost amount.
+    /// `direction` is the reverse posting direction: In/Out for quantity
+    /// movements, Adjust for the signed cost delta. Later-consumption guards
+    /// live in the repository; this function only enforces arithmetic sanity.
+    pub fn reverse_exact(
+        balance: CostBalance,
+        direction: crate::BillDirection,
+        quantity: Qty4,
+        original_amount: Money4,
+    ) -> Result<(CostBalance, CostMovement), DomainError> {
+        // `original_amount` follows the cost-flow storage convention: inbound
+        // and outbound amounts are positive; adjust amounts are signed.
+        // Reversing an original outbound posts In and restores its cost;
+        // reversing an original receipt posts Out and removes its cost.
+        let (new_qty, new_amount) = match direction {
+            crate::BillDirection::In => (
+                balance.quantity.checked_add(quantity)?,
+                balance.total_amount.checked_add(original_amount)?,
+            ),
+            crate::BillDirection::Out => {
+                let new_qty = balance.quantity.checked_sub(quantity)?;
+                let new_amount = balance.total_amount.checked_sub(original_amount)?;
+                if new_qty.raw() < 0 {
+                    return Err(DomainError::conflict(
+                        "后续库存消耗已使原入库无法按原成本回冲，请先反审核后续单据",
+                    ));
+                }
+                (new_qty, new_amount)
+            }
+            crate::BillDirection::Adjust => {
+                let new_amount = balance.total_amount.checked_sub(original_amount)?;
+                if new_amount.raw() < 0 {
+                    return Err(DomainError::conflict("成本调整回冲后库存金额为负"));
+                }
+                (balance.quantity, new_amount)
+            }
+            crate::BillDirection::Mixed => {
+                return Err(DomainError::validation("混合方向不能直接回冲"));
+            }
+        };
+        if new_qty.raw() == 0 && new_amount.raw() != 0 {
+            return Err(DomainError::conflict(
+                "反审核后数量为零但金额不为零，请先处理后续成本差异",
+            ));
+        }
+        let avg_cost = if new_qty.raw() > 0 {
+            Price6::from_amount_and_qty(new_amount, new_qty)?
+        } else {
+            Price6::ZERO
+        };
+        let unit_cost = if quantity.raw() > 0 {
+            let absolute_amount = Money4::from_raw(original_amount.raw().abs());
+            Price6::from_amount_and_qty(absolute_amount, quantity)?
+        } else {
+            avg_cost
+        };
+        let movement_amount = match direction {
+            // Reverse-outbound posts In and restores positive cost.
+            crate::BillDirection::In => original_amount,
+            // Reverse-receipt posts Out; its cost-flow amount stays positive
+            // because reconciliation applies the direction sign.
+            crate::BillDirection::Out => original_amount,
+            // Adjustments are signed and must be negated.
+            _ => Money4::ZERO.checked_sub(original_amount)?,
+        };
+        Ok((
+            CostBalance {
+                quantity: new_qty,
+                total_amount: new_amount,
+                avg_cost,
+                version: balance.version.saturating_add(1),
+            },
+            CostMovement {
+                quantity,
+                unit_cost,
+                amount: movement_amount,
+                estimated: false,
+            },
+        ))
+    }
+
     fn issue_inner(
         balance: CostBalance,
         quantity: Qty4,

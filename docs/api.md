@@ -122,6 +122,7 @@
 | GET/POST | `/api/stock-bills`，GET `/api/stock-bills/export` | 统一库存单据分页/创建、CSV 导出 | 按单据类型与仓库权限 |
 | GET | `/api/stock-bills/{id}` | 单据详情与执行记录 | 源/目标/在途仓可读 |
 | POST | `/api/stock-bills/{id}/submit`、`/approve`、`/void`、`/execute`、`/recount` | 提交/审核/作废/执行/重算盘点快照 | 按类型、角色与仓库写权限 |
+| POST | `/api/stock-bills/{id}/reverse-execute` | 反审核已执行/已关闭单据，生成反向流水并恢复为已审核；无请求体 | 管理员，且具备源/目标/在途仓写权限；同事务审计 |
 | POST | `/api/stock-bills/{id}/receive-transit` | 在途调拨分批到货/差额核销 | 仓库/管理员及三仓权限 |
 | GET | `/api/stock-bills/count-policy` | 盘点冻结与盘盈成本策略 | 已登录 |
 | GET | `/api/v2/accounting-periods`、`/api/v2/accounting-periods/{YYYY-MM}` | 期间列表（可选 from/to）或单月状态；无记录月份为 implicit open | 已登录 |
@@ -154,6 +155,12 @@
 - 系统参数值为任意 JSON，序列化后不超过 16 KiB。`inventory.costing_method` 接受 `moving_average`、`monthly_average`、`fifo`；当前实际落地的是移动加权平均，`monthly_average`/`fifo` 仍属于后续成本方法，不应把参数可保存解读为算法已实现。
 - `inventory.check.freeze_mode` 支持 `strict|snapshot`，`inventory.check.gain_cost_method` 支持 `average|last_receipt|specified`；`stock.expiry.warning_days` 默认 30。
 - 所有引用在应用层或写事务内按 `tenant_id` 复查；跨租户 ID 视为不存在或校验失败。
+
+### 库存单据反审核
+
+`POST /api/stock-bills/{id}/reverse-execute` 必须携带 `Idempotency-Key`，无 JSON 请求体。仅管理员可调用，且仍需通过单据类型角色及源仓、目标仓、在途仓写权限校验；旧采购/销售订单自动生成的联动单据不能直接反审核。
+
+只有 `executing`/`closed` 状态且存在未冲销过账流水的单据可反审核。单据业务月份已结账时返回 409，需先由管理员反结账；同一仓库、SKU、批次在原流水之后已有其他出库或成本调整时也返回 409，应先反审核后续单据。成功后按原流水金额精确回冲，原流水只标记冲销关系、不删除，明细执行数量与成本快照清空，单据恢复为 `approved`，并在同一事务写入 `stock_bill.reverse_execute` 审计。相同幂等键重放返回当前单据，不重复生成流水或审计。
 
 ### 旧商品与共享 goods/SKU 的双轨口径
 

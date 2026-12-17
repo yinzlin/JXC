@@ -27,7 +27,7 @@ impl PgStockBillRepository {
 }
 
 #[derive(Debug, FromRow)]
-struct BillRow {
+pub(crate) struct BillRow {
     id: Uuid,
     tenant_id: Uuid,
     bill_type: String,
@@ -562,6 +562,29 @@ impl StockBillRepository for PgStockBillRepository {
         Ok(bill)
     }
 
+    async fn reverse_execute(
+        &self,
+        tenant_id: TenantId,
+        bill_id: StockBillId,
+        actor_id: UserId,
+        idempotency_key: &str,
+    ) -> Result<StockBill, AppError> {
+        if idempotency_key.trim().is_empty() {
+            return Err(AppError::validation("反审核需要 Idempotency-Key"));
+        }
+        let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
+        let bill = super::stock_bill_reverse_pg::reverse_execute(
+            &mut tx,
+            tenant_id,
+            bill_id,
+            actor_id,
+            idempotency_key,
+        )
+        .await?;
+        tx.commit().await.map_err(InfraError::from)?;
+        Ok(bill)
+    }
+
     async fn list(
         &self,
         tenant_id: TenantId,
@@ -1037,7 +1060,8 @@ async fn stage_qty(
 ) -> Result<Qty4, AppError> {
     let raw: Decimal = sqlx::query_scalar(
         "SELECT COALESCE(SUM(qty),0) FROM stock_bill_executions \
-         WHERE tenant_id=$1 AND bill_detail_id=$2 AND stage=$3",
+         WHERE tenant_id=$1 AND bill_detail_id=$2 AND stage=$3 \
+           AND reversed=FALSE AND reversal_key IS NULL",
     )
     .bind(tenant_id.as_uuid())
     .bind(detail_id.as_uuid())
@@ -1563,7 +1587,8 @@ async fn validate_return_quantity(
     let already_returned = sqlx::query_scalar::<_, Decimal>(
         "SELECT COALESCE(SUM(e.qty),0) FROM stock_bill_executions e \
          JOIN stock_bill_details d ON d.tenant_id=e.tenant_id AND d.id=e.bill_detail_id \
-         WHERE e.tenant_id=$1 AND d.source_detail_id=$2 AND e.bill_id<>$3",
+         WHERE e.tenant_id=$1 AND d.source_detail_id=$2 AND e.bill_id<>$3 \
+           AND e.reversed=FALSE AND e.reversal_key IS NULL",
     )
     .bind(tenant_id.as_uuid())
     .bind(source_detail_uuid)
@@ -1599,7 +1624,8 @@ async fn return_source_cost(
     let row = sqlx::query_as::<_, (String, Decimal, Decimal)>(
         "SELECT direction,SUM(cost_amount) AS cost_amount,SUM(qty) AS qty \
          FROM stock_bill_executions \
-         WHERE tenant_id=$1 AND bill_detail_id=$2 GROUP BY direction",
+         WHERE tenant_id=$1 AND bill_detail_id=$2 \
+           AND reversed=FALSE AND reversal_key IS NULL GROUP BY direction",
     )
     .bind(tenant_id.as_uuid())
     .bind(source_detail_id)
@@ -1743,7 +1769,7 @@ async fn load_bill(
     map_bill(row, details).map(Some)
 }
 
-async fn load_details(
+pub(crate) async fn load_details(
     tx: &mut PgConnection,
     tenant_id: TenantId,
     bill_id: StockBillId,
@@ -1771,7 +1797,7 @@ fn stored_bill_type(bill_type: StockBillType) -> &'static str {
     }
 }
 
-fn map_bill(row: BillRow, details: Vec<StockBillDetail>) -> Result<StockBill, AppError> {
+pub(crate) fn map_bill(row: BillRow, details: Vec<StockBillDetail>) -> Result<StockBill, AppError> {
     let status = match row.status.as_str() {
         "draft" => StockBillStatus::Draft,
         "submitted" => StockBillStatus::Submitted,
@@ -1871,11 +1897,23 @@ async fn execution_exists_for_bill(
 
 /// Check whether the bill's business month already has a closed accounting
 /// period. Returns the period string if closed, `Ok(None)` otherwise.
-async fn closed_period_for_bill(
+pub(crate) async fn closed_period_for_bill(
     tx: &mut PgConnection,
     tenant_id: TenantId,
     bill_id: StockBillId,
 ) -> Result<Option<String>, AppError> {
+    let period = {
+        let bill_date: DateTime<Utc> =
+            sqlx::query_scalar("SELECT bill_date FROM stock_bills WHERE tenant_id=$1 AND id=$2")
+                .bind(tenant_id.as_uuid())
+                .bind(bill_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(InfraError::from)?
+                .ok_or_else(|| AppError::not_found("库存单据不存在"))?;
+        bill_date.format("%Y-%m").to_string()
+    };
+    crate::accounting_period_pg::lock_period_for_check(tx, tenant_id, &period).await?;
     let period: Option<String> = sqlx::query_scalar(
         "SELECT ap.period \
          FROM stock_bills sb \
@@ -1898,6 +1936,7 @@ async fn closed_period_for_date(
     date: DateTime<Utc>,
 ) -> Result<Option<String>, AppError> {
     let period = date.format("%Y-%m").to_string();
+    crate::accounting_period_pg::lock_period_for_check(tx, tenant_id, &period).await?;
     let closed: Option<String> = sqlx::query_scalar(
         "SELECT period FROM accounting_periods \
          WHERE tenant_id=$1 AND period=$2 AND status='closed'",
@@ -2115,8 +2154,8 @@ async fn post_bill_entry(
     sqlx::query(
         "INSERT INTO stock_cost_flows \
          (id,tenant_id,warehouse_id,sku_id,batch_no,direction,qty,unit_cost,amount,method, \
-          is_estimated,reversed,occurred_at,created_at,bill_id,bill_detail_id) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'moving_avg',$10,FALSE,$11,$11,$12,$13)",
+          is_estimated,reversed,occurred_at,created_at,bill_id,bill_detail_id,stock_flow_id) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'moving_avg',$10,FALSE,$11,$11,$12,$13,$14)",
     )
     .bind(cost_flow_id.as_uuid())
     .bind(entry.tenant_id.as_uuid())
@@ -2135,6 +2174,7 @@ async fn post_bill_entry(
     .bind(entry.occurred_at)
     .bind(bill_id.as_uuid())
     .bind(bill_detail_id.as_uuid())
+    .bind(flow_id.as_uuid())
     .execute(&mut *tx)
     .await
     .map_err(InfraError::from)?;

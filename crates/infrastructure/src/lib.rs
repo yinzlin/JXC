@@ -56,6 +56,10 @@ pub mod sku;
 pub mod sqlite;
 #[cfg(feature = "postgres")]
 pub mod stock_bill_pg;
+#[cfg(feature = "postgres")]
+mod stock_bill_reverse_pg;
+#[cfg(feature = "sqlite")]
+mod stock_bill_reverse_sqlite;
 #[cfg(feature = "sqlite")]
 pub mod stock_bill_sqlite;
 #[cfg(feature = "postgres")]

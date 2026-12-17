@@ -1006,6 +1006,18 @@ fn StockBillDetail(
                             "重算账面快照"
                         }
                     }
+                    if matches!(value.status.as_str(), "executing" | "closed")
+                        && user.role == "admin"
+                        && can_operate(&user, &value.bill_type)
+                        && value.legacy_order_id.is_none()
+                    {
+                        button {
+                            class: "danger",
+                            disabled: busy(),
+                            onclick: move |_| run_action("reverse-execute", None),
+                            "反审核"
+                        }
+                    }
                     if value.status == "draft" && can_operate(&user, &value.bill_type) {
                         button { class: "primary", disabled: busy(), onclick: move |_| run_action("submit", None), "提交" }
                         button { class: "danger", disabled: busy(), onclick: move |_| run_action("void", None), "作废" }

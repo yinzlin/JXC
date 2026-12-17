@@ -39,6 +39,22 @@ pub(crate) async fn post_in_transaction(
     tx: &mut sqlx::SqliteConnection,
     entry: &LedgerEntry,
 ) -> Result<LedgerResult, AppError> {
+    post_in_transaction_with_reversal(tx, entry, None).await
+}
+
+pub(crate) async fn post_reversal_in_transaction(
+    tx: &mut sqlx::SqliteConnection,
+    entry: &LedgerEntry,
+    original_cost_amount: Money4,
+) -> Result<LedgerResult, AppError> {
+    post_in_transaction_with_reversal(tx, entry, Some(original_cost_amount)).await
+}
+
+async fn post_in_transaction_with_reversal(
+    tx: &mut sqlx::SqliteConnection,
+    entry: &LedgerEntry,
+    reverse_cost_amount: Option<Money4>,
+) -> Result<LedgerResult, AppError> {
     // Bill execution calls this function directly, so validation must live
     // inside the transactional path rather than only in StockLedger::post.
     validate_entry(entry)?;
@@ -177,74 +193,78 @@ pub(crate) async fn post_in_transaction(
     let old_qty = quantity;
     let old_total = total_amount;
 
-    let (next, movement) = match entry.direction {
-        LedgerDirection::In => {
-            MovingAverageCosting::receive(balance, entry.quantity, entry.unit_cost)
+    let (next, movement) = if let Some(original_amount) = reverse_cost_amount {
+        post_exact_reversal(balance, entry, original_amount)?
+    } else {
+        match entry.direction {
+            LedgerDirection::In => {
+                MovingAverageCosting::receive(balance, entry.quantity, entry.unit_cost)
+            }
+            LedgerDirection::Out => {
+                // Expiry gate: expired batches are blocked by default; only an
+                // authorized release (audited at the service layer) may issue.
+                let expire_date: Option<chrono::NaiveDate> =
+                    row.try_get("expire_date").map_err(InfraError::from)?;
+                if !entry.expired_release
+                    && expire_date.is_some_and(|date| date < entry.occurred_at.date_naive())
+                {
+                    return Err(AppError::validation(format!(
+                        "批次 {} 已于 {} 过期，需授权放行后才能出库",
+                        if entry.batch_no.is_empty() {
+                            "无批次".to_string()
+                        } else {
+                            entry.batch_no.clone()
+                        },
+                        expire_date.expect("checked above")
+                    )));
+                }
+                let released = entry.released_reserved_quantity;
+                if released.raw() < 0 || released > reserved {
+                    return Err(AppError::conflict("待释放的预占数量超过库存预占汇总"));
+                }
+                let available = quantity
+                    .checked_sub(reserved.checked_sub(released)?)
+                    .map_err(AppError::from)?;
+                if available.raw() < entry.quantity.raw() && !entry.allow_negative_stock {
+                    return Err(AppError::from(DomainError::InsufficientStock {
+                        available: available.to_string(),
+                        requested: entry.quantity.to_string(),
+                    }));
+                }
+                if let Some(source_cost) = entry.cost_override {
+                    MovingAverageCosting::issue_at_source_cost(balance, entry.quantity, source_cost)
+                } else {
+                    MovingAverageCosting::issue(
+                        balance,
+                        entry.quantity,
+                        entry.allow_negative_stock,
+                        Some(entry.unit_cost),
+                    )
+                }
+            }
+            LedgerDirection::Adjust => {
+                // Cost adjustment: quantity stays the same, avg_cost / total_amount
+                // are replaced directly by the target values carried on the entry.
+                // flow qty is zero; cost_flow.amount records the delta.
+                if old_qty.raw() <= 0 {
+                    return Err(AppError::validation("零库存或负库存批次不能进行成本调整"));
+                }
+                let new_cost = entry.unit_cost;
+                new_cost.require_non_negative()?;
+                let new_total = Money4::from_qty_and_price(old_qty, new_cost)?;
+                let next_balance = CostBalance::new(old_qty, new_total, new_cost);
+                let delta = new_total.checked_sub(old_total)?;
+                let mv = jxc_domain::costing::CostMovement {
+                    quantity: Qty4::ZERO,
+                    unit_cost: new_cost,
+                    amount: delta,
+                    estimated: false,
+                };
+                Ok((next_balance, mv))
+            }
         }
-        LedgerDirection::Out => {
-            // Expiry gate: expired batches are blocked by default; only an
-            // authorized release (audited at the service layer) may issue.
-            let expire_date: Option<chrono::NaiveDate> =
-                row.try_get("expire_date").map_err(InfraError::from)?;
-            if !entry.expired_release
-                && expire_date.is_some_and(|date| date < entry.occurred_at.date_naive())
-            {
-                return Err(AppError::validation(format!(
-                    "批次 {} 已于 {} 过期，需授权放行后才能出库",
-                    if entry.batch_no.is_empty() {
-                        "无批次".to_string()
-                    } else {
-                        entry.batch_no.clone()
-                    },
-                    expire_date.expect("checked above")
-                )));
-            }
-            let released = entry.released_reserved_quantity;
-            if released.raw() < 0 || released > reserved {
-                return Err(AppError::conflict("待释放的预占数量超过库存预占汇总"));
-            }
-            let available = quantity
-                .checked_sub(reserved.checked_sub(released)?)
-                .map_err(AppError::from)?;
-            if available.raw() < entry.quantity.raw() && !entry.allow_negative_stock {
-                return Err(AppError::from(DomainError::InsufficientStock {
-                    available: available.to_string(),
-                    requested: entry.quantity.to_string(),
-                }));
-            }
-            if let Some(source_cost) = entry.cost_override {
-                MovingAverageCosting::issue_at_source_cost(balance, entry.quantity, source_cost)
-            } else {
-                MovingAverageCosting::issue(
-                    balance,
-                    entry.quantity,
-                    entry.allow_negative_stock,
-                    Some(entry.unit_cost),
-                )
-            }
-        }
-        LedgerDirection::Adjust => {
-            // Cost adjustment: quantity stays the same, avg_cost / total_amount
-            // are replaced directly by the target values carried on the entry.
-            // flow qty is zero; cost_flow.amount records the delta.
-            if old_qty.raw() <= 0 {
-                return Err(AppError::validation("零库存或负库存批次不能进行成本调整"));
-            }
-            let new_cost = entry.unit_cost;
-            new_cost.require_non_negative()?;
-            let new_total = Money4::from_qty_and_price(old_qty, new_cost)?;
-            let next_balance = CostBalance::new(old_qty, new_total, new_cost);
-            let delta = new_total.checked_sub(old_total)?;
-            let mv = jxc_domain::costing::CostMovement {
-                quantity: Qty4::ZERO,
-                unit_cost: new_cost,
-                amount: delta,
-                estimated: false,
-            };
-            Ok((next_balance, mv))
-        }
-    }
-    .map_err(AppError::from)?;
+        .map_err(AppError::from)?
+    };
 
     let updated = sqlx::query(
         "UPDATE stocks SET qty=?5,avg_cost=?6,total_amount=?7,version=version+1, \
@@ -301,8 +321,8 @@ pub(crate) async fn post_in_transaction(
     sqlx::query(
         "INSERT INTO stock_cost_flows \
              (id,tenant_id,warehouse_id,sku_id,batch_no,direction,qty,unit_cost,amount,method, \
-              is_estimated,reversed,occurred_at,created_at,bill_id,bill_detail_id) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'moving_avg',?10,0,?11,?11,?12,?13)",
+              is_estimated,reversed,occurred_at,created_at,bill_id,bill_detail_id,stock_flow_id) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'moving_avg',?10,0,?11,?11,?12,?13,?14)",
     )
     .bind(cost_flow_id.to_string())
     .bind(entry.tenant_id.to_string())
@@ -317,6 +337,7 @@ pub(crate) async fn post_in_transaction(
     .bind(support::timestamp(entry.occurred_at))
     .bind(entry.bill_id.map(|id| id.to_string()))
     .bind(entry.bill_detail_id.map(|id| id.to_string()))
+    .bind(flow_id.to_string())
     .execute(&mut *tx)
     .await
     .map_err(InfraError::from)?;
@@ -332,6 +353,20 @@ pub(crate) async fn post_in_transaction(
         stock_flow_id: Some(flow_id),
         stock_cost_flow_id: Some(cost_flow_id),
     })
+}
+
+fn post_exact_reversal(
+    balance: CostBalance,
+    entry: &LedgerEntry,
+    original_amount: Money4,
+) -> Result<(CostBalance, CostMovement), AppError> {
+    let reverse_direction = match entry.direction {
+        LedgerDirection::In => BillDirection::In,
+        LedgerDirection::Out => BillDirection::Out,
+        LedgerDirection::Adjust => BillDirection::Adjust,
+    };
+    MovingAverageCosting::reverse_exact(balance, reverse_direction, entry.quantity, original_amount)
+        .map_err(AppError::from)
 }
 
 fn parse_uuid(row: &sqlx::sqlite::SqliteRow, name: &str) -> Result<uuid::Uuid, InfraError> {

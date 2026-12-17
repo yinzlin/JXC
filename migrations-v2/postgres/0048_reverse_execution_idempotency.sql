@@ -1,0 +1,6 @@
+-- 0048 reverse execution idempotency guard
+-- 2026-12-17
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_bill_executions_reversal
+    ON stock_bill_executions(tenant_id, bill_id, reversal_key)
+    WHERE reversal_key IS NOT NULL;

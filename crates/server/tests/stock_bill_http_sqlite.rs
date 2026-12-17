@@ -3058,6 +3058,98 @@ fn check_gain_cost_policy_supports_specified_and_last_receipt() {
 }
 
 #[test]
+fn reverse_execute_requires_admin_and_writes_atomic_audit() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let login = server.login(&admin, "admin");
+    let warehouse = create_warehouse(&server, &admin, "REV-A");
+    let (_, sku) = create_sku(&server, &admin);
+    let receipt: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/stock-bills",
+        "reverse-http-create-0001",
+        stock_bill_body(warehouse, sku, "5"),
+    );
+    approve_and_execute(&server, &admin, &receipt, None, "reverse-http");
+
+    let tenant_id = login.user.tenant_id;
+    let keeper_id = create_scoped_user(
+        &server,
+        tenant_id,
+        "reverse-keeper",
+        "warehouse",
+        &[(warehouse, true, true)],
+    );
+    let keeper = server.client();
+    server.login(&keeper, "reverse-keeper");
+    let forbidden = server.write_response(
+        &keeper,
+        Method::POST,
+        &format!("/api/stock-bills/{}/reverse-execute", receipt.id),
+        "reverse-http-keeper-key",
+        json!({}),
+    );
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    let reversed: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/reverse-execute", receipt.id),
+        "reverse-http-admin-key",
+        json!({}),
+    );
+    assert_eq!(reversed.status, "approved");
+    assert_eq!(reversed.details[0].executed_quantity, "0.0000");
+
+    let replay: StockBillDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/stock-bills/{}/reverse-execute", receipt.id),
+        "reverse-http-admin-key",
+        json!({}),
+    );
+    assert_eq!(replay.version, reversed.version);
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    let audit_count: i64 = runtime
+        .block_on(
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_logs \
+             WHERE action='stock_bill.reverse_execute' AND object_id=?1",
+            )
+            .bind(receipt.id.to_string())
+            .fetch_one(&pool),
+        )
+        .unwrap();
+    assert_eq!(audit_count, 1, "幂等重放不重复审计");
+    let flows: i64 = runtime
+        .block_on(
+            sqlx::query_scalar("SELECT COUNT(*) FROM stock_flows WHERE bill_id=?1")
+                .bind(receipt.id.to_string())
+                .fetch_one(&pool),
+        )
+        .unwrap();
+    // Original inbound + reverse posting.
+    assert_eq!(flows, 2);
+    let actor: String = runtime
+        .block_on(
+            sqlx::query_scalar(
+                "SELECT user_id FROM audit_logs WHERE action='stock_bill.reverse_execute' LIMIT 1",
+            )
+            .fetch_one(&pool),
+        )
+        .unwrap();
+    assert_ne!(actor, keeper_id.to_string());
+    runtime.block_on(pool.close());
+}
+
+#[test]
 fn cost_adjust_http_and_accounting_period_close_reopen_audit() {
     let server = TestServer::start();
     let admin = server.client();

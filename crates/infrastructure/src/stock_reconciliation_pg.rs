@@ -107,7 +107,7 @@ pub(crate) async fn reconcile(
     );
     cost_query.push_bind(tenant_id.as_uuid());
     push_scope(&mut cost_query, "warehouse_id", warehouse_ids, warehouse_id);
-    cost_query.push(" AND reversed=FALSE ORDER BY warehouse_id,sku_id,batch_no,occurred_at,id");
+    cost_query.push(" ORDER BY warehouse_id,sku_id,batch_no,occurred_at,id");
     let cost_rows = cost_query
         .build()
         .fetch_all(pool)

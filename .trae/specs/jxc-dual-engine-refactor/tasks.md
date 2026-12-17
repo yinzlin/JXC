@@ -337,7 +337,7 @@
   - `rubric` TR-9.4: 仓储作业 Web 流程；scale 1-5；anchors 1 = 不能录入实盘/到货，3 = 可操作但缺少差异反馈，5 = 全流程清晰且移动端可完成审核；threshold >= 4。
 
 ## Task 10: 实现退货、成本调整、反审核与期间冲销基础
-- **Status**: `in_progress`（2026-12-17：成本调整单、结账/反结账 API 与跨期锁已落地并通过 SQLite/PG 定向回归；反审核服务入口与“后续成本消耗”拦截仍待收口）
+- **Status**: `completed`（2026-12-17：R1 fail → I-1~I-4 修复 → R2 fail（新发现 I-5）→ I-5 修复 → **R3 pass**。三轮独立 Review，三个 checkpoint 全部通过，双端定向 + workspace 全量 + clippy/fmt 全绿；AC-7/AC-10/AC-14 和 TR-10.1/TR-10.2/TR-10.3 在 Task 10 约定范围内满足）
 - **Priority**: `medium`
 - **Depends On**: Task 9
 - **已提前完成并验证的子项**:
@@ -361,8 +361,21 @@
   - **结账 API**：`GET /api/v2/accounting-periods?from=YYYY-MM&to=YYYY-MM`（所有登录操作员可读）、`POST /api/v2/accounting-periods/{period}/close|reopen`（仅 admin）；close/reopen 幂等，reopen 必须填写原因。0046 新增 `accounting_period_audits`，期间状态变更与统一 `audit_logs` 在同一事务写入，重复操作不重复审计。
   - **跨期控制**：创建（支持可选 `bill_date` 补录历史月份）、状态提交/审核/作废、执行、在途到货、盘点重算均检查单据业务月份；旧采购收货/销售发货的共享过账入口检查当前 UTC 月份。幂等创建/状态/执行重放放行，失败事务不写订单或库存。
   - 验证：SQLite `opening` 7/7（含成本调整数量不变/均价与金额更新/adjust 零数量流水）、`accounting_periods_v2` 2/2；PG 期间与成本调整 ignored 2/2；真实 HTTP 新增“历史月份关账→补单/提交 409、无原因反结账 400、反结账后成本调整成功、双审计”场景通过；application 权限/原因测试通过。
-- **本任务剩余范围**:
-  - 将已有 `reverse_execute_stock_bill` 接到服务/HTTP 反审核入口，恢复单据执行数量与状态；按 TR-10.2 拦截已结账期间及存在后续成本消耗的反审核。当前数据库反向过账函数已存在，但尚无应用层调用方与完整端到端回归。
+- **本轮反审核收口（2026-12-17）**:
+  - 新增独立 SQLite/PG 反审核事务模块，并接入 `StockBillRepository::reverse_execute`、应用服务与 `POST /api/stock-bills/{id}/reverse-execute`；仅管理员且通过单据类型角色和源/目标/在途仓写权限校验，无请求体，必须携带 `Idempotency-Key`。旧采购/销售订单联动单据禁止直接反审核。
+  - 仅 `executing`/`closed` 可反审核；单据业务月份已结账时返回冲突，需先反结账。同仓/SKU/批次在原流水之后存在其他出库或成本调整时拦截，要求先反审核后续单据；SQLite 用 `rowid`、PG 用 0047 新增的 `stock_flows.posting_seq` identity 作为稳定顺序，排除本单、反向流水和已冲销流水，避免同秒审批时间造成漏判。
+  - 按原 `stock_cost_flows.amount` 调用 `MovingAverageCosting::reverse_exact` 精确回冲，而非按当前均价重新估算；入库/出库/调整分别恢复数量与金额，后续消耗导致原入库数量不足时返回明确冲突。原流水只标记 `reversed/reversal_of`，不删除；成本流水新增 `stock_flow_id` 精确关联数量流水。
+  - 恢复明细 `executed_qty/cost_price/cost_amount`（盘点同时清空 `counted_qty`）和单据 `approved` 状态及版本；原执行行标记 reversed 并写入 `stage='reverse'` 幂等标记，剩余可执行/可退/在途汇总均排除反向标记。相同幂等键重放返回当前单据，不重复过账、不重复审计。
+  - 审计 `stock_bill.reverse_execute` 与库存更新、状态恢复在同一事务写入。对账改为包含反向流水按方向净额累计，避免原流水与反向流水被重复排除后产生虚假差异。
+  - 0047 双端迁移为执行行增加 `reversed/reversal_key` 与索引、为成本流水增加 `stock_flow_id`；PG 另增 `posting_seq` 并把执行行 stage CHECK 扩展为包含 `reverse`，SQLite/PG schema 版本断言更新为 47。
+- **Completion Evidence**:
+  - `cargo test -p jxc-infrastructure --no-default-features --features sqlite --test stock_bill_reverse_v2`：**5/5 通过**，覆盖入库反审核的数量/成本/状态/幂等与对账平衡、后续出库拦截及出库自身反审核、成本调整恢复原均价、退货可退数量恢复、结账拦截与反结账放行。
+  - `cargo test -p jxc-infrastructure --no-default-features --features postgres --test stock_bill_reverse_v2 -- --ignored --test-threads=1`：PG 入库反审核、幂等及后续消耗守卫 **1/1 通过**；PG 全量 ignored 串行另覆盖该场景。
+  - `stock_reconciliation_v2` SQLite **1/1**、`stock_reconciliation_pg` ignored **1/1** 通过；`stock_bill_http_sqlite` **21/21 通过**，其中真实 HTTP 场景验证仓管 403、管理员成功、同键重放版本不变、流水/审计各只写一次。
+  - `cargo test --workspace --all-features`：退出码 0；`cargo clippy --workspace --all-targets --all-features -- -D warnings`：退出码 0；`cargo fmt --all -- --check` 与 `git diff --check`：通过。
+  - `cargo test -p jxc-infrastructure --no-default-features --features postgres -- --ignored --test-threads=1`：退出码 0，`postgres` 16/16、`stock_bill_pg_v2` 5/5、schema generation 2/2，以及 ledger/reservation/opening/reconciliation/reverse 等场景全部通过；仅使用专用 `jxc_infra_test` 库。
+  - 文档已同步 `docs/api.md` 反审核入口/前置条件/幂等与审计说明、`docs/code-wiki/13-测试与二次开发.md` 测试索引和成本/期间边界。未提交、未发布，改动保留工作区。
+  - TR-10.1/10.3 由既有退货、成本调整、期间测试及上述全量回归持续覆盖；TR-10.2 的双端正常反审核、幂等、期间和后续消耗拦截证据如上。Task 10 不包含 Task 11/12 的 FIFO、个别计价、全月加权和月结算法。
 - **Description**:
   - 实现销售退货按原出库成本回冲、采购退货按原入库成本冲减，并关联来源明细。
   - 实现只调金额不调数量的成本调整单、反关闭/反审核前置检查和反向流水；原流水只标记冲销关系，不删除。
@@ -372,6 +385,41 @@
   - `rule` TR-10.1: 退货数量不得超过可退数量，退货成本取自原出库/入库而非当前售价；成本调整不改变数量。
   - `rule` TR-10.2: 反审核生成反向流水并恢复单据状态，重复反审核幂等；已结账期间和存在后续成本消耗时按规则拦截。
   - `rule` TR-10.3: 结账后直接补单/改单被拒绝，反结账需权限且有审计。
+
+## Issue I-1: 修正后续出库/成本调整拦截谓词
+- **Status**: `completed`
+- **Priority**: high
+- **Depends On**: Task 10
+- **Discovered By**: Review R1
+- **Fixed**: 2026-12-17；谓词从 `later.direction='out' OR ?6='adjust'` 改为 `later.direction='out' OR later.direction='adjust'`（SQLite rowid、PG posting_seq 稳定顺序；bill_id NOT IS/DISTINCT 排除本单）。新增测试 `later_cost_adjustment_blocks_receipt_but_not_following_receipt`。Review R3 static pass。
+
+## Issue I-2: 消除 PG 期间锁与后续消耗检查的并发窗口
+- **Status**: `completed`
+- **Priority**: high
+- **Depends On**: Task 10
+- **Discovered By**: Review R1
+- **Fixed**: 2026-12-17；PG 新增共享 advisory lock `lock_period_for_check`，`closed_period_for_bill/date` 统一调用；close/reopen 排他锁互斥。SQLite `BEGIN IMMEDIATE` 保持不变。Review R3 static pass。
+
+## Issue I-3: 历史流水成本无法精确关联时禁止零成本回冲
+- **Status**: `completed`
+- **Priority**: high
+- **Depends On**: Task 10
+- **Discovered By**: Review R1
+- **Fixed**: 2026-12-17；分步 `resolve_original_cost`（stock_flow_id → 执行行 cost_flow_id → 执行行 cost_amount → 同单据/明细/方向唯一候选），任何歧义显式 conflict。新增测试 `ambiguous_legacy_cost_is_rejected_without_partial_reversal`。Review R3 static pass。
+
+## Issue I-4: 恢复部分执行与零差异盘点/调整单据
+- **Status**: `completed`
+- **Priority**: high
+- **Depends On**: Task 10
+- **Discovered By**: Review R1
+- **Fixed**: 2026-12-17；`executed_detail_ids` 过滤 reversed=0/FALSE；`restore_details` 仅处理实际执行明细；Check/CostAdjust 跳过数量核对；`flows.is_empty() && executed_details.is_empty()` 双空才拒绝。新增测试 `partial_multi_line_and_zero_difference_count_can_be_reversed`。Review R3 static pass。
+
+## Issue I-5: PG stocks FOR UPDATE 锁需前移至所有 SELECT 之前 + 0048 唯一索引
+- **Status**: `completed`
+- **Priority**: high
+- **Depends On**: Task 10
+- **Discovered By**: Review R2
+- **Fixed**: 2026-12-17；`lock_flow_stocks_pre_flows`（仅 bill.details 推键，BTreeSet 稳定顺序）在所有 `load_flows`/`executed_detail_ids` 之前执行；0048 双端迁移 `CREATE UNIQUE INDEX stock_bill_executions(tenant_id,bill_id,reversal_key) WHERE reversal_key IS NOT NULL`；schema 断言 48。Review R3 static pass。
 
 ## Task 11: 实现 FIFO 与个别计价
 - **Status**: `pending`

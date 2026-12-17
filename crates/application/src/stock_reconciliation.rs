@@ -117,7 +117,7 @@ pub fn build_reconciliation_report(
                 fixed4(expected_amount),
                 fixed4(i128::from(stock.amount_raw)),
                 fixed4(i128::from(stock.amount_raw) - expected_amount),
-                "库存金额与未冲销成本流水净额不一致",
+                "库存金额与成本流水净额（含反向流水）不一致",
             ));
         }
     }

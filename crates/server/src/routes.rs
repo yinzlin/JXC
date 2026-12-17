@@ -248,6 +248,10 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/stock-bills/{id}/void", post(void_stock_bill))
         .route("/stock-bills/{id}/execute", post(execute_stock_bill))
         .route(
+            "/stock-bills/{id}/reverse-execute",
+            post(reverse_execute_stock_bill),
+        )
+        .route(
             "/stock-bills/{id}/receive-transit",
             post(receive_transit_stock_bill),
         )
