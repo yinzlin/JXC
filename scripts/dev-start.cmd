@@ -4,7 +4,7 @@ setlocal EnableExtensions
 
 for %%I in ("%~dp0..") do set "ROOT=%%~fI"
 set "BINARY=%ROOT%\target\debug\jxc-server.exe"
-if not defined JXC_DEV_DB set "JXC_DEV_DB=%ROOT%\.dev-data\jxc-v2-dev.db"
+if not defined JXC_DEV_DB set "JXC_DEV_DB=%ROOT%\.dev-data\jxc-dev.db"
 set "DEV_DB=%JXC_DEV_DB%"
 
 if not exist "%BINARY%" (

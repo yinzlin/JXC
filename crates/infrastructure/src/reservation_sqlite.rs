@@ -358,6 +358,7 @@ async fn consume(
         quantity,
         unit_cost: Price6::ZERO,
         cost_override: None,
+        cost_layer_id: None,
         allow_negative_stock: false,
         expired_release: false,
         released_reserved_quantity: quantity,

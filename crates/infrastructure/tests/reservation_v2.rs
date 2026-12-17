@@ -102,6 +102,7 @@ fn receipt(tenant: TenantId, warehouse: WarehouseId, sku: SkuId) -> LedgerEntry 
         quantity: Qty4::from_raw(100_000),
         unit_cost: Price6::from_raw(2_500_000),
         cost_override: None,
+        cost_layer_id: None,
         allow_negative_stock: false,
         expired_release: false,
         released_reserved_quantity: Qty4::ZERO,

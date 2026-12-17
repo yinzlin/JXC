@@ -94,6 +94,7 @@ pub(crate) async fn reverse_execute(
             quantity: Qty4::from_raw(flow.qty),
             unit_cost: Price6::ZERO,
             cost_override: None,
+            cost_layer_id: None,
             allow_negative_stock: true,
             expired_release: false,
             released_reserved_quantity: Qty4::ZERO,

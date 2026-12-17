@@ -95,6 +95,7 @@ fn entry(
         quantity: qty.parse().unwrap(),
         unit_cost: cost.parse().unwrap(),
         cost_override: None,
+        cost_layer_id: None,
         allow_negative_stock: false,
         expired_release: false,
         released_reserved_quantity: Qty4::ZERO,
@@ -283,4 +284,116 @@ async fn pg_fifo_ledger_creates_layers_and_consumes_oldest_first() {
     .await
     .unwrap();
     assert_eq!(out_layers, layer_ids);
+}
+
+fn pg_specific_issue(
+    tenant: TenantId,
+    warehouse: WarehouseId,
+    sku: SkuId,
+    qty: &str,
+    layer_id: Option<uuid::Uuid>,
+    line: &str,
+) -> LedgerEntry {
+    LedgerEntry {
+        tenant_id: tenant,
+        warehouse_id: warehouse,
+        sku_id: sku,
+        batch_no: String::new(),
+        expire_date: None,
+        direction: LedgerDirection::Out,
+        movement_type: "sales_shipment".into(),
+        quantity: qty.parse().unwrap(),
+        unit_cost: Price6::ZERO,
+        cost_override: None,
+        cost_layer_id: layer_id,
+        allow_negative_stock: false,
+        expired_release: false,
+        released_reserved_quantity: Qty4::ZERO,
+        reference_type: "test_bill_pg".into(),
+        reference_id: "bill-pg-1".into(),
+        bill_id: None,
+        bill_detail_id: None,
+        source_line_key: line.into(),
+        request_key: format!("request-{line}"),
+        occurred_at: Utc::now(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn pg_specific_ledger_issues_from_the_named_layer() {
+    let (pool, tenant, warehouse, sku) = fixture().await;
+    set_costing_method(&pool, tenant, "specific").await;
+    let ledger = PgStockLedger::new(pool.clone());
+
+    ledger
+        .post(&entry(
+            tenant,
+            warehouse,
+            sku,
+            LedgerDirection::In,
+            "10",
+            "2",
+            "spec-in-1",
+        ))
+        .await
+        .unwrap();
+    ledger
+        .post(&entry(
+            tenant,
+            warehouse,
+            sku,
+            LedgerDirection::In,
+            "10",
+            "5",
+            "spec-in-2",
+        ))
+        .await
+        .unwrap();
+
+    let layer_ids: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM cost_layers ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(layer_ids.len(), 2);
+
+    let issued = ledger
+        .post(&pg_specific_issue(
+            tenant,
+            warehouse,
+            sku,
+            "4",
+            Some(layer_ids[1]),
+            "spec-out-1",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(issued.cost_amount.raw(), 200_000);
+    assert_eq!(issued.quantity_after.raw(), 160_000);
+    assert_eq!(issued.amount_after.raw(), 500_000);
+
+    let out_layer: uuid::Uuid = sqlx::query_scalar(
+        "SELECT cost_layer_id FROM stock_cost_flows \
+         WHERE direction='out' AND method='specific'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(out_layer, layer_ids[1]);
+
+    // Missing layer id must fail closed.
+    assert!(
+        ledger
+            .post(&pg_specific_issue(
+                tenant,
+                warehouse,
+                sku,
+                "1",
+                None,
+                "spec-out-no-layer",
+            ))
+            .await
+            .is_err()
+    );
 }

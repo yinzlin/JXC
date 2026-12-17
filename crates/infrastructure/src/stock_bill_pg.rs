@@ -456,6 +456,7 @@ impl StockBillRepository for PgStockBillRepository {
                 quantity: if is_cost_adjust { Qty4::ZERO } else { quantity },
                 unit_cost: line.unit_price.unwrap_or(Price6::ZERO),
                 cost_override: None,
+                cost_layer_id: None,
                 allow_negative_stock: false,
                 expired_release: command.release_expired,
                 released_reserved_quantity: Qty4::ZERO,
@@ -1530,6 +1531,7 @@ fn special_entry(
         unit_cost,
         cost_override: (bill_type == StockBillType::ReturnOut && direction == LedgerDirection::Out)
             .then_some(unit_cost),
+        cost_layer_id: None,
         allow_negative_stock: false,
         expired_release: release_expired,
         released_reserved_quantity: Qty4::ZERO,
@@ -2362,6 +2364,7 @@ pub(crate) async fn reverse_execute_stock_bill(
             quantity,
             unit_cost: Price6::ZERO,
             cost_override: None,
+            cost_layer_id: None,
             allow_negative_stock: true,
             expired_release: false,
             released_reserved_quantity: Qty4::ZERO,

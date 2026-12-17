@@ -386,22 +386,47 @@ async fn post_in_transaction_with_reversal(
                         ));
                     }
                     let mut layers = load_cost_layers(tx, entry).await?;
-                    let (consumptions, next_balance) =
-                        FifoCosting::issue(&mut layers, entry.quantity).map_err(AppError::from)?;
-                    let postings = consumptions
-                        .into_iter()
-                        .map(|consumption| PostingMovement {
-                            movement: CostMovement {
-                                quantity: consumption.quantity,
-                                unit_cost: consumption.unit_cost,
-                                amount: consumption.amount,
-                                estimated: false,
-                            },
-                            cost_layer_id: Some(consumption.layer_id),
-                            created_layer: None,
-                        })
-                        .collect();
-                    (next_balance, postings)
+                    if method == CostingMethod::Specific {
+                        // Specific costing never guesses: an explicit, still
+                        // available layer id is mandatory.
+                        let layer_id = entry.cost_layer_id.ok_or_else(|| {
+                            AppError::validation("个别计价出库必须指定存在的成本层")
+                        })?;
+                        let (consumption, next_balance) =
+                            SpecificCosting::issue_at_layer(&mut layers, layer_id, entry.quantity)
+                                .map_err(AppError::from)?;
+                        (
+                            next_balance,
+                            vec![PostingMovement {
+                                movement: CostMovement {
+                                    quantity: consumption.quantity,
+                                    unit_cost: consumption.unit_cost,
+                                    amount: consumption.amount,
+                                    estimated: false,
+                                },
+                                cost_layer_id: Some(consumption.layer_id),
+                                created_layer: None,
+                            }],
+                        )
+                    } else {
+                        let (consumptions, next_balance) =
+                            FifoCosting::issue(&mut layers, entry.quantity)
+                                .map_err(AppError::from)?;
+                        let postings = consumptions
+                            .into_iter()
+                            .map(|consumption| PostingMovement {
+                                movement: CostMovement {
+                                    quantity: consumption.quantity,
+                                    unit_cost: consumption.unit_cost,
+                                    amount: consumption.amount,
+                                    estimated: false,
+                                },
+                                cost_layer_id: Some(consumption.layer_id),
+                                created_layer: None,
+                            })
+                            .collect();
+                        (next_balance, postings)
+                    }
                 } else if let Some(source_cost) = entry.cost_override {
                     let (next, movement) = MovingAverageCosting::issue_at_source_cost(
                         balance,
@@ -721,6 +746,7 @@ mod tests {
             quantity: qty.parse().unwrap(),
             unit_cost: cost.parse().unwrap(),
             cost_override: None,
+            cost_layer_id: None,
             allow_negative_stock: false,
             expired_release: false,
             released_reserved_quantity: Qty4::ZERO,

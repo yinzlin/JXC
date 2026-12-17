@@ -9,7 +9,8 @@ use jxc_application::{
 };
 use jxc_domain::{
     BillDirection, CostBalance, CostLayer, CostMovement, CostingMethod, DomainError, FifoCosting,
-    Money4, MovingAverageCosting, Price6, Qty4, StockCostFlowId, StockFlowId, StockId, TenantId,
+    Money4, MovingAverageCosting, Price6, Qty4, SpecificCosting, StockCostFlowId, StockFlowId,
+    StockId, TenantId,
 };
 
 use crate::error::InfraError;
@@ -339,22 +340,45 @@ async fn post_in_transaction_with_reversal(
                         ));
                     }
                     let mut layers = load_cost_layers(tx, entry).await?;
-                    let (consumptions, next_balance) =
-                        FifoCosting::issue(&mut layers, entry.quantity).map_err(AppError::from)?;
-                    let postings = consumptions
-                        .into_iter()
-                        .map(|consumption| PostingMovement {
-                            movement: CostMovement {
-                                quantity: consumption.quantity,
-                                unit_cost: consumption.unit_cost,
-                                amount: consumption.amount,
-                                estimated: false,
-                            },
-                            cost_layer_id: Some(consumption.layer_id),
-                            created_layer: None,
-                        })
-                        .collect();
-                    (next_balance, postings)
+                    if method == CostingMethod::Specific {
+                        let layer_id = entry.cost_layer_id.ok_or_else(|| {
+                            AppError::validation("个别计价出库必须指定存在的成本层")
+                        })?;
+                        let (consumption, next_balance) =
+                            SpecificCosting::issue_at_layer(&mut layers, layer_id, entry.quantity)
+                                .map_err(AppError::from)?;
+                        (
+                            next_balance,
+                            vec![PostingMovement {
+                                movement: CostMovement {
+                                    quantity: consumption.quantity,
+                                    unit_cost: consumption.unit_cost,
+                                    amount: consumption.amount,
+                                    estimated: false,
+                                },
+                                cost_layer_id: Some(consumption.layer_id),
+                                created_layer: None,
+                            }],
+                        )
+                    } else {
+                        let (consumptions, next_balance) =
+                            FifoCosting::issue(&mut layers, entry.quantity)
+                                .map_err(AppError::from)?;
+                        let postings = consumptions
+                            .into_iter()
+                            .map(|consumption| PostingMovement {
+                                movement: CostMovement {
+                                    quantity: consumption.quantity,
+                                    unit_cost: consumption.unit_cost,
+                                    amount: consumption.amount,
+                                    estimated: false,
+                                },
+                                cost_layer_id: Some(consumption.layer_id),
+                                created_layer: None,
+                            })
+                            .collect();
+                        (next_balance, postings)
+                    }
                 } else if let Some(source_cost) = entry.cost_override {
                     let (next, movement) = MovingAverageCosting::issue_at_source_cost(
                         balance,

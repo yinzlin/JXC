@@ -42,6 +42,10 @@ pub struct LedgerEntry {
     /// Explicit source cost for purchase returns and other documented cost
     /// reversals. `None` means normal moving-average issue valuation.
     pub cost_override: Option<Price6>,
+    /// Cost layer to consume when the valuation method is `specific`. A
+    /// specific-costing issue fails closed when this is absent or depleted.
+    /// Ignored by the moving-average and FIFO engines.
+    pub cost_layer_id: Option<uuid::Uuid>,
     pub allow_negative_stock: bool,
     /// Authorized override letting an issue move an expired batch. The bill
     /// execution path must record a reason and an audit entry when set.

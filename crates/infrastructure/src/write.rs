@@ -1471,6 +1471,7 @@ async fn post_legacy_order_line(
         quantity,
         unit_cost: unit_price,
         cost_override: None,
+        cost_layer_id: None,
         allow_negative_stock: false,
         expired_release: false,
         released_reserved_quantity: Qty4::ZERO,
