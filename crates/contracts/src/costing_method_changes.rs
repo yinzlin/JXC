@@ -1,15 +1,23 @@
 use serde::{Deserialize, Serialize};
 
-/// 提交计价方法变更申请。生效日期按 YYYY-MM-DD，目标方法使用设置词表
-/// （moving_average/monthly_average/fifo/specific）。
+fn default_change_kind() -> String {
+    "request".to_string()
+}
+
+/// 提交计价方法变更申请。`change_kind=request` 需提供 target_method；
+/// `change_kind=cancel` 需提供 sku_id 且忽略 target_method。`sku_id` 为空
+/// 表示租户级基线变更。`effective_date` 按 YYYY-MM-DD。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RequestCostingMethodChange {
-    pub target_method: String,
+    #[serde(default = "default_change_kind")]
+    pub change_kind: String,
+    pub sku_id: Option<String>,
+    pub target_method: Option<String>,
     pub effective_date: String,
     pub reason: String,
 }
 
-/// 审批或被驳回。`approve=true` 表示批准，`false` 表示驳回。
+/// 审批或驳回。`approve=true` 表示批准，`false` 表示驳回。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DecideCostingMethodChange {
     pub approve: bool,
@@ -19,7 +27,9 @@ pub struct DecideCostingMethodChange {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CostingMethodChangeDto {
     pub id: String,
-    pub target_method: String,
+    pub change_kind: String,
+    pub sku_id: Option<String>,
+    pub target_method: Option<String>,
     pub effective_date: String,
     pub status: String,
     pub reason: String,

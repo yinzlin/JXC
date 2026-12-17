@@ -239,8 +239,11 @@ fn SettingEditor(
 #[component]
 fn CostingMethodChangePanel(revision: Signal<u64>) -> Element {
     let mut changes = use_signal(Vec::<CostingMethodChangeDto>::new);
+    let mut skus = use_signal(Vec::<jxc_contracts::SkuDto>::new);
     let mut error = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
+    let mut change_kind = use_signal(|| "request".to_string());
+    let mut sku_id = use_signal(String::new);
     let mut target_method = use_signal(|| "fifo".to_string());
     let mut effective_date = use_signal(String::new);
     let mut reason = use_signal(String::new);
@@ -249,9 +252,13 @@ fn CostingMethodChangePanel(revision: Signal<u64>) -> Element {
     use_effect(move || {
         let _ = revision();
         spawn(async move {
-            match ApiClient::new().costing_method_changes(None).await {
+            let api = ApiClient::new();
+            match api.costing_method_changes(None).await {
                 Ok(page) => changes.set(page.items),
                 Err(message) => error.set(Some(message)),
+            }
+            if let Ok(list) = api.skus().await {
+                skus.set(list);
             }
         });
     });
@@ -272,12 +279,20 @@ fn CostingMethodChangePanel(revision: Signal<u64>) -> Element {
                 class: "form-grid",
                 onsubmit: move |event| {
                     event.prevent_default();
+                    let kind = change_kind();
+                    let sku = sku_id();
                     if effective_date().trim().is_empty() || reason().trim().is_empty() {
                         error.set(Some("请填写生效日期与变更原因".into()));
                         return;
                     }
+                    if kind == "cancel" && sku.trim().is_empty() {
+                        error.set(Some("取消覆盖必须选择 SKU".into()));
+                        return;
+                    }
                     let request = RequestCostingMethodChange {
-                        target_method: target_method(),
+                        change_kind: kind.clone(),
+                        sku_id: if sku.trim().is_empty() || sku == "__tenant__" { None } else { Some(sku) },
+                        target_method: if kind == "cancel" { None } else { Some(target_method()) },
                         effective_date: effective_date(),
                         reason: reason(),
                     };
@@ -295,12 +310,28 @@ fn CostingMethodChangePanel(revision: Signal<u64>) -> Element {
                         busy.set(false);
                     });
                 },
-                label { "目标方法"
-                    select { value: "{target_method}", oninput: move |event| target_method.set(event.value()),
-                        option { value: "fifo", "先进先出（FIFO）" }
-                        option { value: "specific", "个别计价" }
-                        option { value: "moving_average", "移动加权平均" }
-                        option { value: "monthly_average", "全月一次加权平均" }
+                label { "变更类型"
+                    select { value: "{change_kind}", oninput: move |event| change_kind.set(event.value()),
+                        option { value: "request", "设置计价方法" }
+                        option { value: "cancel", "取消 SKU 覆盖（恢复继承）" }
+                    }
+                }
+                label { "范围（SKU）"
+                    select { value: "{sku_id}", oninput: move |event| sku_id.set(event.value()),
+                        option { value: "__tenant__", "租户级（全部 SKU）" }
+                        for item in skus() {
+                            option { value: "{item.id}", "{item.sku_code}" }
+                        }
+                    }
+                }
+                if change_kind() != "cancel" {
+                    label { "目标方法"
+                        select { value: "{target_method}", oninput: move |event| target_method.set(event.value()),
+                            option { value: "fifo", "先进先出（FIFO）" }
+                            option { value: "specific", "个别计价" }
+                            option { value: "moving_average", "移动加权平均" }
+                            option { value: "monthly_average", "全月一次加权平均" }
+                        }
                     }
                 }
                 label { "生效日期" input { r#type: "date", value: "{effective_date}", oninput: move |event| effective_date.set(event.value()) } }
@@ -309,12 +340,18 @@ fn CostingMethodChangePanel(revision: Signal<u64>) -> Element {
             }
             if let Some(message) = error() { div { class: "alert error", "{message}" } }
             div { class: "table-wrap", table {
-                thead { tr { th { "生效日期" } th { "目标方法" } th { "状态" } th { "原因/审批意见" } th { "申请人/时间" } th { "操作" } } }
+                thead { tr { th { "类型" } th { "范围" } th { "生效日期" } th { "目标方法" } th { "状态" } th { "原因/审批意见" } th { "申请人/时间" } th { "操作" } } }
                 tbody {
                     for item in changes() {
                         tr { key: "{item.id}",
+                            td { "{change_kind_label(&item.change_kind)}" }
+                            td {
+                                if let Some(sku) = item.sku_id.as_deref() {
+                                    "{sku_name(&skus(), sku)}"
+                                } else { "租户级" }
+                            }
                             td { "{item.effective_date}" }
-                            td { "{costing_method_label(&item.target_method)}" }
+                            td { "{costing_method_label(item.target_method.as_deref())}" }
                             td { "{change_status_label(&item.status)}" }
                             td {
                                 div { "{item.reason}" }
@@ -389,13 +426,28 @@ fn ChangeDecisionButtons(id: String, on_done: EventHandler<()>) -> Element {
     }
 }
 
-fn costing_method_label(method: &str) -> &'static str {
+fn costing_method_label(method: Option<&str>) -> &'static str {
     match method {
-        "fifo" => "先进先出（FIFO）",
-        "specific" => "个别计价",
-        "monthly_average" => "全月一次加权平均",
-        _ => "移动加权平均",
+        Some("fifo") => "先进先出（FIFO）",
+        Some("specific") => "个别计价",
+        Some("monthly_average") => "全月一次加权平均",
+        Some("moving_average") => "移动加权平均",
+        _ => "—",
     }
+}
+
+fn change_kind_label(kind: &str) -> &'static str {
+    match kind {
+        "cancel" => "取消覆盖",
+        _ => "设置方法",
+    }
+}
+
+fn sku_name(skus: &[jxc_contracts::SkuDto], id: &str) -> String {
+    skus.iter()
+        .find(|sku| sku.id.to_string() == id)
+        .map(|sku| sku.sku_code.clone())
+        .unwrap_or_else(|| id.to_string())
 }
 
 fn change_status_label(status: &str) -> &'static str {

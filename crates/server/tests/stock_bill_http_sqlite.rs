@@ -3458,3 +3458,205 @@ fn costing_method_change_requires_admin_approves_and_respects_closed_period() {
     assert_eq!(blocked.status(), StatusCode::CONFLICT);
     runtime.block_on(pool.close());
 }
+
+#[test]
+fn costing_method_change_sku_scope_enforces_approval_boundaries() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let _login = server.login(&admin, "admin");
+    let (_goods, sku) = create_sku(&server, &admin);
+    let sku_text = sku.to_string();
+    let today = chrono::Utc::now()
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+    let tomorrow = (chrono::Utc::now().date_naive() + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+
+    // 租户级取消和不属于本租户的 SKU 均被拒绝。
+    let tenant_cancel = server.write_response(
+        &admin,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-sku-tenant-cancel",
+        json!({
+            "change_kind": "cancel",
+            "effective_date": today,
+            "reason": "租户级取消无效"
+        }),
+    );
+    assert_eq!(tenant_cancel.status(), StatusCode::BAD_REQUEST);
+    let unknown_sku = server.write_response(
+        &admin,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-sku-unknown",
+        json!({
+            "change_kind": "request",
+            "sku_id": Uuid::now_v7(),
+            "target_method": "fifo",
+            "effective_date": today,
+            "reason": "未知 SKU"
+        }),
+    );
+    assert_eq!(unknown_sku.status(), StatusCode::NOT_FOUND);
+
+    // 没有生效覆盖时不能提交取消。
+    let cancel_without_override = server.write_response(
+        &admin,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-sku-cancel-none",
+        json!({
+            "change_kind": "cancel",
+            "sku_id": sku,
+            "effective_date": tomorrow,
+            "reason": "尚无可取消覆盖"
+        }),
+    );
+    assert_eq!(cancel_without_override.status(), StatusCode::CONFLICT);
+
+    // SKU 级覆盖申请需审批；同一 SKU 同时只允许一条 pending。
+    let request: jxc_contracts::CostingMethodChangeDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-sku-request",
+        json!({
+            "change_kind": "request",
+            "sku_id": sku,
+            "target_method": "fifo",
+            "effective_date": today,
+            "reason": "该 SKU 单独使用 FIFO"
+        }),
+    );
+    assert_eq!(request.change_kind, "request");
+    assert_eq!(request.sku_id, Some(sku_text.clone()));
+    assert_eq!(request.target_method.as_deref(), Some("fifo"));
+    assert_eq!(request.status, "pending");
+
+    let filtered: jxc_contracts::Page<jxc_contracts::CostingMethodChangeDto> =
+        decode(server.get_response(
+            &admin,
+            &format!("/api/costing-method-changes?sku_id={sku}&limit=50&offset=0"),
+        ));
+    assert_eq!(filtered.total, 1);
+    assert_eq!(filtered.items[0].id, request.id);
+
+    let duplicate = server.write_response(
+        &admin,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-sku-duplicate",
+        json!({
+            "change_kind": "request",
+            "sku_id": sku,
+            "target_method": "specific",
+            "effective_date": today,
+            "reason": "重复申请"
+        }),
+    );
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+
+    let approved: jxc_contracts::CostingMethodChangeDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/costing-method-changes/{}/decide", request.id),
+        "cmc-sku-approve",
+        json!({ "approve": true, "reason": "同意 SKU 覆盖" }),
+    );
+    assert_eq!(approved.status, "approved");
+    let detail_text: String = runtime.block_on(async {
+        sqlx::query_scalar(
+            "SELECT detail FROM audit_logs \
+             WHERE action='costing_method_change.approve' AND object_id=?1",
+        )
+        .bind(approved.id.clone())
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    });
+    let detail: Value = serde_json::from_str(&detail_text).unwrap();
+    assert_eq!(detail["change_kind"].as_str(), Some("request"));
+    assert_eq!(detail["sku_id"].as_str(), Some(sku_text.as_str()));
+    assert_eq!(detail["target_method"].as_str(), Some("fifo"));
+
+    // 取消申请同样需要审批，并从指定生效日起恢复继承。
+    let cancel: jxc_contracts::CostingMethodChangeDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-sku-cancel",
+        json!({
+            "change_kind": "cancel",
+            "sku_id": sku,
+            "effective_date": tomorrow,
+            "reason": "恢复租户级方法"
+        }),
+    );
+    assert_eq!(cancel.change_kind, "cancel");
+    assert_eq!(cancel.sku_id, Some(sku_text.clone()));
+    assert!(cancel.target_method.is_none());
+    let cancel_approved: jxc_contracts::CostingMethodChangeDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/costing-method-changes/{}/decide", cancel.id),
+        "cmc-sku-cancel-approve",
+        json!({ "approve": true, "reason": "同意取消覆盖" }),
+    );
+    assert_eq!(cancel_approved.status, "approved");
+
+    let second_cancel = server.write_response(
+        &admin,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-sku-cancel-again",
+        json!({
+            "change_kind": "cancel",
+            "sku_id": sku,
+            "effective_date": tomorrow,
+            "reason": "重复取消"
+        }),
+    );
+    assert_eq!(second_cancel.status(), StatusCode::CONFLICT);
+
+    // SKU 级审批同样受已结账期间约束。
+    let blocked_request: jxc_contracts::CostingMethodChangeDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/costing-method-changes",
+        "cmc-sku-closed-request",
+        json!({
+            "change_kind": "request",
+            "sku_id": sku,
+            "target_method": "specific",
+            "effective_date": today,
+            "reason": "已结账期间测试"
+        }),
+    );
+    let period = chrono::Utc::now().format("%Y-%m").to_string();
+    let _: jxc_contracts::AccountingPeriodDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/v2/accounting-periods/{period}/close"),
+        "cmc-sku-close-period",
+        json!({ "reason": "月结" }),
+    );
+    let blocked = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/costing-method-changes/{}/decide", blocked_request.id),
+        "cmc-sku-closed-approve",
+        json!({ "approve": true, "reason": "同意" }),
+    );
+    assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    runtime.block_on(pool.close());
+}

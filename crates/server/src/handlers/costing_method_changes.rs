@@ -7,7 +7,7 @@ use jxc_contracts::{
     ApiResponse, CostingMethodChangeDto, DecideCostingMethodChange, Page,
     RequestCostingMethodChange,
 };
-use jxc_domain::{CostingMethodChangeId, CostingMethodChangeStatus};
+use jxc_domain::{CostingMethodChangeId, CostingMethodChangeStatus, SkuId};
 use serde::Deserialize;
 
 use crate::{
@@ -24,6 +24,7 @@ fn actor(context: &AuthContext) -> ActorContext {
 #[derive(Debug, Deserialize)]
 pub struct ChangeListQuery {
     pub status: Option<String>,
+    pub sku_id: Option<String>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
 }
@@ -39,11 +40,17 @@ pub async fn list_changes(
         })?),
         None => None,
     };
+    let sku_id = match query.sku_id.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(raw.trim().parse::<SkuId>().map_err(|_| {
+            ApiErrorResponse::from(jxc_application::AppError::validation("SKU ID 无效"))
+        })?),
+        _ => None,
+    };
     let limit = query.limit.unwrap_or(50);
     let offset = query.offset.unwrap_or(0);
     let page = state
         .costing_method_changes
-        .list(actor(&context), status, limit, offset)
+        .list(actor(&context), sku_id, status, limit, offset)
         .await?;
     ok(Page::new(page.items, page.total, limit, offset))
 }

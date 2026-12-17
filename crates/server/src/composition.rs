@@ -411,6 +411,7 @@ async fn assemble_state(
         repositories.costing_method_changes,
         repositories.accounting_period_repository.clone(),
         repositories.audit_logs.clone(),
+        repositories.goods.clone(),
     ));
     let accounting_periods = Arc::new(AccountingPeriodService::new(
         repositories.accounting_period_repository,

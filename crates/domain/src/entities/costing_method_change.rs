@@ -1,9 +1,34 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{CostingMethod, CostingMethodChangeId, DomainError, TenantId, UserId};
+use crate::{CostingMethod, CostingMethodChangeId, DomainError, SkuId, TenantId, UserId};
 
-/// 租户级成本核算方法变更的审批状态。
+/// 计价方法变更类型：设置覆盖（租户级或 SKU 级）/ 取消 SKU 覆盖（恢复继承）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostingMethodChangeKind {
+    Request,
+    Cancel,
+}
+
+impl CostingMethodChangeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Cancel => "cancel",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "request" => Some(Self::Request),
+            "cancel" => Some(Self::Cancel),
+            _ => None,
+        }
+    }
+}
+
+/// 计价方法变更审批状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CostingMethodChangeStatus {
@@ -31,13 +56,17 @@ impl CostingMethodChangeStatus {
     }
 }
 
-/// 一次租户级成本核算方法变更申请。生效日期决定账本从哪一天起使用目标
-/// 方法，早于生效日期的单据仍按旧方法记账，历史成本流水不回溯重算。
+/// 一次计价方法变更申请。`sku_id=None` 表示租户级基线变更；`sku_id=Some`
+/// 表示该 SKU 的覆盖。`change_kind=Cancel` 仅对 SKU 有效，表示从生效日起
+/// 取消该 SKU 覆盖、回退继承租户级方法。生效日期决定账本从哪一天起应用，
+/// 早于生效日期的单据按旧方法记账，历史成本流水不回溯重算。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CostingMethodChange {
     pub id: CostingMethodChangeId,
     pub tenant_id: TenantId,
-    pub target_method: CostingMethod,
+    pub change_kind: CostingMethodChangeKind,
+    pub sku_id: Option<SkuId>,
+    pub target_method: Option<CostingMethod>,
     pub effective_date: chrono::NaiveDate,
     pub status: CostingMethodChangeStatus,
     pub reason: String,
@@ -50,15 +79,7 @@ pub struct CostingMethodChange {
 }
 
 impl CostingMethodChange {
-    /// 申请变更：原因必填且不超过 500 字，生效日期不得为空（由应用层校验业务边界）。
-    pub fn request(
-        tenant_id: TenantId,
-        requested_by: UserId,
-        target_method: CostingMethod,
-        effective_date: NaiveDate,
-        reason: String,
-        now: DateTime<Utc>,
-    ) -> Result<Self, DomainError> {
+    fn validate_reason(reason: &str) -> Result<String, DomainError> {
         let reason = reason.trim().to_string();
         if reason.is_empty() {
             return Err(DomainError::validation("变更原因不能为空"));
@@ -66,10 +87,55 @@ impl CostingMethodChange {
         if reason.chars().count() > 500 {
             return Err(DomainError::validation("变更原因不能超过 500 个字符"));
         }
+        Ok(reason)
+    }
+
+    /// 申请设置变更。`sku_id=None` 为租户级，`Some` 为该 SKU 覆盖。
+    #[allow(clippy::too_many_arguments)]
+    pub fn request(
+        tenant_id: TenantId,
+        requested_by: UserId,
+        target_method: CostingMethod,
+        sku_id: Option<SkuId>,
+        effective_date: NaiveDate,
+        reason: String,
+        now: DateTime<Utc>,
+    ) -> Result<Self, DomainError> {
+        let reason = Self::validate_reason(&reason)?;
         Ok(Self {
             id: CostingMethodChangeId::new(),
             tenant_id,
-            target_method,
+            change_kind: CostingMethodChangeKind::Request,
+            sku_id,
+            target_method: Some(target_method),
+            effective_date,
+            status: CostingMethodChangeStatus::Pending,
+            reason,
+            requested_by,
+            requested_at: now,
+            decided_by: None,
+            decided_at: None,
+            decision_reason: None,
+            created_at: now,
+        })
+    }
+
+    /// 申请取消某 SKU 的覆盖（恢复继承租户级方法）。仅允许 SKU 级。
+    pub fn cancel(
+        tenant_id: TenantId,
+        requested_by: UserId,
+        sku_id: SkuId,
+        effective_date: NaiveDate,
+        reason: String,
+        now: DateTime<Utc>,
+    ) -> Result<Self, DomainError> {
+        let reason = Self::validate_reason(&reason)?;
+        Ok(Self {
+            id: CostingMethodChangeId::new(),
+            tenant_id,
+            change_kind: CostingMethodChangeKind::Cancel,
+            sku_id: Some(sku_id),
+            target_method: None,
             effective_date,
             status: CostingMethodChangeStatus::Pending,
             reason,
@@ -115,17 +181,22 @@ impl CostingMethodChange {
     pub fn is_pending(&self) -> bool {
         self.status == CostingMethodChangeStatus::Pending
     }
+
+    pub fn is_sku_scoped(&self) -> bool {
+        self.sku_id.is_some()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn request(reason: &str) -> CostingMethodChange {
+    fn tenant_request(reason: &str) -> CostingMethodChange {
         CostingMethodChange::request(
             TenantId::new(),
             UserId::new(),
             CostingMethod::Fifo,
+            None,
             NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
             reason.into(),
             Utc::now(),
@@ -140,6 +211,7 @@ mod tests {
                 TenantId::new(),
                 UserId::new(),
                 CostingMethod::Fifo,
+                None,
                 NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
                 "  ".into(),
                 Utc::now(),
@@ -147,8 +219,10 @@ mod tests {
             .is_err()
         );
 
-        let change = request("期初切换为先进先出");
+        let change = tenant_request("期初切换为先进先出");
         assert!(change.is_pending());
+        assert!(!change.is_sku_scoped());
+        assert_eq!(change.change_kind, CostingMethodChangeKind::Request);
         let approved = change
             .decide(true, UserId::new(), "同意".into(), Utc::now())
             .unwrap();
@@ -163,7 +237,7 @@ mod tests {
 
     #[test]
     fn approval_requires_reason_and_rejection_allows_blank() {
-        let change = request("切换计价方法");
+        let change = tenant_request("切换计价方法");
         assert!(
             change
                 .decide(true, UserId::new(), " ".into(), Utc::now())
@@ -173,5 +247,26 @@ mod tests {
             .decide(false, UserId::new(), String::new(), Utc::now())
             .unwrap();
         assert_eq!(rejected.status, CostingMethodChangeStatus::Rejected);
+    }
+
+    #[test]
+    fn sku_cancel_has_no_target_method() {
+        let change = CostingMethodChange::cancel(
+            TenantId::new(),
+            UserId::new(),
+            SkuId::new(),
+            NaiveDate::from_ymd_opt(2026, 12, 20).unwrap(),
+            "取消覆盖".into(),
+            Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(change.change_kind, CostingMethodChangeKind::Cancel);
+        assert!(change.is_sku_scoped());
+        assert!(change.target_method.is_none());
+        assert!(
+            change
+                .decide(true, UserId::new(), "同意".into(), Utc::now())
+                .is_ok()
+        );
     }
 }

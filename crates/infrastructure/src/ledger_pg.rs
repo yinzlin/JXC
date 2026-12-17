@@ -9,9 +9,9 @@ use jxc_application::{
     validate_entry,
 };
 use jxc_domain::{
-    BillDirection, CostBalance, CostLayer, CostMovement, CostingMethod, DomainError, FifoCosting,
-    Money4, MovingAverageCosting, Price6, Qty4, SpecificCosting, StockCostFlowId, StockFlowId,
-    StockId, TenantId,
+    BillDirection, CostBalance, CostLayer, CostMovement, CostingMethod, CostingMethodChangeKind,
+    DomainError, FifoCosting, Money4, MovingAverageCosting, Price6, Qty4, SkuId, SpecificCosting,
+    StockCostFlowId, StockFlowId, StockId, TenantId,
 };
 
 use crate::error::InfraError;
@@ -53,19 +53,40 @@ pub(crate) async fn post_reversal_in_transaction(
 }
 
 /// Method selection is read inside the posting transaction so it observes the
-/// same committed state as the locked stock row. An approved, effective change
-/// whose effective date is not later than the bill date overrides the tenant
-/// baseline; earlier bills keep the baseline (or an earlier change), so history
-/// is never recomputed. With no such change the baseline system setting is used,
-/// preserving direct-setting callers. Unknown values fail closed to moving average.
+/// same committed state as the locked stock row. Priority: an approved SKU-level
+/// change effective on/before the bill date (request overrides, cancel falls
+/// back), then an approved tenant-level change, then the `system_settings`
+/// baseline. Earlier bills keep their original method so history is never
+/// recomputed. Unknown values fail closed to moving average.
 async fn load_costing_method(
     tx: &mut PgConnection,
     tenant_id: TenantId,
+    sku_id: SkuId,
     on_date: chrono::NaiveDate,
 ) -> Result<CostingMethod, AppError> {
+    let sku_change: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT change_kind,target_method FROM costing_method_changes \
+         WHERE tenant_id=$1 AND sku_id=$2 AND status='approved' AND effective_date<=$3 \
+         ORDER BY effective_date DESC, decided_at DESC, id DESC LIMIT 1",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(sku_id.as_uuid())
+    .bind(on_date)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    match sku_change {
+        Some((kind, Some(method))) if kind == CostingMethodChangeKind::Request.as_str() => {
+            if let Some(method) = CostingMethod::parse_setting(&method) {
+                return Ok(method);
+            }
+        }
+        _ => {}
+    }
     let approved: Option<String> = sqlx::query_scalar(
         "SELECT target_method FROM costing_method_changes \
-         WHERE tenant_id=$1 AND status='approved' AND effective_date<=$2 \
+         WHERE tenant_id=$1 AND sku_id IS NULL AND change_kind='request' \
+         AND status='approved' AND effective_date<=$2 \
          ORDER BY effective_date DESC, decided_at DESC, id DESC LIMIT 1",
     )
     .bind(tenant_id.as_uuid())
@@ -265,7 +286,13 @@ async fn post_in_transaction_with_reversal(
         version: i64::from(stock.version),
     };
 
-    let method = load_costing_method(tx, entry.tenant_id, entry.occurred_at.date_naive()).await?;
+    let method = load_costing_method(
+        tx,
+        entry.tenant_id,
+        entry.sku_id,
+        entry.occurred_at.date_naive(),
+    )
+    .await?;
     let layered = matches!(method, CostingMethod::Fifo | CostingMethod::Specific);
 
     let (next, postings): (CostBalance, Vec<PostingMovement>) = if let Some(original_amount) =

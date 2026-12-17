@@ -91,13 +91,33 @@ async fn fixture() -> (PgPool, TenantId, WarehouseId, SkuId, UserId) {
 fn approved_change(
     tenant: TenantId,
     user: UserId,
+    sku_id: Option<SkuId>,
     method: CostingMethod,
     date: NaiveDate,
 ) -> CostingMethodChange {
     let now = Utc::now();
+    let requested = CostingMethodChange::request(
+        tenant,
+        user,
+        method,
+        sku_id,
+        date,
+        "切换计价方法".into(),
+        now,
+    )
+    .unwrap();
+    requested.decide(true, user, "同意".into(), now).unwrap()
+}
+
+fn approved_cancel(
+    tenant: TenantId,
+    user: UserId,
+    sku_id: SkuId,
+    date: NaiveDate,
+) -> CostingMethodChange {
+    let now = Utc::now();
     let requested =
-        CostingMethodChange::request(tenant, user, method, date, "切换计价方法".into(), now)
-            .unwrap();
+        CostingMethodChange::cancel(tenant, user, sku_id, date, "取消覆盖".into(), now).unwrap();
     requested.decide(true, user, "同意".into(), now).unwrap()
 }
 
@@ -109,7 +129,7 @@ async fn pg_change_repository_crud_cas_and_effective_date() {
     let date = Utc::now().date_naive();
 
     assert!(
-        repo.effective_method_on(tenant, date)
+        repo.effective_method_on(tenant, None, date)
             .await
             .unwrap()
             .is_none()
@@ -119,6 +139,7 @@ async fn pg_change_repository_crud_cas_and_effective_date() {
         tenant,
         user,
         CostingMethod::Fifo,
+        None,
         date,
         "期初切换".into(),
         Utc::now(),
@@ -126,11 +147,11 @@ async fn pg_change_repository_crud_cas_and_effective_date() {
     .unwrap();
     repo.create(&pending).await.unwrap();
     assert!(repo.get(tenant, pending.id).await.unwrap().is_some());
-    let list = repo.list(tenant, None, 50, 0).await.unwrap();
+    let list = repo.list(tenant, None, None, 50, 0).await.unwrap();
     assert_eq!(list.total, 1);
     assert_eq!(list.items[0].status, CostingMethodChangeStatus::Pending);
     assert!(
-        repo.effective_method_on(tenant, date)
+        repo.effective_method_on(tenant, None, date)
             .await
             .unwrap()
             .is_none()
@@ -142,11 +163,11 @@ async fn pg_change_repository_crud_cas_and_effective_date() {
     assert_eq!(repo.decide(tenant, &decision).await.unwrap(), 1);
     assert_eq!(repo.decide(tenant, &decision).await.unwrap(), 0);
     assert_eq!(
-        repo.effective_method_on(tenant, date).await.unwrap(),
+        repo.effective_method_on(tenant, None, date).await.unwrap(),
         Some(CostingMethod::Fifo)
     );
     assert!(
-        repo.effective_method_on(tenant, date - chrono::Duration::days(1))
+        repo.effective_method_on(tenant, None, date - chrono::Duration::days(1))
             .await
             .unwrap()
             .is_none()
@@ -166,7 +187,7 @@ async fn pg_ledger_selects_method_by_bill_date() {
 
     let today = Utc::now().date_naive();
     let repo = PgCostingMethodChangeRepository::new(pool.clone());
-    let change = approved_change(tenant, user, CostingMethod::Fifo, today);
+    let change = approved_change(tenant, user, None, CostingMethod::Fifo, today);
     repo.create(&change).await.unwrap();
     repo.decide(tenant, &change).await.unwrap();
 
@@ -192,6 +213,192 @@ async fn pg_ledger_selects_method_by_bill_date() {
         .await
         .unwrap();
     assert_eq!(layers, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn pg_sku_override_has_priority_and_cancel_falls_back() {
+    let (pool, tenant, _warehouse, sku, user) = fixture().await;
+    let repo = PgCostingMethodChangeRepository::new(pool.clone());
+    let date = Utc::now().date_naive();
+
+    let tenant_change = approved_change(tenant, user, None, CostingMethod::Fifo, date);
+    let sku_change = approved_change(tenant, user, Some(sku), CostingMethod::Specific, date);
+    repo.create(&tenant_change).await.unwrap();
+    repo.decide(tenant, &tenant_change).await.unwrap();
+    repo.create(&sku_change).await.unwrap();
+    repo.decide(tenant, &sku_change).await.unwrap();
+
+    assert_eq!(
+        repo.effective_method_on(tenant, None, date).await.unwrap(),
+        Some(CostingMethod::Fifo)
+    );
+    assert_eq!(
+        repo.effective_method_on(tenant, Some(sku), date)
+            .await
+            .unwrap(),
+        Some(CostingMethod::Specific),
+        "SKU 覆盖应优先于租户级变更"
+    );
+    assert!(
+        repo.has_effective_sku_override(tenant, sku, date)
+            .await
+            .unwrap()
+    );
+    let sku_page = repo.list(tenant, Some(sku), None, 50, 0).await.unwrap();
+    assert_eq!(sku_page.total, 1);
+    assert_eq!(sku_page.items[0].id, sku_change.id);
+
+    let cancel_date = date + chrono::Duration::days(1);
+    let cancel = approved_cancel(tenant, user, sku, cancel_date);
+    repo.create(&cancel).await.unwrap();
+    repo.decide(tenant, &cancel).await.unwrap();
+
+    assert_eq!(
+        repo.effective_method_on(tenant, Some(sku), date)
+            .await
+            .unwrap(),
+        Some(CostingMethod::Specific),
+        "取消生效前的历史方法不应改变"
+    );
+    assert_eq!(
+        repo.effective_method_on(tenant, Some(sku), cancel_date)
+            .await
+            .unwrap(),
+        Some(CostingMethod::Fifo),
+        "取消生效后应回退租户级变更"
+    );
+    assert!(
+        !repo
+            .has_effective_sku_override(tenant, sku, cancel_date)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        repo.list(tenant, Some(sku), None, 50, 0)
+            .await
+            .unwrap()
+            .total,
+        2
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn pg_pending_changes_are_isolated_by_scope_and_tenant() {
+    let (pool, tenant, _warehouse, sku, user) = fixture().await;
+    let repo = PgCostingMethodChangeRepository::new(pool.clone());
+    let date = Utc::now().date_naive();
+
+    let tenant_pending = CostingMethodChange::request(
+        tenant,
+        user,
+        CostingMethod::Fifo,
+        None,
+        date,
+        "租户级申请".into(),
+        Utc::now(),
+    )
+    .unwrap();
+    let sku_pending = CostingMethodChange::request(
+        tenant,
+        user,
+        CostingMethod::Specific,
+        Some(sku),
+        date,
+        "SKU 级申请".into(),
+        Utc::now(),
+    )
+    .unwrap();
+    repo.create(&tenant_pending).await.unwrap();
+    repo.create(&sku_pending).await.unwrap();
+
+    assert!(repo.has_pending(tenant, None).await.unwrap());
+    assert!(repo.has_pending(tenant, Some(sku)).await.unwrap());
+
+    let duplicate_tenant = CostingMethodChange::request(
+        tenant,
+        user,
+        CostingMethod::MovingAverage,
+        None,
+        date,
+        "重复租户级申请".into(),
+        Utc::now(),
+    )
+    .unwrap();
+    assert!(
+        repo.create(&duplicate_tenant).await.is_err(),
+        "租户级与 SKU 级各自只允许一条 pending"
+    );
+
+    let other_tenant = TenantId::new();
+    assert!(!repo.has_pending(other_tenant, None).await.unwrap());
+    assert!(!repo.has_pending(other_tenant, Some(sku)).await.unwrap());
+    assert_eq!(
+        repo.list(other_tenant, None, None, 50, 0)
+            .await
+            .unwrap()
+            .total,
+        0
+    );
+    assert!(
+        repo.effective_method_on(other_tenant, Some(sku), date)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn pg_ledger_uses_sku_override_and_cancel_by_bill_date() {
+    let (pool, tenant, warehouse, sku, user) = fixture().await;
+    sqlx::query("INSERT INTO system_settings (id,tenant_id,setting_key,value_json) VALUES ($1,$2,'inventory.costing_method','\"moving_average\"')")
+        .bind(uuid::Uuid::now_v7())
+        .bind(tenant.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let today = Utc::now().date_naive();
+    let repo = PgCostingMethodChangeRepository::new(pool.clone());
+    let tenant_change = approved_change(tenant, user, None, CostingMethod::Fifo, today);
+    let sku_change = approved_change(tenant, user, Some(sku), CostingMethod::Specific, today);
+    repo.create(&tenant_change).await.unwrap();
+    repo.decide(tenant, &tenant_change).await.unwrap();
+    repo.create(&sku_change).await.unwrap();
+    repo.decide(tenant, &sku_change).await.unwrap();
+
+    let cancel = approved_cancel(tenant, user, sku, today + chrono::Duration::days(1));
+    repo.create(&cancel).await.unwrap();
+    repo.decide(tenant, &cancel).await.unwrap();
+
+    let ledger = PgStockLedger::new(pool.clone());
+    post_receipt(&ledger, tenant, warehouse, sku, "sku-override-pg", today).await;
+    post_receipt(
+        &ledger,
+        tenant,
+        warehouse,
+        sku,
+        "sku-cancel-pg",
+        today + chrono::Duration::days(1),
+    )
+    .await;
+
+    let methods: Vec<String> = sqlx::query_scalar(
+        "SELECT method FROM stock_cost_flows \
+         WHERE tenant_id=$1 AND sku_id=$2 AND direction='in' ORDER BY occurred_at",
+    )
+    .bind(tenant.as_uuid())
+    .bind(sku.as_uuid())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        methods,
+        vec!["specific", "fifo"],
+        "单据应按当日生效的 SKU 覆盖或回退方法记账，历史流水不重算"
+    );
 }
 
 async fn post_receipt(

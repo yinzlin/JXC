@@ -669,8 +669,8 @@ pub trait ExternalMappingRepository: Send + Sync {
     ) -> Result<(), crate::DomainError>;
 }
 
-/// 计价方法变更申请仓储。裁决用状态 CAS 防止并发重复审批；审批通过后由
-/// 应用层把目标方法写入 system_settings，账本据生效日期择法。
+/// 计价方法变更申请仓储。裁决用状态 CAS 防止并发重复审批；账本在事务内
+/// 按单据日期与 SKU 查询已批准变更决定计价方法。
 #[async_trait]
 pub trait CostingMethodChangeRepository: Send + Sync {
     async fn create(&self, change: &CostingMethodChange) -> Result<(), crate::DomainError>;
@@ -684,6 +684,7 @@ pub trait CostingMethodChangeRepository: Send + Sync {
     async fn list(
         &self,
         tenant_id: TenantId,
+        sku_id: Option<SkuId>,
         status: Option<CostingMethodChangeStatus>,
         limit: i64,
         offset: i64,
@@ -696,10 +697,29 @@ pub trait CostingMethodChangeRepository: Send + Sync {
         decision: &CostingMethodChange,
     ) -> Result<u64, crate::DomainError>;
 
-    /// 取租户下最近一条已批准且生效日期不晚于 on_date 的目标方法。
+    /// 某粒度（sku_id=None 租户级 / Some 为 SKU 级）在 on_date 是否已有
+    /// pending 申请，用于同粒度唯一约束的应用层前置校验。
+    async fn has_pending(
+        &self,
+        tenant_id: TenantId,
+        sku_id: Option<SkuId>,
+    ) -> Result<bool, crate::DomainError>;
+
+    /// 取某 SKU 在 on_date 生效的覆盖方法：SKU 级最近已批准变更（request
+    /// 返回目标方法，cancel 返回 None 表示回退），再退租户级最近已批准
+    /// request。sku_id=None 时仅查租户级。
     async fn effective_method_on(
         &self,
         tenant_id: TenantId,
+        sku_id: Option<SkuId>,
         on_date: chrono::NaiveDate,
     ) -> Result<Option<CostingMethod>, crate::DomainError>;
+
+    /// 该 SKU 在 on_date 是否已有生效的覆盖（用于 cancel 前置校验）。
+    async fn has_effective_sku_override(
+        &self,
+        tenant_id: TenantId,
+        sku_id: SkuId,
+        on_date: chrono::NaiveDate,
+    ) -> Result<bool, crate::DomainError>;
 }

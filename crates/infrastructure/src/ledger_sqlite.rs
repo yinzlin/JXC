@@ -52,29 +52,55 @@ pub(crate) async fn post_reversal_in_transaction(
 }
 
 /// Method selection is read inside the posting transaction so it observes the
-/// same committed state as the locked stock row. An approved, effective change
-/// whose effective date is not later than the bill date overrides the tenant
-/// baseline; earlier bills keep the baseline (or an earlier change), so history
-/// is never recomputed. With no such change the baseline system setting is used,
-/// preserving direct-setting callers. Unknown values fail closed to moving average.
+/// same committed state as the locked stock row. Priority: an approved SKU-level
+/// change effective on/before the bill date (request overrides, cancel falls
+/// back), then an approved tenant-level change, then the `system_settings`
+/// baseline. Earlier bills keep their original method so history is never
+/// recomputed. Unknown values fail closed to moving average.
 async fn load_costing_method(
     tx: &mut sqlx::SqliteConnection,
     tenant_id: TenantId,
+    sku_id: SkuId,
     on_date: chrono::NaiveDate,
 ) -> Result<CostingMethod, AppError> {
+    let date = on_date.format("%Y-%m-%d").to_string();
+    // 1. SKU 级：最近已批准变更，request 命中即返回目标方法，cancel 回退租户级。
+    let sku_change: Option<(String, Option<String>)> =
+        sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT change_kind,target_method FROM costing_method_changes \
+             WHERE tenant_id=?1 AND sku_id=?2 AND status='approved' AND effective_date<=?3 \
+             ORDER BY effective_date DESC, decided_at DESC, id DESC LIMIT 1",
+        )
+        .bind(tenant_id.to_string())
+        .bind(sku_id.as_uuid().to_string())
+        .bind(&date)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+    match sku_change {
+        Some((kind, Some(method))) if kind == CostingMethodChangeKind::Request.as_str() => {
+            if let Some(method) = CostingMethod::parse_setting(&method) {
+                return Ok(method);
+            }
+        }
+        _ => {}
+    }
+    // 2. 租户级：最近已批准 request。
     let approved: Option<String> = sqlx::query_scalar(
         "SELECT target_method FROM costing_method_changes \
-         WHERE tenant_id=?1 AND status='approved' AND effective_date<=?2 \
+         WHERE tenant_id=?1 AND sku_id IS NULL AND change_kind='request' \
+         AND status='approved' AND effective_date<=?2 \
          ORDER BY effective_date DESC, decided_at DESC, id DESC LIMIT 1",
     )
     .bind(tenant_id.to_string())
-    .bind(on_date.format("%Y-%m-%d").to_string())
+    .bind(&date)
     .fetch_optional(&mut *tx)
     .await
     .map_err(InfraError::from)?;
     if let Some(method) = approved.as_deref().and_then(CostingMethod::parse_setting) {
         return Ok(method);
     }
+    // 3. 基线设置。
     let value: Option<String> = sqlx::query_scalar(
         "SELECT json_extract(value_json,'$') FROM system_settings \
          WHERE tenant_id=?1 AND setting_key=?2",
@@ -319,7 +345,13 @@ async fn post_in_transaction_with_reversal(
     let old_qty = quantity;
     let old_total = total_amount;
 
-    let method = load_costing_method(tx, entry.tenant_id, entry.occurred_at.date_naive()).await?;
+    let method = load_costing_method(
+        tx,
+        entry.tenant_id,
+        entry.sku_id,
+        entry.occurred_at.date_naive(),
+    )
+    .await?;
     let layered = matches!(method, CostingMethod::Fifo | CostingMethod::Specific);
 
     let (next, postings): (CostBalance, Vec<PostingMovement>) = if let Some(original_amount) =
