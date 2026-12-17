@@ -99,3 +99,6 @@ typed_id!(AlertId);
 typed_id!(CostingMethodChangeId);
 typed_id!(MonthEndClosingId);
 typed_id!(MonthEndAdjustmentId);
+typed_id!(ImportBatchId);
+typed_id!(ImportStagingId);
+typed_id!(ImportSourceDocumentId);

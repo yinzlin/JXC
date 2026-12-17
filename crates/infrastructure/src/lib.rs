@@ -36,6 +36,10 @@ pub mod goods_pg;
 #[cfg(feature = "sqlite")]
 pub mod goods_sqlite;
 #[cfg(feature = "postgres")]
+pub mod import_batch_pg;
+#[cfg(feature = "sqlite")]
+pub mod import_batch_sqlite;
+#[cfg(feature = "postgres")]
 pub mod ledger_pg;
 #[cfg(feature = "sqlite")]
 pub mod ledger_sqlite;
@@ -114,6 +118,10 @@ pub use foundation_write::PgFoundationWriter;
 pub use goods_pg::PgGoodsRepository;
 #[cfg(feature = "sqlite")]
 pub use goods_sqlite::SqliteGoodsRepository;
+#[cfg(feature = "postgres")]
+pub use import_batch_pg::PgImportRepository;
+#[cfg(feature = "sqlite")]
+pub use import_batch_sqlite::SqliteImportRepository;
 #[cfg(feature = "postgres")]
 pub use ledger_pg::PgStockLedger;
 #[cfg(feature = "sqlite")]

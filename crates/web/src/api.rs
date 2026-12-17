@@ -548,6 +548,115 @@ impl ApiClient {
         .await
     }
 
+    pub async fn import_batches(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Page<ImportBatchDto>, String> {
+        let mut query = vec![("limit", "100".to_string()), ("offset", "0".to_string())];
+        if let Some(value) = status.filter(|value| !value.trim().is_empty()) {
+            query.push(("status", value.to_string()));
+        }
+        self.get_page("/api/import-batches", &query).await
+    }
+
+    pub async fn create_import_batch(
+        &self,
+        request: CreateImportBatchRequest,
+    ) -> Result<ImportBatchDto, String> {
+        self.write(Method::POST, "/api/import-batches", request)
+            .await
+    }
+
+    pub async fn append_import_rows(
+        &self,
+        id: &str,
+        rows: Vec<serde_json::Value>,
+    ) -> Result<ImportBatchDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/import-batches/{id}/rows"),
+            AppendImportRowsRequest { rows },
+        )
+        .await
+    }
+
+    pub async fn import_batch_rows(
+        &self,
+        id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<ImportStagingRowDto>, String> {
+        let path = match status.filter(|value| !value.trim().is_empty()) {
+            Some(value) => format!("/api/import-batches/{id}/rows?status={value}"),
+            None => format!("/api/import-batches/{id}/rows"),
+        };
+        self.send(Method::GET, &path, None, true).await
+    }
+
+    pub async fn run_import_matching(&self, id: &str) -> Result<ImportBatchDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/import-batches/{id}/match"),
+            serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn import_conflicts(&self, id: &str) -> Result<Vec<ImportConflictDto>, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/import-batches/{id}/conflicts"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn confirm_import_match(
+        &self,
+        id: &str,
+        row_id: &str,
+        request: ConfirmImportMatchRequest,
+    ) -> Result<ImportStagingRowDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/import-batches/{id}/rows/{row_id}/confirm"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn verify_import_batch(&self, id: &str) -> Result<ImportBatchReportDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/import-batches/{id}/verify"),
+            serde_json::json!({}),
+        )
+        .await
+    }
+
+    pub async fn import_batch_report(&self, id: &str) -> Result<ImportBatchReportDto, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/import-batches/{id}/report"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn rollback_import_batch(
+        &self,
+        id: &str,
+        reason: String,
+    ) -> Result<ImportBatchDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/import-batches/{id}/rollback"),
+            RollbackImportBatchRequest { reason },
+        )
+        .await
+    }
+
     pub async fn food_extension_state(&self) -> Result<FoodExtensionStateDto, String> {
         self.send(Method::GET, "/api/foundation/food-extension", None, true)
             .await

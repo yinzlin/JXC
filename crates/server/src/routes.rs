@@ -345,6 +345,21 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/month-end-closings/{id}/review", post(review_closing))
         .route("/month-end-closings/{id}/lock", post(lock_closing))
         .route("/month-end-closings/{id}/reopen", post(reopen_closing))
+        .route("/import-batches", get(list_batches).post(create_batch))
+        .route("/import-batches/{id}", get(get_batch))
+        .route(
+            "/import-batches/{id}/rows",
+            get(list_rows).post(append_rows),
+        )
+        .route("/import-batches/{id}/match", post(run_matching))
+        .route("/import-batches/{id}/conflicts", get(list_conflicts))
+        .route(
+            "/import-batches/{id}/rows/{row_id}/confirm",
+            post(confirm_match),
+        )
+        .route("/import-batches/{id}/verify", post(verify_batch))
+        .route("/import-batches/{id}/report", get(batch_report))
+        .route("/import-batches/{id}/rollback", post(rollback_batch))
         .route(
             "/price-strategies",
             get(list_price_strategies).post(create_price_strategy),

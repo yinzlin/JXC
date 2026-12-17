@@ -6,10 +6,10 @@ use jxc_application::{
     CostingMethodChangeService, DatabaseHealth, DefaultDocumentNumberGenerator,
     DefaultPriceStrategy, DocumentNumberGenerator, ExpiryNotificationRepository,
     ExpiryNotificationService, ExternalMappingService, FoundationService, GoodsService,
-    InventoryService, MasterDataAuditService, MasterDataService, MonthEndClosingService,
-    OpeningService, OutboxDispatcher, OutboxRepository, PasswordHasher, PriceStrategy,
-    PriceStrategyService, PurchaseService, RateLimitStore, SalesService, ScaleService,
-    StockBillService, StockQueryService, StockReservationService,
+    ImportBatchService, InventoryService, MasterDataAuditService, MasterDataService,
+    MonthEndClosingService, OpeningService, OutboxDispatcher, OutboxRepository, PasswordHasher,
+    PriceStrategy, PriceStrategyService, PurchaseService, RateLimitStore, SalesService,
+    ScaleService, StockBillService, StockQueryService, StockReservationService,
 };
 use jxc_domain::*;
 use jxc_infrastructure::Argon2PasswordHasher;
@@ -258,6 +258,7 @@ struct RepositoryHandles {
     costing_method_changes: Arc<dyn jxc_domain::CostingMethodChangeRepository>,
     month_end_closings: Arc<dyn MonthEndClosingRepository>,
     ledger: Arc<dyn jxc_application::StockLedger>,
+    imports: Arc<dyn ImportRepository>,
 }
 
 #[cfg(feature = "postgres")]
@@ -316,6 +317,9 @@ impl RepositoryHandles {
                 repositories.pool.clone(),
             )),
             ledger: Arc::new(jxc_infrastructure::PgStockLedger::new(
+                repositories.pool.clone(),
+            )),
+            imports: Arc::new(jxc_infrastructure::PgImportRepository::new(
                 repositories.pool.clone(),
             )),
         }
@@ -388,6 +392,9 @@ impl RepositoryHandles {
             ledger: Arc::new(jxc_infrastructure::SqliteStockLedger::new(
                 repositories.pool().clone(),
             )),
+            imports: Arc::new(jxc_infrastructure::SqliteImportRepository::new(
+                repositories.pool().clone(),
+            )),
         }
     }
 }
@@ -434,6 +441,12 @@ async fn assemble_state(
         repositories.audit_logs.clone(),
         repositories.goods.clone(),
         repositories.warehouses.clone(),
+    ));
+    let import_batches = Arc::new(ImportBatchService::new(
+        repositories.imports,
+        repositories.external_mappings.clone(),
+        repositories.accounting_period_repository.clone(),
+        repositories.audit_logs.clone(),
     ));
     let accounting_periods = Arc::new(AccountingPeriodService::new(
         repositories.accounting_period_repository,
@@ -545,6 +558,7 @@ async fn assemble_state(
         auth: auth.clone(),
         costing_method_changes,
         month_end_closings,
+        import_batches,
         sessions: repositories.sessions,
         audit_logs: repositories.audit_logs,
         database,

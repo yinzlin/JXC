@@ -5,6 +5,7 @@ mod food_ui;
 mod foundation_ui;
 mod goods_tools_ui;
 mod goods_ui;
+mod import_batches_ui;
 mod inventory;
 mod layout;
 mod master_data;

@@ -99,3 +99,10 @@ v2 库存用例：
 - 物料合并只迁移源 SKU 的当前归属和物料外部映射，不改历史单据、流水、旧订单或旧商品绑定；源物料保留停用状态与 `merged_to_goods_id`。
 - 仓库授权由用户直接授权与角色授权取并集，写隐含读，管理员显式全量；库存、单据、预警和导出均在 SQL 层应用可读仓库集合。
 - 统一库存单据覆盖采购入库、销售出库、其他出入库、调拨、盘点、报损报溢、销售/采购退货等类型，状态包括 draft、submitted、approved/executing、closed、cancelled/voided 及短交结案等扩展状态；只有执行成功才产生库存流水。
+
+## 10. 导入批次与智能匹配
+
+- `ImportBatch` 按来源系统与导入范围聚合一次导入，状态为 pending → matching → verifying → done/failed，或在此之前受控 rolled_back；`ImportStagingRow` 保留原始 JSON、行号、匹配分、错误与目标引用，匹配后的人工确认会回写批次统计。
+- `ImportSourceDocument` 用租户 + 来源系统 + 来源单据号做唯一键；重复推送返回 `Replayed`，已记账（`imported`）返回 `ImportedConflict`，冲销后的单据可以被新批次重新占用。
+- `ImportMatcher` 先查已确认外部映射，再做名称/规格/单位/品牌/分类归一化加权评分；最高分 < 0.90、前两候选分差 < 0.10 或存在多个高分候选时不自动绑定，转入冲突队列。品牌或分类缺失视为中性，不把缺失误判为不匹配。单位不一致且没有 `sku_units` 或 SKU 自带换算率时禁止导入。
+- 人工选择通过 `ExternalMapping` 持久化（`match_type=manual`、置信度 1.0、记录批次 ID），后续相同来源编码直接走强匹配。核对报告统计行数、映射覆盖率、数量/金额一致性与来源单据条数一致性；未记账整批回滚，已记账只能冲销。

@@ -22,6 +22,7 @@ pub enum Page {
     StockBills,
     Opening,
     MonthEndClosings,
+    ImportBatches,
     Foundation,
     FoodExtension,
     Security,

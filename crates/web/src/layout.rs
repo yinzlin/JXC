@@ -13,6 +13,7 @@ use crate::{
     food_ui::FoodExtensionPage,
     foundation_ui::FoundationPage,
     goods_ui::GoodsPage,
+    import_batches_ui::ImportBatchesPage,
     inventory::InventoryPage,
     master_data::MasterDataPage,
     master_data_audit_ui::MasterDataAuditPage,
@@ -480,6 +481,9 @@ pub fn AppShell(
                         Page::Opening => rsx! { OpeningPage { user: user.clone(), on_notice } },
                         Page::MonthEndClosings => rsx! {
                             MonthEndClosingsPage { user: user.clone(), on_notice }
+                        },
+                        Page::ImportBatches => rsx! {
+                            ImportBatchesPage { user: user.clone(), on_notice }
                         },
                         Page::Foundation => rsx! { FoundationPage {
                             user: user.clone(),
@@ -1056,30 +1060,39 @@ fn navigation_groups(user: &CurrentUser) -> Vec<NavGroup> {
             items,
         });
     }
+    let mut system_items = vec![
+        NavItem {
+            group_id: "system",
+            page: Page::Foundation,
+            label: "基础配置",
+            icon: "▥",
+        },
+        NavItem {
+            group_id: "system",
+            page: Page::FoodExtension,
+            label: "食品扩展",
+            icon: "❧",
+        },
+    ];
+    if user.is_admin() {
+        system_items.push(NavItem {
+            group_id: "system",
+            page: Page::ImportBatches,
+            label: "数据导入",
+            icon: "⇪",
+        });
+    }
+    system_items.push(NavItem {
+        group_id: "system",
+        page: Page::Security,
+        label: "安全设置",
+        icon: "⚙",
+    });
     groups.push(NavGroup {
         id: "system",
         label: "系统设置",
         icon: "⚙",
-        items: vec![
-            NavItem {
-                group_id: "system",
-                page: Page::Foundation,
-                label: "基础配置",
-                icon: "▥",
-            },
-            NavItem {
-                group_id: "system",
-                page: Page::FoodExtension,
-                label: "食品扩展",
-                icon: "❧",
-            },
-            NavItem {
-                group_id: "system",
-                page: Page::Security,
-                label: "安全设置",
-                icon: "⚙",
-            },
-        ],
+        items: system_items,
     });
     groups
 }

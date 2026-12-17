@@ -3,7 +3,7 @@ use std::sync::Arc;
 use jxc_application::{
     AccountingPeriodService, AuthService, CatalogService, CostingMethodChangeService,
     DatabaseHealth, ExpiryNotificationService, ExternalMappingService, FoundationService,
-    GoodsService, InventoryService, MasterDataAuditService, MasterDataService,
+    GoodsService, ImportBatchService, InventoryService, MasterDataAuditService, MasterDataService,
     MonthEndClosingService, OpeningService, PriceStrategyService, PurchaseService, SalesService,
     ScaleService, StockBillService, StockQueryService, StockReservationService,
 };
@@ -33,6 +33,7 @@ pub struct AppState {
     pub stock_reservations: Arc<StockReservationService>,
     pub costing_method_changes: Arc<CostingMethodChangeService>,
     pub month_end_closings: Arc<MonthEndClosingService>,
+    pub import_batches: Arc<ImportBatchService>,
     pub sessions: Arc<dyn SessionRepository>,
     pub audit_logs: Arc<dyn AuditLogRepository>,
     pub database: Arc<dyn DatabaseHealth>,

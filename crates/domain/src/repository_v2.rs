@@ -2,10 +2,11 @@ use async_trait::async_trait;
 
 use crate::{
     CostingMethod, CostingMethodChange, CostingMethodChangeId, CostingMethodChangeStatus,
-    ExternalMappingId, Goods, GoodsId, MasterDataAuditLog, MasterDataAuditTargetType,
-    MonthEndBatchBalance, MonthEndClosing, MonthEndClosingId, MonthEndClosingStatus,
-    MonthlyAverageInput, Page, Product, ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId, UserId,
-    WarehouseId, WarehouseScopeId,
+    ExternalMappingId, Goods, GoodsId, ImportBatch, ImportBatchId, ImportBatchStatus,
+    ImportDocumentReservation, ImportMatchCandidate, ImportRowStatus, ImportSourceDocumentStatus,
+    ImportStagingRow, MasterDataAuditLog, MasterDataAuditTargetType, MonthEndBatchBalance,
+    MonthEndClosing, MonthEndClosingId, MonthEndClosingStatus, MonthlyAverageInput, Page, Product,
+    ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId, UserId, WarehouseId, WarehouseScopeId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -801,5 +802,100 @@ pub trait MonthEndClosingRepository: Send + Sync {
         &self,
         tenant_id: TenantId,
         closing_id: MonthEndClosingId,
+    ) -> Result<u64, crate::DomainError>;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportBatchFilter {
+    pub status: Option<ImportBatchStatus>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportCandidateQuery {
+    pub entity_type: ExternalEntityType,
+    pub name: String,
+    pub spec: String,
+    pub unit_name: String,
+    pub category_hint: Option<String>,
+    pub limit: i64,
+}
+
+/// 导入批次仓储。所有写操作按租户和批次键隔离；来源单据用数据库唯一键
+/// `(tenant_id, source_system, source_doc_no)` 幂等，已记账行不允许覆盖。
+#[async_trait]
+pub trait ImportRepository: Send + Sync {
+    async fn create_batch(&self, batch: &ImportBatch) -> Result<(), crate::DomainError>;
+
+    async fn get_batch(
+        &self,
+        tenant_id: TenantId,
+        id: ImportBatchId,
+    ) -> Result<Option<ImportBatch>, crate::DomainError>;
+
+    async fn list_batches(
+        &self,
+        tenant_id: TenantId,
+        filter: ImportBatchFilter,
+    ) -> Result<Page<ImportBatch>, crate::DomainError>;
+
+    async fn update_batch(&self, batch: &ImportBatch) -> Result<(), crate::DomainError>;
+
+    async fn append_rows(&self, rows: &[ImportStagingRow]) -> Result<(), crate::DomainError>;
+
+    async fn list_rows(
+        &self,
+        tenant_id: TenantId,
+        batch_id: ImportBatchId,
+        status: Option<ImportRowStatus>,
+    ) -> Result<Vec<ImportStagingRow>, crate::DomainError>;
+
+    async fn update_row(&self, row: &ImportStagingRow) -> Result<(), crate::DomainError>;
+
+    /// 按 `source_system + source_doc_no` 占位；重复推送返回 Replayed，
+    /// 已记账来源返回 ImportedConflict，禁止覆盖。
+    async fn reserve_source_document(
+        &self,
+        tenant_id: TenantId,
+        batch_id: ImportBatchId,
+        source_system: &str,
+        source_doc_no: &str,
+    ) -> Result<ImportDocumentReservation, crate::DomainError>;
+
+    async fn source_document_status(
+        &self,
+        tenant_id: TenantId,
+        source_system: &str,
+        source_doc_no: &str,
+    ) -> Result<Option<ImportSourceDocumentStatus>, crate::DomainError>;
+
+    async fn find_candidates(
+        &self,
+        tenant_id: TenantId,
+        query: &ImportCandidateQuery,
+    ) -> Result<Vec<ImportMatchCandidate>, crate::DomainError>;
+
+    async fn unit_factor(
+        &self,
+        tenant_id: TenantId,
+        sku_id: SkuId,
+        unit_name: &str,
+    ) -> Result<Option<crate::Rate6>, crate::DomainError>;
+
+    async fn validate_target(
+        &self,
+        tenant_id: TenantId,
+        entity_type: ExternalEntityType,
+        target_id: uuid::Uuid,
+    ) -> Result<bool, crate::DomainError>;
+
+    /// 仅回滚未记账批次：删除暂存/映射/来源占位，并把批次置为 rolled_back。
+    async fn rollback(
+        &self,
+        tenant_id: TenantId,
+        batch_id: ImportBatchId,
+        status: ImportSourceDocumentStatus,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64, crate::DomainError>;
 }

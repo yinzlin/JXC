@@ -1863,3 +1863,241 @@ fn scan_merge_and_external_mapping_http_workflow() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[test]
+fn import_batch_http_wizard_matches_confirms_verifies_and_rolls_back() {
+    let server = TestServer::start();
+    let admin = server.client();
+    let _login = server.login(&admin, "admin");
+
+    let sku_a: GoodsWithDefaultSkuDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/goods/with-default-sku",
+        "http-import-wizard-goods-a-0001",
+        json!({
+            "goods_code": "IMP-WIZ-A",
+            "name": "导入测试商品甲",
+            "spec_base": "30枚/盒",
+            "base_unit_name": "枚",
+            "sku_code": "IMP-WIZ-A-SKU",
+            "conversion_rate": "1"
+        }),
+    );
+    let sku_b: GoodsWithDefaultSkuDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/v2/goods/with-default-sku",
+        "http-import-wizard-goods-b-0001",
+        json!({
+            "goods_code": "IMP-WIZ-B",
+            "name": "导入测试商品乙",
+            "spec_base": "30枚/盒",
+            "base_unit_name": "枚",
+            "sku_code": "IMP-WIZ-B-SKU",
+            "conversion_rate": "1"
+        }),
+    );
+
+    let batch: jxc_contracts::ImportBatchDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/import-batches",
+        "http-import-wizard-create-0001",
+        json!({ "source_system": "erp", "scope": "master_data" }),
+    );
+    assert_eq!(batch.status, "pending");
+    let path = format!("/api/import-batches/{}", batch.id);
+
+    let appended: jxc_contracts::ImportBatchDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("{path}/rows"),
+        "http-import-wizard-append-0001",
+        json!({
+            "rows": [
+                {
+                    "source_doc_no": "IMP-WIZ-1",
+                    "source_code": "EXT-AUTO-1",
+                    "name": sku_a.goods.name,
+                    "spec": sku_a.sku.sku_code,
+                    "unit": sku_a.sku.unit_name,
+                    "quantity": 2,
+                    "unit_price": 3,
+                    "amount": 6
+                },
+                {
+                    "source_doc_no": "IMP-WIZ-2",
+                    "source_code": "EXT-CONFLICT-1",
+                    "name": "导入测试商品",
+                    "spec": "IMP-WIZ",
+                    "unit": "枚",
+                    "quantity": 1,
+                    "unit_price": 2,
+                    "amount": 2
+                }
+            ]
+        }),
+    );
+    assert_eq!(appended.total_rows, 2);
+
+    let matched: jxc_contracts::ImportBatchDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("{path}/match"),
+        "http-import-wizard-match-0001",
+        json!({}),
+    );
+    assert_eq!(matched.status, "verifying");
+    assert_eq!(matched.matched_rows, 1, "名称、规格、单位一致应自动绑定");
+    assert_eq!(matched.conflict_rows, 1, "近似候选应进入人工队列");
+
+    let rows: Vec<jxc_contracts::ImportStagingRowDto> =
+        decode(server.get(&admin, &format!("{path}/rows")));
+    assert_eq!(rows.len(), 2);
+    let auto = rows
+        .iter()
+        .find(|row| row.row_no == 1)
+        .expect("自动匹配行应存在");
+    assert_eq!(auto.row_status, "matched");
+    assert_eq!(
+        auto.target_sku_id.as_deref(),
+        Some(sku_a.sku.id.to_string().as_str())
+    );
+    let conflict = rows
+        .iter()
+        .find(|row| row.row_no == 2)
+        .expect("冲突行应存在");
+    assert_eq!(conflict.row_status, "conflict");
+
+    let conflicts: Vec<jxc_contracts::ImportConflictDto> =
+        decode(server.get(&admin, &format!("{path}/conflicts")));
+    assert_eq!(conflicts.len(), 1);
+    assert!(
+        conflicts[0].candidates.len() >= 2,
+        "冲突应展示可比候选：{:?}",
+        conflicts[0].candidates
+    );
+
+    let confirmed: jxc_contracts::ImportStagingRowDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("{path}/rows/{}/confirm", conflict.id),
+        "http-import-wizard-confirm-0001",
+        json!({
+            "entity_type": "sku",
+            "target_id": sku_a.sku.id.to_string(),
+            "reason": "HTTP 向导人工确认"
+        }),
+    );
+    assert_eq!(confirmed.row_status, "matched");
+    assert_eq!(
+        confirmed.target_sku_id.as_deref(),
+        Some(sku_a.sku.id.to_string().as_str())
+    );
+
+    let mapping: jxc_contracts::ExternalMappingDto = decode(server.get(
+        &admin,
+        &format!(
+            "/api/v2/external-mappings/source?entity_type=sku&source_system=erp&source_code=EXT-CONFLICT-1"
+        ),
+    ));
+    assert_eq!(mapping.target_id, sku_a.sku.id);
+    assert_eq!(mapping.match_type, "manual");
+    assert_eq!(mapping.batch_id, Some(batch.id.parse().unwrap()));
+
+    let after_confirm: jxc_contracts::ImportBatchDto = decode(server.get(&admin, &path));
+    assert_eq!(after_confirm.matched_rows, 2);
+    assert_eq!(after_confirm.conflict_rows, 0);
+
+    let report: jxc_contracts::ImportBatchReportDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("{path}/verify"),
+        "http-import-wizard-verify-0001",
+        json!({}),
+    );
+    assert_eq!(report.batch.status, "done");
+    assert_eq!(report.total_rows, 2);
+    assert_eq!(report.matched_rows, 2);
+    assert_eq!(report.conflict_rows, 0);
+    assert!(report.quantity_balanced);
+    assert!(report.amount_balanced);
+    assert!(report.document_count_balanced);
+
+    let saved_report: jxc_contracts::ImportBatchReportDto =
+        decode(server.get(&admin, &format!("{path}/report")));
+    assert_eq!(saved_report.batch.status, "done");
+    assert_eq!(saved_report.sku_coverage, "1");
+
+    let posted_rollback = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("{path}/rollback"),
+        "http-import-wizard-posted-rollback-0001",
+        json!({ "reason": "已记账批次尝试整批回滚" }),
+    );
+    assert_eq!(posted_rollback.status(), StatusCode::CONFLICT);
+
+    let rollback_batch: jxc_contracts::ImportBatchDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/import-batches",
+        "http-import-wizard-create-0002",
+        json!({ "source_system": "erp", "scope": "master_data" }),
+    );
+    let rollback_path = format!("/api/import-batches/{}", rollback_batch.id);
+    let first: jxc_contracts::ImportBatchDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("{rollback_path}/rows"),
+        "http-import-wizard-append-0002",
+        json!({
+            "rows": [{
+                "source_doc_no": "IMP-WIZ-DUP",
+                "source_code": "EXT-AUTO-1",
+                "name": sku_a.goods.name,
+                "spec": sku_a.sku.sku_code,
+                "unit": sku_a.sku.unit_name,
+                "quantity": 1,
+                "unit_price": 1,
+                "amount": 1
+            }]
+        }),
+    );
+    assert_eq!(first.total_rows, 1);
+    let duplicate: jxc_contracts::ImportBatchDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("{rollback_path}/rows"),
+        "http-import-wizard-append-0003",
+        json!({
+            "rows": [{
+                "source_doc_no": "IMP-WIZ-DUP",
+                "source_code": "EXT-CONFLICT-1",
+                "name": sku_b.goods.name,
+                "spec": sku_b.sku.sku_code,
+                "unit": sku_b.sku.unit_name,
+                "quantity": 1,
+                "unit_price": 1,
+                "amount": 1
+            }]
+        }),
+    );
+    assert_eq!(duplicate.total_rows, 2);
+    let errors: Vec<jxc_contracts::ImportStagingRowDto> =
+        decode(server.get(&admin, &format!("{rollback_path}/rows?status=error")));
+    assert_eq!(errors.len(), 1, "重复来源单据号应标记为错误，不能覆盖");
+
+    let rolled_back: jxc_contracts::ImportBatchDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("{rollback_path}/rollback"),
+        "http-import-wizard-rollback-0001",
+        json!({ "reason": "HTTP 向导未记账批次回滚" }),
+    );
+    assert_eq!(rolled_back.status, "rolled_back");
+    let remaining: Vec<jxc_contracts::ImportStagingRowDto> =
+        decode(server.get(&admin, &format!("{rollback_path}/rows")));
+    assert!(remaining.is_empty());
+}
