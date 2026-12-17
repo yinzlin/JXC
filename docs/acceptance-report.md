@@ -359,7 +359,7 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 
 ### 12.3 边界与未执行项
 
-- 成本核算参数 `inventory.costing_method` 的默认移动加权平均与 `fifo` 已接入双端记账（`0050` 建立 `cost_layers` 层登记，FIFO 建层/跨层出库/反审核回层，成本流水写入实际方法）；`monthly_average`、`specific` 的出库算法及调拨拆层、租户默认/物料覆盖审批边界仍在实现中。商品负库存、库存管理及采购/销售属性也尚未全面接入所有单据与库存写路径。
+- 成本核算参数 `inventory.costing_method` 的默认移动加权平均、`fifo` 与 `specific` 已接入双端记账（`0050` 建立 `cost_layers` 层登记，FIFO 建层/跨层出库/反审核回层，个别计价按指定层出库，成本流水写入实际方法）；FIFO 调拨已按源仓实际成本流水逐层重建目标仓成本层。`monthly_average`、租户默认/物料覆盖审批边界仍在实现中。商品负库存、库存管理及采购/销售属性也尚未全面接入所有单据与库存写路径。
 - 食品批次、效期、产地和检疫能力当前用于扩展档案与后续业务校验边界，不等同于完整批次库存、效期预警或检疫流程；期初财务余额也不等同于完整财务总账。
 - 未配置专用 PostgreSQL 测试库，因此 PostgreSQL 基础配置、食品扩展、期初和 API E2E 仅完成编译，未在本轮真实数据库执行。
 - 本轮未执行 Docker/Compose、镜像、k6 和浏览器人工交互验收；上述项目不得以构建或单元测试通过替代。
@@ -413,7 +413,7 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 
 - **Task 8B（期初）**：2026-12-17 收口。0044 + 0049 双端迁移支持 SKU/批次/效期与批次级唯一键；SQLite/PG OpeningWritePort 同时写旧表和新 stocks/stock_flows/stock_cost_flows；SQLite opening 8/8（v2 定点账本、同键重放、并发、成本连续、成本调整、不同批次、同 SKU 跨仓、空批次/效期）、PG opening 1/1（v2 账本断言）；Web 期初页可选已绑定 SKU 并录入批次/效期。往来期初的新合作伙伴报表边界仍由 Task 13 收口。
 - **Task 10 剩余边界**：Task 10 范围内的退货来源成本与可退数量、成本调整单（adjust、零数量、目标均价与差额成本流水）、结账/反结账/期间查询 API、管理员写权限、反结账原因、同事务期间+统一审计、创建/状态/执行/到货/重算及旧订单入口的期间锁均已实现；0046/0047 双端迁移与 SQLite/PG 定向测试、真实 HTTP 历史月份场景通过。反审核已接通管理员服务与 `POST /api/stock-bills/{id}/reverse-execute`，在事务内按原成本精确回冲、恢复明细/单据状态、写审计，并支持同键幂等、已结账期间拦截及同仓/SKU/批次后续出库或成本调整拦截；SQLite 反审核 5/5、PG 场景通过、HTTP 21/21、双端对账及全量回归通过。因此 TR-10.1/10.2/10.3 在 Task 10 约定范围内已有完成证据；剩余是 AC-10 中 FIFO、个别计价、月度加权与月结，由 Task 11/12 完成，不能据此宣称 AC-10 全部通过。
-- **Task 11（进行中）**：领域层 `CostingMethod`/`CostLayer`/`FifoCosting`/`SpecificCosting` 与 8 条纯领域测试完成；0050 双端 `cost_layers` 迁移、schema 断言 50；双端记账事务读取 `inventory.costing_method`，FIFO 入库建层、按层出库、一次出库多条成本流水、反审核撤销原成本流水后自动回层均通过 SQLite/PG 测试；默认移动加权路径未变。个别计价 ledger 层已接通：`LedgerEntry.cost_layer_id` 贯穿所有构造点，`specific` 出库按指定层用 `SpecificCosting::issue_at_layer`，缺层/耗尽 fail-closed，SQLite/PG 对等测试通过。剩余：把 `cost_layer_id` 从单据明细/契约 DTO 传到 `LedgerEntry` 并提供 Web 成本层选择入口、调拨拆层/目标仓重建层、租户默认与物料覆盖审批边界、已结账期间方法切换隔离。
+- **Task 11（进行中）**：领域层 `CostingMethod`/`CostLayer`/`FifoCosting`/`SpecificCosting` 与 8 条纯领域测试完成；0050 双端 `cost_layers` 迁移、schema 断言 50；双端记账事务读取 `inventory.costing_method`，FIFO 入库建层、按层出库、一次出库多条成本流水、反审核撤销原成本流水后自动回层均通过 SQLite/PG 测试；默认移动加权路径未变。个别计价 ledger 层已接通：`LedgerEntry.cost_layer_id` 贯穿所有构造点，`specific` 出库按指定层用 `SpecificCosting::issue_at_layer`，缺层/耗尽 fail-closed，SQLite/PG 对等测试通过。单据执行请求/契约 DTO 已将可选 `cost_layer_id` 传到 `LedgerEntry`，PG 单据路径统一改用共享记账层；FIFO 调拨按源仓实际成本流水逐层重建目标仓成本层，双端端到端测试通过。剩余：Web 成本层选择入口、租户默认与物料覆盖审批边界、已结账期间方法切换隔离。
 - **Task 12**：全月一次加权平均与月结差异未开始。
 - **Task 13–15**：评分匹配与导入批次/冲突回滚、新价格表/BOM/序列号/自定义属性、日检告警/分区/SQLite→PG 迁移工具。
 - **Task 16**：Web 导航与全部新 API 页面整合、完整浏览器 E2E、390×844 移动视口验收；当前不能宣称 AC-16 ≥4。

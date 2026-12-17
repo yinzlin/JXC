@@ -7,8 +7,8 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 use jxc_application::{
-    AppError, ExecuteStockBill, LedgerDirection, LedgerEntry, ReceiveTransitBill, StockBillFilter,
-    StockBillListItem, StockBillRepository,
+    AppError, ExecuteStockBill, LedgerDirection, LedgerEntry, LedgerResult, ReceiveTransitBill,
+    StockBillFilter, StockBillListItem, StockBillRepository,
 };
 use jxc_domain::*;
 
@@ -724,21 +724,20 @@ impl StockBillRepository for SqliteStockBillRepository {
                 );
                 out_entry.cost_layer_id = cost_layer_id;
                 let posted = super::ledger_sqlite::post_in_transaction(&mut tx, &out_entry).await?;
-                let in_entry = special_entry(
+                post_transfer_receipts(
+                    &mut tx,
                     tenant_id,
                     bill_id,
-                    StockBillType::Transfer,
                     occurred_at,
                     line,
                     &command.idempotency_key,
                     target,
-                    LedgerDirection::In,
                     want,
-                    posted.cost_unit_price,
                     "receive",
                     false,
-                );
-                super::ledger_sqlite::post_in_transaction(&mut tx, &in_entry).await?;
+                    &posted,
+                )
+                .await?;
                 sqlx::query(
                     "INSERT INTO stock_bill_executions \
                      (id,tenant_id,bill_id,bill_detail_id,direction,qty,cost_amount, \
@@ -1282,22 +1281,20 @@ async fn execute_special(
                 };
                 let target =
                     destination.ok_or_else(|| AppError::validation("调拨单缺少目标仓库"))?;
-                let in_entry = special_entry(
+                post_transfer_receipts(
+                    &mut *tx,
                     tenant_id,
                     bill_id,
-                    bill_type,
                     occurred_at,
                     line,
                     &command.idempotency_key,
                     target,
-                    LedgerDirection::In,
                     qty,
-                    posted.cost_unit_price,
                     ship_stage,
                     command.release_expired,
-                );
-                let _received =
-                    super::ledger_sqlite::post_in_transaction(&mut *tx, &in_entry).await?;
+                    &posted,
+                )
+                .await?;
                 // Bill detail cost represents the transferred source cost once;
                 // the target receipt cost lives in stock_cost_flows.
             }
@@ -1515,6 +1512,55 @@ fn stage_movement(stage: &str, bill_type: StockBillType) -> String {
         "shortage" => "transfer_shortage".into(),
         _ => bill_type.as_str().into(),
     }
+}
+
+/// Rebuild the receiving side from the exact cost flows consumed at the
+/// source. Layered methods get one target layer per source layer; moving
+/// average gets its single ordinary receipt.
+async fn post_transfer_receipts(
+    tx: &mut sqlx::SqliteConnection,
+    tenant_id: TenantId,
+    bill_id: StockBillId,
+    occurred_at: chrono::DateTime<chrono::Utc>,
+    line: &StockBillDetail,
+    command_key: &str,
+    target: WarehouseId,
+    quantity: Qty4,
+    stage: &str,
+    release_expired: bool,
+    posted: &LedgerResult,
+) -> Result<(), AppError> {
+    if posted.replayed {
+        return Ok(());
+    }
+    let movements: Vec<(Qty4, Price6)> = if posted.cost_movements.is_empty() {
+        vec![(quantity, posted.cost_unit_price)]
+    } else {
+        posted
+            .cost_movements
+            .iter()
+            .map(|movement| (movement.quantity, movement.unit_cost))
+            .collect()
+    };
+    for (index, (qty, unit_cost)) in movements.into_iter().enumerate() {
+        let mut entry = special_entry(
+            tenant_id,
+            bill_id,
+            StockBillType::Transfer,
+            occurred_at,
+            line,
+            command_key,
+            target,
+            LedgerDirection::In,
+            qty,
+            unit_cost,
+            stage,
+            release_expired,
+        );
+        entry.source_line_key = format!("{}:layer-{index}", entry.source_line_key);
+        super::ledger_sqlite::post_in_transaction(tx, &entry).await?;
+    }
+    Ok(())
 }
 
 async fn execution_exists(

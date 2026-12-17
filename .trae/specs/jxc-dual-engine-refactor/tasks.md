@@ -427,7 +427,7 @@
 - **Status**: `in_progress`
 - **Priority**: `medium`
 - **Depends On**: Task 10
-- **Progress**: 2026-12-17；已完成领域层 `CostingMethod`/`CostLayer`/`FifoCosting`/`SpecificCosting` 及 8 条纯领域测试（含尾差精确回补与失败事务原子性）；0050 双端 `cost_layers` 层登记迁移与 schema 断言 50。`inventory.costing_method` 已在双端记账事务内读取并落到 `stock_cost_flows.method`；FIFO 入库建层、按 sequence 跨层出库、一出库多成本流水、反审核撤销原成本流水后自动回层已接通双端，默认移动加权路径不变。SQLite 领域/账本/反审核测试与 PG 对等测试通过。个别计价 ledger 层已接通：`LedgerEntry` 新增可选 `cost_layer_id` 并贯穿所有构造点，`specific` 出库按指定成本层用 `SpecificCosting::issue_at_layer`，缺层/耗尽/负库存/指定成本均 fail-closed；SQLite/PG 对等测试通过。剩余：把 `cost_layer_id` 从单据明细/契约 DTO 传到 `LedgerEntry` 并提供 Web 成本层选择入口；调拨拆层与目标仓重建层、租户默认方法与物料覆盖审批边界、已结账期间方法切换隔离尚未实现。
+- **Progress**: 2026-12-17；已完成领域层 `CostingMethod`/`CostLayer`/`FifoCosting`/`SpecificCosting` 及 8 条纯领域测试（含尾差精确回补与失败事务原子性）；0050 双端 `cost_layers` 层登记迁移与 schema 断言 50。`inventory.costing_method` 已在双端记账事务内读取并落到 `stock_cost_flows.method`；FIFO 入库建层、按 sequence 跨层出库、一出库多成本流水、反审核撤销原成本流水后自动回层已接通双端，默认移动加权路径不变。SQLite 领域/账本/反审核测试与 PG 对等测试通过。个别计价 ledger 层已接通：`LedgerEntry` 新增可选 `cost_layer_id` 并贯穿所有构造点，`specific` 出库按指定成本层用 `SpecificCosting::issue_at_layer`，缺层/耗尽/负库存/指定成本均 fail-closed；SQLite/PG 对等测试通过。单据执行请求/契约 DTO 已将可选 `cost_layer_id` 传到 `LedgerEntry`，PG 单据路径统一改用共享记账层；FIFO 调拨按源仓实际成本流水逐层重建目标仓成本层，双端端到端测试通过。剩余：Web 成本层选择入口、租户默认方法与物料覆盖审批边界、已结账期间方法切换隔离尚未实现。
 - **Description**:
   - 新建 stock_cost_layer，实现 FIFO 入库建层、按 in_date/created_at 排序、跨层出库扣减、层关闭、成本流水和调拨拆层/目标仓重建层。
   - 实现个别计价的批次/序列号指定校验和原成本定位。

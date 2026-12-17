@@ -5,7 +5,8 @@ use rust_decimal::Decimal;
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow};
 
 use jxc_application::{
-    AppError, LedgerDirection, LedgerEntry, LedgerResult, StockLedger, validate_entry,
+    AppError, LedgerCostMovement, LedgerDirection, LedgerEntry, LedgerResult, StockLedger,
+    validate_entry,
 };
 use jxc_domain::{
     BillDirection, CostBalance, CostLayer, CostMovement, CostingMethod, DomainError, FifoCosting,
@@ -554,6 +555,14 @@ async fn post_in_transaction_with_reversal(
         avg_cost_after: next.avg_cost,
         cost_amount: movement_amount,
         cost_unit_price,
+        cost_movements: postings
+            .iter()
+            .map(|posting| LedgerCostMovement {
+                quantity: posting.movement.quantity,
+                unit_cost: posting.movement.unit_cost,
+                cost_layer_id: posting.cost_layer_id,
+            })
+            .collect(),
         replayed: false,
         stock_flow_id: Some(flow_id),
         stock_cost_flow_id: first_cost_flow_id,
@@ -599,6 +608,7 @@ async fn find_replay(
             avg_cost_after: read_price(&row, "avg_cost")?,
             cost_amount: Money4::ZERO,
             cost_unit_price: Price6::ZERO,
+            cost_movements: Vec::new(),
             replayed: true,
             stock_flow_id: None,
             stock_cost_flow_id: None,

@@ -67,6 +67,13 @@ pub struct LedgerEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct LedgerCostMovement {
+    pub quantity: Qty4,
+    pub unit_cost: Price6,
+    pub cost_layer_id: Option<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone)]
 pub struct LedgerResult {
     pub stock_id: jxc_domain::StockId,
     pub quantity_after: Qty4,
@@ -74,6 +81,10 @@ pub struct LedgerResult {
     pub avg_cost_after: Price6,
     pub cost_amount: Money4,
     pub cost_unit_price: Price6,
+    /// One row per cost flow written by this posting. A layered issue produces
+    /// one row per consumed layer, in consumption order; other paths produce a
+    /// single row. Replays carry no movements because they write no new flows.
+    pub cost_movements: Vec<LedgerCostMovement>,
     pub replayed: bool,
     /// References the exact stock_flow row produced by this posting; filled
     /// by the SQLite/PG ledger implementations. Optional so callers that do

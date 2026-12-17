@@ -617,3 +617,167 @@ async fn sale_bill_executes_from_the_explicitly_selected_cost_layer() {
     .unwrap();
     assert_eq!(cheap_layer_consumptions, 0);
 }
+
+#[tokio::test]
+async fn fifo_transfer_splits_layers_and_rebuilds_them_at_the_target() {
+    let (pool, tenant, source, sku) = fixture().await;
+    let target = Warehouse::new(
+        tenant,
+        "W-TRANSFER-TARGET".into(),
+        "调拨目标仓".into(),
+        None,
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO warehouses (id,tenant_id,code,name) VALUES (?1,?2,?3,?4)")
+        .bind(target.id.to_string())
+        .bind(tenant.to_string())
+        .bind("W-TRANSFER-TARGET")
+        .bind("调拨目标仓")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO system_settings (id,tenant_id,setting_key,value_json) \
+         VALUES ('55555555-5555-7555-8555-555555555555',?1,'inventory.costing_method','\"fifo\"')",
+    )
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ledger = SqliteStockLedger::new(pool.clone());
+    for (line, cost) in [("fifo-tf-in-1", "2"), ("fifo-tf-in-2", "5")] {
+        ledger
+            .post(&LedgerEntry {
+                tenant_id: tenant,
+                warehouse_id: source,
+                sku_id: sku,
+                batch_no: String::new(),
+                expire_date: None,
+                direction: LedgerDirection::In,
+                movement_type: "purchase_receipt".into(),
+                quantity: "10".parse().unwrap(),
+                unit_cost: cost.parse().unwrap(),
+                cost_override: None,
+                cost_layer_id: None,
+                allow_negative_stock: false,
+                expired_release: false,
+                released_reserved_quantity: Qty4::ZERO,
+                reference_type: "test_bill".into(),
+                reference_id: "layer-seed".into(),
+                bill_id: None,
+                bill_detail_id: None,
+                source_line_key: line.into(),
+                request_key: format!("request-{line}"),
+                occurred_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let detail = StockBillDetail::new(
+        tenant,
+        StockBillId::new(),
+        1,
+        sku,
+        None,
+        Qty4::from_raw(150_000),
+        None,
+    )
+    .unwrap();
+    let repository = SqliteStockBillRepository::new(pool.clone());
+    let mut transfer = StockBill::new(
+        tenant,
+        StockBillType::Transfer,
+        "TF-FIFO-001",
+        Some(source),
+        Some(target.id),
+        vec![detail],
+    )
+    .unwrap();
+    let detail_id = transfer.details[0].id;
+    repository
+        .create(&transfer, "tf-fifo-create")
+        .await
+        .unwrap();
+    transfer.transition(StockBillStatus::Submitted).unwrap();
+    let submitted = repository
+        .save_status(&transfer, "tf-fifo-submit")
+        .await
+        .unwrap();
+    transfer.version = submitted.version;
+    transfer.transition(StockBillStatus::Approved).unwrap();
+    let approved = repository
+        .save_status(&transfer, "tf-fifo-approve")
+        .await
+        .unwrap();
+    transfer.version = approved.version;
+
+    let executed = repository
+        .execute(
+            tenant,
+            ExecuteStockBill {
+                bill_id: transfer.id,
+                lines: vec![ExecuteStockBillLine {
+                    detail_id,
+                    quantity: Qty4::from_raw(150_000),
+                    cost_layer_id: None,
+                }],
+                idempotency_key: "tf-fifo-execute".into(),
+                release_expired: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(executed.status, StockBillStatus::Closed);
+
+    let out_flows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT qty,unit_cost FROM stock_cost_flows \
+         WHERE direction='out' AND method='fifo' AND bill_id=?1 ORDER BY unit_cost",
+    )
+    .bind(transfer.id.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(out_flows, vec![(100_000, 2_000_000), (50_000, 5_000_000)]);
+
+    let target_layers: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT qty,unit_cost FROM cost_layers WHERE warehouse_id=?1 ORDER BY sequence",
+    )
+    .bind(target.id.to_string())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        target_layers,
+        vec![(100_000, 2_000_000), (50_000, 5_000_000)]
+    );
+
+    let issued = ledger
+        .post(&LedgerEntry {
+            tenant_id: tenant,
+            warehouse_id: target.id,
+            sku_id: sku,
+            batch_no: String::new(),
+            expire_date: None,
+            direction: LedgerDirection::Out,
+            movement_type: "sales_shipment".into(),
+            quantity: "5".parse().unwrap(),
+            unit_cost: Price6::ZERO,
+            cost_override: None,
+            cost_layer_id: None,
+            allow_negative_stock: false,
+            expired_release: false,
+            released_reserved_quantity: Qty4::ZERO,
+            reference_type: "test_bill".into(),
+            reference_id: "fifo-transfer-target".into(),
+            bill_id: None,
+            bill_detail_id: None,
+            source_line_key: "fifo-transfer-target-issue".into(),
+            request_key: "request-fifo-transfer-target-issue".into(),
+            occurred_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(issued.cost_amount.raw(), 100_000);
+}
