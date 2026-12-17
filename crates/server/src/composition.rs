@@ -6,10 +6,10 @@ use jxc_application::{
     CostingMethodChangeService, DatabaseHealth, DefaultDocumentNumberGenerator,
     DefaultPriceStrategy, DocumentNumberGenerator, ExpiryNotificationRepository,
     ExpiryNotificationService, ExternalMappingService, FoundationService, GoodsService,
-    InventoryService, MasterDataAuditService, MasterDataService, OpeningService, OutboxDispatcher,
-    OutboxRepository, PasswordHasher, PriceStrategy, PriceStrategyService, PurchaseService,
-    RateLimitStore, SalesService, ScaleService, StockBillService, StockQueryService,
-    StockReservationService,
+    InventoryService, MasterDataAuditService, MasterDataService, MonthEndClosingService,
+    OpeningService, OutboxDispatcher, OutboxRepository, PasswordHasher, PriceStrategy,
+    PriceStrategyService, PurchaseService, RateLimitStore, SalesService, ScaleService,
+    StockBillService, StockQueryService, StockReservationService,
 };
 use jxc_domain::*;
 use jxc_infrastructure::Argon2PasswordHasher;
@@ -256,6 +256,8 @@ struct RepositoryHandles {
     expiry_notifications: Arc<dyn ExpiryNotificationRepository>,
     stock_reservations: Arc<dyn jxc_application::StockReservationRepository>,
     costing_method_changes: Arc<dyn jxc_domain::CostingMethodChangeRepository>,
+    month_end_closings: Arc<dyn MonthEndClosingRepository>,
+    ledger: Arc<dyn jxc_application::StockLedger>,
 }
 
 #[cfg(feature = "postgres")]
@@ -310,6 +312,12 @@ impl RepositoryHandles {
             costing_method_changes: Arc::new(
                 jxc_infrastructure::PgCostingMethodChangeRepository::new(repositories.pool.clone()),
             ),
+            month_end_closings: Arc::new(jxc_infrastructure::PgMonthEndClosingRepository::new(
+                repositories.pool.clone(),
+            )),
+            ledger: Arc::new(jxc_infrastructure::PgStockLedger::new(
+                repositories.pool.clone(),
+            )),
         }
     }
 }
@@ -374,6 +382,12 @@ impl RepositoryHandles {
                     repositories.pool().clone(),
                 ),
             ),
+            month_end_closings: Arc::new(jxc_infrastructure::SqliteMonthEndClosingRepository::new(
+                repositories.pool().clone(),
+            )),
+            ledger: Arc::new(jxc_infrastructure::SqliteStockLedger::new(
+                repositories.pool().clone(),
+            )),
         }
     }
 }
@@ -412,6 +426,14 @@ async fn assemble_state(
         repositories.accounting_period_repository.clone(),
         repositories.audit_logs.clone(),
         repositories.goods.clone(),
+    ));
+    let month_end_closings = Arc::new(MonthEndClosingService::new(
+        repositories.month_end_closings,
+        repositories.ledger,
+        repositories.accounting_period_repository.clone(),
+        repositories.audit_logs.clone(),
+        repositories.goods.clone(),
+        repositories.warehouses.clone(),
     ));
     let accounting_periods = Arc::new(AccountingPeriodService::new(
         repositories.accounting_period_repository,
@@ -522,6 +544,7 @@ async fn assemble_state(
         ),
         auth: auth.clone(),
         costing_method_changes,
+        month_end_closings,
         sessions: repositories.sessions,
         audit_logs: repositories.audit_logs,
         database,

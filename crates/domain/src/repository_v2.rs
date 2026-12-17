@@ -2,9 +2,10 @@ use async_trait::async_trait;
 
 use crate::{
     CostingMethod, CostingMethodChange, CostingMethodChangeId, CostingMethodChangeStatus,
-    ExternalMappingId, Goods, GoodsId, MasterDataAuditLog, MasterDataAuditTargetType, Page,
-    Product, ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId, UserId, WarehouseId,
-    WarehouseScopeId,
+    ExternalMappingId, Goods, GoodsId, MasterDataAuditLog, MasterDataAuditTargetType,
+    MonthEndBatchBalance, MonthEndClosing, MonthEndClosingId, MonthEndClosingStatus,
+    MonthlyAverageInput, Page, Product, ProductId, Sku, SkuId, SkuUnit, TenantId, UnitId, UserId,
+    WarehouseId, WarehouseScopeId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -722,4 +723,83 @@ pub trait CostingMethodChangeRepository: Send + Sync {
         sku_id: SkuId,
         on_date: chrono::NaiveDate,
     ) -> Result<bool, crate::DomainError>;
+}
+
+/// 月结单仓储。`active` 只返回非 `reopened` 的当前单；状态变更用 CAS，
+/// 保证复核/锁定/反结账不会被并发重复执行。
+#[async_trait]
+pub trait MonthEndClosingRepository: Send + Sync {
+    async fn create(&self, closing: &MonthEndClosing) -> Result<(), crate::DomainError>;
+
+    async fn get(
+        &self,
+        tenant_id: TenantId,
+        id: MonthEndClosingId,
+    ) -> Result<Option<MonthEndClosing>, crate::DomainError>;
+
+    async fn active(
+        &self,
+        tenant_id: TenantId,
+        period: &str,
+        warehouse_id: WarehouseId,
+        sku_id: SkuId,
+    ) -> Result<Option<MonthEndClosing>, crate::DomainError>;
+
+    async fn list(
+        &self,
+        tenant_id: TenantId,
+        period: Option<&str>,
+        warehouse_id: Option<WarehouseId>,
+        sku_id: Option<SkuId>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<MonthEndClosing>, crate::DomainError>;
+
+    /// 仅当状态仍为 `from` 时写入 `to`，返回受影响行数。
+    #[allow(clippy::too_many_arguments)]
+    async fn transition(
+        &self,
+        tenant_id: TenantId,
+        id: MonthEndClosingId,
+        from: MonthEndClosingStatus,
+        to: MonthEndClosingStatus,
+        actor_id: UserId,
+        reason: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, crate::DomainError>;
+
+    /// 原子地把已锁定月结单改为 `reopened`，并冲销该单生成的调整流水。
+    /// 返回受影响月结单行数；并发重复反结账返回 0。
+    async fn reopen(
+        &self,
+        tenant_id: TenantId,
+        id: MonthEndClosingId,
+        actor_id: UserId,
+        reason: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, crate::DomainError>;
+
+    /// 读取指定期间/仓库/SKU 的期初、入库、调整与暂估出库流水。
+    async fn load_calculation_input(
+        &self,
+        tenant_id: TenantId,
+        period: &str,
+        warehouse_id: WarehouseId,
+        sku_id: SkuId,
+    ) -> Result<MonthlyAverageInput, crate::DomainError>;
+
+    /// 月末仍结存的批次余额，用于锁定月结时按批次调整到月末加权单价。
+    async fn load_batch_balances(
+        &self,
+        tenant_id: TenantId,
+        warehouse_id: WarehouseId,
+        sku_id: SkuId,
+    ) -> Result<Vec<MonthEndBatchBalance>, crate::DomainError>;
+
+    /// 反结账时把该月结单生成的调整流水标记为已冲销。
+    async fn mark_adjustments_reversed(
+        &self,
+        tenant_id: TenantId,
+        closing_id: MonthEndClosingId,
+    ) -> Result<u64, crate::DomainError>;
 }

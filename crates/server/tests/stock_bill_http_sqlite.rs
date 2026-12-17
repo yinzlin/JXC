@@ -3660,3 +3660,246 @@ fn costing_method_change_sku_scope_enforces_approval_boundaries() {
     assert_eq!(blocked.status(), StatusCode::CONFLICT);
     runtime.block_on(pool.close());
 }
+
+fn execute_closing_bill(
+    server: &TestServer,
+    admin: &Client,
+    warehouse: Uuid,
+    sku: Uuid,
+    bill_type: &str,
+    quantity: &str,
+    unit_price: &str,
+    key: &str,
+) {
+    let body = json!({
+        "bill_type": bill_type,
+        "warehouse_id": warehouse,
+        "lines": [{ "sku_id": sku, "quantity": quantity, "unit_price": unit_price }]
+    });
+    let bill: StockBillDto = server.write(
+        admin,
+        Method::POST,
+        "/api/stock-bills",
+        &format!("{key}-create"),
+        body,
+    );
+    approve_and_execute(server, admin, &bill, None, key);
+}
+
+#[test]
+fn month_end_closing_requires_admin_blocks_closed_period_and_allows_recompute() {
+    let server = TestServer::start();
+    let anonymous = server.client();
+    assert_eq!(
+        server
+            .get_response(&anonymous, "/api/month-end-closings")
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let admin = server.client();
+    server.login(&admin, "admin");
+    let period = chrono::Utc::now().format("%Y-%m").to_string();
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let pool = runtime
+        .block_on(sqlx::SqlitePool::connect(
+            server.process.database.to_str().unwrap(),
+        ))
+        .unwrap();
+    let password_hash: String = runtime.block_on(async {
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE username='admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    let tenant_id: String = runtime.block_on(async {
+        sqlx::query_scalar("SELECT tenant_id FROM users WHERE username='admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    runtime.block_on(async {
+        sqlx::query(
+            "INSERT INTO users (id,tenant_id,username,password_hash,display_name,role,active) \
+             VALUES (?1,?2,'sales-mec',?3,'销售','sales',1)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(&tenant_id)
+        .bind(&password_hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+    });
+    let sales = server.client();
+    server.login(&sales, "sales-mec");
+
+    save_setting(
+        &server,
+        &admin,
+        "inventory.costing_method",
+        json!("monthly_average"),
+        "mec-setting-monthly",
+    );
+    let warehouse = create_warehouse(&server, &admin, "MEC-HTTP");
+    let (_, sku) = create_sku(&server, &admin);
+    let scope = json!({
+        "period": period,
+        "warehouse_id": warehouse.to_string(),
+        "sku_id": sku.to_string()
+    });
+
+    let forbidden = server.write_response(
+        &sales,
+        Method::POST,
+        "/api/month-end-closings",
+        "mec-sales-forbidden",
+        scope.clone(),
+    );
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    execute_closing_bill(
+        &server,
+        &admin,
+        warehouse,
+        sku,
+        "purchase_in",
+        "10",
+        "10",
+        "mec-receipt-1",
+    );
+    execute_closing_bill(
+        &server,
+        &admin,
+        warehouse,
+        sku,
+        "sale_out",
+        "5",
+        "10",
+        "mec-issue-1",
+    );
+    execute_closing_bill(
+        &server,
+        &admin,
+        warehouse,
+        sku,
+        "purchase_in",
+        "10",
+        "20",
+        "mec-receipt-2",
+    );
+
+    let closing: jxc_contracts::MonthEndClosingDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/month-end-closings",
+        "mec-calculate-1",
+        scope.clone(),
+    );
+    assert_eq!(closing.status, "calculated");
+    assert_eq!(closing.lines.len(), 1);
+    let duplicate = server.write_response(
+        &admin,
+        Method::POST,
+        "/api/month-end-closings",
+        "mec-calculate-duplicate",
+        scope.clone(),
+    );
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+
+    let reviewed: jxc_contracts::MonthEndClosingDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/month-end-closings/{}/review", closing.id),
+        "mec-review-1",
+        json!({}),
+    );
+    assert_eq!(reviewed.status, "reviewed");
+    let locked: jxc_contracts::MonthEndClosingDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/month-end-closings/{}/lock", closing.id),
+        "mec-lock-1",
+        json!({}),
+    );
+    assert_eq!(locked.status, "locked");
+    let locked_again: jxc_contracts::MonthEndClosingDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/month-end-closings/{}/lock", closing.id),
+        "mec-lock-2",
+        json!({}),
+    );
+    assert_eq!(locked_again.id, closing.id);
+
+    let flow_count: i64 = runtime.block_on(async {
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_cost_flows WHERE closing_id=?1")
+            .bind(closing.id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    });
+    assert_eq!(flow_count, 1, "重复锁定不能生成重复调整流水");
+
+    let _: jxc_contracts::AccountingPeriodDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/v2/accounting-periods/{period}/close"),
+        "mec-close-period",
+        json!({ "reason": "月结锁定" }),
+    );
+    let blocked_reopen = server.write_response(
+        &admin,
+        Method::POST,
+        &format!("/api/month-end-closings/{}/reopen", closing.id),
+        "mec-reopen-blocked",
+        json!({ "reason": "重算差异" }),
+    );
+    assert_eq!(blocked_reopen.status(), StatusCode::CONFLICT);
+    let blocked_calculate = server.write_response(
+        &admin,
+        Method::POST,
+        "/api/month-end-closings",
+        "mec-calculate-blocked",
+        scope.clone(),
+    );
+    assert_eq!(blocked_calculate.status(), StatusCode::CONFLICT);
+
+    let _: jxc_contracts::AccountingPeriodDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/v2/accounting-periods/{period}/reopen"),
+        "mec-reopen-period",
+        json!({ "reason": "允许月结重算" }),
+    );
+    let reopened: jxc_contracts::MonthEndClosingDto = server.write(
+        &admin,
+        Method::POST,
+        &format!("/api/month-end-closings/{}/reopen", closing.id),
+        "mec-reopen-1",
+        json!({ "reason": "重算差异" }),
+    );
+    assert_eq!(reopened.status, "reopened");
+    let reversed: i64 = runtime.block_on(async {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM stock_cost_flows \
+             WHERE closing_id=?1 AND reversed=1",
+        )
+        .bind(closing.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    });
+    assert_eq!(reversed, 1, "反结账必须冲销调整流水");
+
+    let again: jxc_contracts::MonthEndClosingDto = server.write(
+        &admin,
+        Method::POST,
+        "/api/month-end-closings",
+        "mec-calculate-again",
+        scope,
+    );
+    assert_eq!(again.status, "calculated");
+    assert_ne!(again.id, closing.id, "反结账后应生成新的月结单");
+    runtime.block_on(pool.close());
+}

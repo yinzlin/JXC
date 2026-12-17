@@ -504,6 +504,50 @@ impl ApiClient {
         .await
     }
 
+    pub async fn month_end_closings(
+        &self,
+        period: Option<&str>,
+        warehouse_id: Option<&str>,
+        sku_id: Option<&str>,
+    ) -> Result<Page<MonthEndClosingDto>, String> {
+        let mut query = vec![("limit", "100".to_string()), ("offset", "0".to_string())];
+        if let Some(value) = period.map(str::trim).filter(|value| !value.is_empty()) {
+            query.push(("period", value.to_string()));
+        }
+        if let Some(value) = warehouse_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            query.push(("warehouse_id", value.to_string()));
+        }
+        if let Some(value) = sku_id.map(str::trim).filter(|value| !value.is_empty()) {
+            query.push(("sku_id", value.to_string()));
+        }
+        self.get_page("/api/month-end-closings", &query).await
+    }
+
+    pub async fn calculate_month_end_closing(
+        &self,
+        request: CreateMonthEndClosingRequest,
+    ) -> Result<MonthEndClosingDto, String> {
+        self.write(Method::POST, "/api/month-end-closings", request)
+            .await
+    }
+
+    pub async fn month_end_closing_action(
+        &self,
+        id: &str,
+        action: &str,
+        reason: Option<String>,
+    ) -> Result<MonthEndClosingDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/month-end-closings/{id}/{action}"),
+            ChangeMonthEndClosingRequest { reason },
+        )
+        .await
+    }
+
     pub async fn food_extension_state(&self) -> Result<FoodExtensionStateDto, String> {
         self.send(Method::GET, "/api/foundation/food-extension", None, true)
             .await

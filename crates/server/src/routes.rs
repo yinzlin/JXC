@@ -338,6 +338,14 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/costing-method-changes/{id}", get(get_change))
         .route("/costing-method-changes/{id}/decide", post(decide_change))
         .route(
+            "/month-end-closings",
+            get(list_closings).post(calculate_closing),
+        )
+        .route("/month-end-closings/{id}", get(get_closing))
+        .route("/month-end-closings/{id}/review", post(review_closing))
+        .route("/month-end-closings/{id}/lock", post(lock_closing))
+        .route("/month-end-closings/{id}/reopen", post(reopen_closing))
+        .route(
             "/price-strategies",
             get(list_price_strategies).post(create_price_strategy),
         )

@@ -97,3 +97,5 @@ typed_id!(CostLayerId);
 typed_id!(AccountingPeriodId);
 typed_id!(AlertId);
 typed_id!(CostingMethodChangeId);
+typed_id!(MonthEndClosingId);
+typed_id!(MonthEndAdjustmentId);

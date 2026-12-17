@@ -13,6 +13,10 @@ pub mod mapping;
 mod master_data_audit_pg;
 #[cfg(feature = "sqlite")]
 mod master_data_audit_sqlite;
+#[cfg(feature = "postgres")]
+pub mod month_end_closing_pg;
+#[cfg(feature = "sqlite")]
+pub mod month_end_closing_sqlite;
 pub mod password;
 
 #[cfg(feature = "postgres")]
@@ -114,6 +118,10 @@ pub use goods_sqlite::SqliteGoodsRepository;
 pub use ledger_pg::PgStockLedger;
 #[cfg(feature = "sqlite")]
 pub use ledger_sqlite::SqliteStockLedger;
+#[cfg(feature = "postgres")]
+pub use month_end_closing_pg::PgMonthEndClosingRepository;
+#[cfg(feature = "sqlite")]
+pub use month_end_closing_sqlite::SqliteMonthEndClosingRepository;
 #[cfg(feature = "postgres")]
 pub use opening_write::PgOpeningWriter;
 #[cfg(feature = "postgres")]

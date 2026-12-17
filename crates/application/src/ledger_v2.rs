@@ -98,6 +98,14 @@ pub trait StockLedger: Send + Sync {
     /// Executes one entry in a short serializable write transaction. Replaying
     /// the same source returns the original result without adding flows.
     async fn post(&self, entry: &LedgerEntry) -> Result<LedgerResult, AppError>;
+
+    /// Posts a zero-quantity month-end cost adjustment using the monthly
+    /// weighted-average engine regardless of the bill-date method selection.
+    /// The entry's `reference_id` must be a valid month-end closing ID.
+    async fn post_month_end_adjustment(
+        &self,
+        entry: &LedgerEntry,
+    ) -> Result<LedgerResult, AppError>;
 }
 
 pub fn validate_entry(entry: &LedgerEntry) -> Result<(), AppError> {

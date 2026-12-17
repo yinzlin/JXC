@@ -21,6 +21,7 @@ pub enum Page {
     Notifications,
     StockBills,
     Opening,
+    MonthEndClosings,
     Foundation,
     FoodExtension,
     Security,

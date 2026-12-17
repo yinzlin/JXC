@@ -10,8 +10,9 @@ use jxc_application::{
 };
 use jxc_domain::{
     BillDirection, CostBalance, CostLayer, CostMovement, CostingMethod, CostingMethodChangeKind,
-    DomainError, FifoCosting, Money4, MovingAverageCosting, Price6, Qty4, SkuId, SpecificCosting,
-    StockCostFlowId, StockFlowId, StockId, TenantId,
+    DomainError, FifoCosting, MONTH_END_REFERENCE_TYPE, Money4, MonthEndClosingId,
+    MovingAverageCosting, Price6, Qty4, SkuId, SpecificCosting, StockCostFlowId, StockFlowId,
+    StockId, TenantId,
 };
 
 use crate::error::InfraError;
@@ -35,6 +36,16 @@ impl StockLedger for PgStockLedger {
         tx.commit().await.map_err(InfraError::from)?;
         Ok(result)
     }
+
+    async fn post_month_end_adjustment(
+        &self,
+        entry: &LedgerEntry,
+    ) -> Result<LedgerResult, AppError> {
+        let mut tx = self.pool.begin().await.map_err(InfraError::from)?;
+        let result = post_month_end_adjustment_in_transaction(&mut tx, entry).await?;
+        tx.commit().await.map_err(InfraError::from)?;
+        Ok(result)
+    }
 }
 
 pub(crate) async fn post_in_transaction(
@@ -50,6 +61,13 @@ pub(crate) async fn post_reversal_in_transaction(
     original_cost_amount: Money4,
 ) -> Result<LedgerResult, AppError> {
     post_in_transaction_with_reversal(tx, entry, Some(original_cost_amount)).await
+}
+
+pub(crate) async fn post_month_end_adjustment_in_transaction(
+    tx: &mut PgConnection,
+    entry: &LedgerEntry,
+) -> Result<LedgerResult, AppError> {
+    post_in_transaction_with_method(tx, entry, None, Some(CostingMethod::MonthlyAverage)).await
 }
 
 /// Method selection is read inside the posting transaction so it observes the
@@ -199,6 +217,15 @@ async fn post_in_transaction_with_reversal(
     entry: &LedgerEntry,
     reverse_cost_amount: Option<Money4>,
 ) -> Result<LedgerResult, AppError> {
+    post_in_transaction_with_method(tx, entry, reverse_cost_amount, None).await
+}
+
+async fn post_in_transaction_with_method(
+    tx: &mut PgConnection,
+    entry: &LedgerEntry,
+    reverse_cost_amount: Option<Money4>,
+    method_override: Option<CostingMethod>,
+) -> Result<LedgerResult, AppError> {
     if let Some(replayed) = find_replay(tx, entry).await? {
         return Ok(replayed);
     }
@@ -286,16 +313,21 @@ async fn post_in_transaction_with_reversal(
         version: i64::from(stock.version),
     };
 
-    let method = load_costing_method(
-        tx,
-        entry.tenant_id,
-        entry.sku_id,
-        entry.occurred_at.date_naive(),
-    )
-    .await?;
+    let method = match method_override {
+        Some(method) => method,
+        None => {
+            load_costing_method(
+                tx,
+                entry.tenant_id,
+                entry.sku_id,
+                entry.occurred_at.date_naive(),
+            )
+            .await?
+        }
+    };
     let layered = matches!(method, CostingMethod::Fifo | CostingMethod::Specific);
 
-    let (next, postings): (CostBalance, Vec<PostingMovement>) = if let Some(original_amount) =
+    let (next, mut postings): (CostBalance, Vec<PostingMovement>) = if let Some(original_amount) =
         reverse_cost_amount
     {
         // Reversals restore the exact historical amount on the aggregate
@@ -470,6 +502,16 @@ async fn post_in_transaction_with_reversal(
         }
     };
 
+    // Monthly issues are provisional until the month-end closing revalues them.
+    if method == CostingMethod::MonthlyAverage
+        && reverse_cost_amount.is_none()
+        && entry.direction == LedgerDirection::Out
+    {
+        for posting in &mut postings {
+            posting.movement.estimated = true;
+        }
+    }
+
     let updated = sqlx::query(
         "UPDATE stocks SET qty=$5,avg_cost=$6,total_amount=$7,version=version+1, \
                  reserved_qty=reserved_qty-$10, \
@@ -526,6 +568,16 @@ async fn post_in_transaction_with_reversal(
     .await
     .map_err(InfraError::from)?;
 
+    let closing_id = if entry.reference_type == MONTH_END_REFERENCE_TYPE {
+        Some(
+            entry
+                .reference_id
+                .parse::<MonthEndClosingId>()
+                .map_err(|_| AppError::validation("月结调整流水的 closing_id 无效"))?,
+        )
+    } else {
+        None
+    };
     let mut first_cost_flow_id = None;
     for posting in &postings {
         let cost_flow_id = StockCostFlowId::new();
@@ -536,8 +588,8 @@ async fn post_in_transaction_with_reversal(
             "INSERT INTO stock_cost_flows \
                  (id,tenant_id,warehouse_id,sku_id,batch_no,direction,qty,unit_cost,amount,method, \
                   is_estimated,reversed,occurred_at,created_at,bill_id,bill_detail_id, \
-                  stock_flow_id,cost_layer_id) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,FALSE,$12,$12,$13,$14,$15,$16)",
+                  stock_flow_id,cost_layer_id,closing_id) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,FALSE,$12,$12,$13,$14,$15,$16,$17)",
         )
         .bind(cost_flow_id.as_uuid())
         .bind(entry.tenant_id.as_uuid())
@@ -555,6 +607,7 @@ async fn post_in_transaction_with_reversal(
         .bind(entry.bill_detail_id.map(|id| id.as_uuid()))
         .bind(flow_id.as_uuid())
         .bind(posting.cost_layer_id)
+        .bind(closing_id.map(|id| id.as_uuid()))
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;

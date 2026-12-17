@@ -27,7 +27,7 @@ fn setting_value_display(key: &str, value: &Value) -> String {
             Some("moving_average") => "移动加权平均法".into(),
             Some("fifo") => "先进先出（FIFO）".into(),
             Some("specific") => "个别计价".into(),
-            Some("monthly_average") => "全月一次加权平均（尚未启用月结）".into(),
+            Some("monthly_average") => "全月一次加权平均（需月结）".into(),
             Some(other) => other.to_string(),
             None => value.to_string(),
         },

@@ -16,6 +16,7 @@ use crate::{
     inventory::InventoryPage,
     master_data::MasterDataPage,
     master_data_audit_ui::MasterDataAuditPage,
+    month_end_closings_ui::MonthEndClosingsPage,
     notifications::NotificationsPage,
     opening_ui::OpeningPage,
     orders::OrdersPage,
@@ -477,6 +478,9 @@ pub fn AppShell(
                         } },
                         Page::StockBills => rsx! { StockBillsPage { key: "{page:?}", user: user.clone(), on_notice } },
                         Page::Opening => rsx! { OpeningPage { user: user.clone(), on_notice } },
+                        Page::MonthEndClosings => rsx! {
+                            MonthEndClosingsPage { user: user.clone(), on_notice }
+                        },
                         Page::Foundation => rsx! { FoundationPage {
                             user: user.clone(),
                             on_notice,
@@ -1038,6 +1042,12 @@ fn navigation_groups(user: &CurrentUser) -> Vec<NavGroup> {
             page: Page::StockBills,
             label: "库存单据",
             icon: "▧",
+        });
+        items.push(NavItem {
+            group_id: "inventory",
+            page: Page::MonthEndClosings,
+            label: "月结管理",
+            icon: "∑",
         });
         groups.push(NavGroup {
             id: "inventory",
