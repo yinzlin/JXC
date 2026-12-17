@@ -31,6 +31,20 @@ pub struct StockFlowV2Dto {
     pub occurred_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// A still-open FIFO/specific costing layer. Quantities are the remaining
+/// balance after unreversed issues, not the original receipt quantity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostLayerDto {
+    pub id: Uuid,
+    pub warehouse_id: Uuid,
+    pub sku_id: Uuid,
+    pub batch_no: String,
+    pub quantity: String,
+    pub unit_cost: String,
+    pub amount: String,
+    pub sequence: i64,
+}
+
 /// Batch stock approaching or already past its expiry date, filtered by the
 /// caller's readable warehouses. `days_remaining` is negative when expired.
 #[derive(Debug, Clone, Serialize, Deserialize)]

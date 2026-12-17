@@ -7,7 +7,7 @@ use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
 use jxc_application::{AppError, StockLedgerQueryRepository};
 use jxc_contracts::{
-    ExpiredReleaseAuditDto, ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto,
+    CostLayerDto, ExpiredReleaseAuditDto, ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto,
     StockReconciliationReportDto,
 };
 use jxc_domain::*;
@@ -86,6 +86,59 @@ impl StockLedgerQueryRepository for PgStockQueryRepository {
             .map_err(InfraError::from)?;
         rows.iter()
             .map(map_flow)
+            .map(|result| result.map_err(AppError::from))
+            .collect()
+    }
+
+    async fn list_cost_layers(
+        &self,
+        tenant_id: TenantId,
+        warehouse_ids: Option<&BTreeSet<WarehouseId>>,
+        warehouse_id: WarehouseId,
+        sku_id: SkuId,
+        limit: i64,
+    ) -> Result<Vec<CostLayerDto>, AppError> {
+        let mut query = QueryBuilder::<Postgres>::new(
+            "SELECT id,warehouse_id,sku_id,batch_no,remaining_qty,unit_cost,remaining_amount,sequence \
+               FROM ( \
+                 SELECT l.id,l.warehouse_id,l.sku_id,l.batch_no,l.unit_cost,l.sequence, \
+                        l.qty - COALESCE(SUM(CASE WHEN f.direction='out' AND f.reversed=FALSE \
+                                             THEN f.qty ELSE 0 END),0) AS remaining_qty, \
+                        l.amount - COALESCE(SUM(CASE WHEN f.direction='out' AND f.reversed=FALSE \
+                                               THEN f.amount ELSE 0 END),0) AS remaining_amount \
+                   FROM cost_layers l \
+                   LEFT JOIN stock_cost_flows f \
+                     ON f.tenant_id=l.tenant_id AND f.cost_layer_id=l.id \
+                  WHERE l.tenant_id=",
+        );
+        query
+            .push_bind(tenant_id.as_uuid())
+            .push(" AND l.warehouse_id=")
+            .push_bind(warehouse_id.as_uuid())
+            .push(" AND l.sku_id=")
+            .push_bind(sku_id.as_uuid());
+        if let Some(ids) = warehouse_ids {
+            query.push(" AND l.warehouse_id IN (");
+            let mut separated = query.separated(", ");
+            for id in ids {
+                separated.push_bind(id.as_uuid());
+            }
+            separated.push_unseparated(")");
+        }
+        query
+            .push(" AND EXISTS (SELECT 1 FROM stock_cost_flows r \
+                                 WHERE r.tenant_id=l.tenant_id AND r.id=l.cost_flow_id \
+                                   AND r.reversed=FALSE) \
+                    GROUP BY l.id,l.warehouse_id,l.sku_id,l.batch_no,l.unit_cost,l.sequence,l.qty,l.amount ) t \
+                   WHERE remaining_qty > 0 ORDER BY sequence,id LIMIT ")
+            .push_bind(limit);
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(InfraError::from)?;
+        rows.iter()
+            .map(map_cost_layer)
             .map(|result| result.map_err(AppError::from))
             .collect()
     }
@@ -280,6 +333,19 @@ fn push_scope(query: &mut QueryBuilder<Postgres>, ids: Option<&BTreeSet<Warehous
 
 fn qty(row: &sqlx::postgres::PgRow, name: &str) -> Result<Qty4, InfraError> {
     Ok(Qty4::from_decimal(row.try_get(name)?)?)
+}
+
+fn map_cost_layer(row: &sqlx::postgres::PgRow) -> Result<CostLayerDto, InfraError> {
+    Ok(CostLayerDto {
+        id: row.try_get("id")?,
+        warehouse_id: row.try_get("warehouse_id")?,
+        sku_id: row.try_get("sku_id")?,
+        batch_no: row.try_get("batch_no")?,
+        quantity: qty(row, "remaining_qty")?.to_string(),
+        unit_cost: Price6::from_decimal(row.try_get("unit_cost")?)?.to_string(),
+        amount: Money4::from_decimal(row.try_get("remaining_amount")?)?.to_string(),
+        sequence: row.try_get("sequence")?,
+    })
 }
 fn money(row: &sqlx::postgres::PgRow, name: &str) -> Result<Money4, InfraError> {
     Ok(Money4::from_decimal(row.try_get(name)?)?)

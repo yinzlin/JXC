@@ -50,6 +50,29 @@ pub async fn list_stock_flows_v2(
         .await?)
 }
 
+pub async fn list_cost_layers_v2(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Query(query): Query<StockLedgerQuery>,
+) -> Result<Json<ApiResponse<Vec<CostLayerDto>>>, ApiErrorResponse> {
+    let warehouse_id = query
+        .warehouse_id
+        .as_deref()
+        .map(parse_uuid)
+        .transpose()?
+        .ok_or_else(|| {
+            ApiErrorResponse::from(jxc_application::AppError::validation("缺少仓库 ID"))
+        })?
+        .into();
+    let sku_id = parse_sku(query.sku_id)?.ok_or_else(|| {
+        ApiErrorResponse::from(jxc_application::AppError::validation("缺少 SKU ID"))
+    })?;
+    ok(state
+        .stock_query
+        .cost_layers(context.actor, warehouse_id, sku_id)
+        .await?)
+}
+
 pub async fn list_expired_release_audits(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,

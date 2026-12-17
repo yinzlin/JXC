@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use jxc_contracts::{
-    ExpiredReleaseAuditDto, ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto,
+    CostLayerDto, ExpiredReleaseAuditDto, ExpiringStockV2Dto, StockBalanceV2Dto, StockFlowV2Dto,
     StockReconciliationReportDto,
 };
 use jxc_domain::*;
@@ -27,6 +27,17 @@ pub trait StockLedgerQueryRepository: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StockFlowV2Dto>, AppError>;
+
+    /// Open costing layers for one warehouse/SKU, restricted to readable
+    /// warehouses. Layer balances exclude reversed issues.
+    async fn list_cost_layers(
+        &self,
+        tenant_id: TenantId,
+        warehouse_ids: Option<&BTreeSet<WarehouseId>>,
+        warehouse_id: WarehouseId,
+        sku_id: SkuId,
+        limit: i64,
+    ) -> Result<Vec<CostLayerDto>, AppError>;
 
     /// Batches expiring within `days` (including already-expired ones),
     /// restricted to the readable warehouse set at SQL level.
@@ -128,6 +139,21 @@ impl StockQueryService {
                 limit.clamp(1, 200),
                 offset.max(0),
             )
+            .await
+    }
+
+    pub async fn cost_layers(
+        &self,
+        actor: ActorContext,
+        warehouse_id: WarehouseId,
+        sku_id: SkuId,
+    ) -> Result<Vec<CostLayerDto>, AppError> {
+        let scope = self.scope(&actor).await?.unwrap_or_default();
+        if !scope.contains(&warehouse_id) {
+            return Err(AppError::Forbidden);
+        }
+        self.repository
+            .list_cost_layers(actor.tenant_id, Some(&scope), warehouse_id, sku_id, 200)
             .await
     }
 

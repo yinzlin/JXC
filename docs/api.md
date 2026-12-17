@@ -152,7 +152,7 @@
 - 单位组是单位定义模板，不会自动复制到商品；商品实际换算仍由商品单位接口维护。
 - 部门树禁止环，人员必须引用当前租户的有效部门；仓库负责人必须引用当前租户的有效人员。
 - 字典类型为 `region`、`settlement_method`、`movement_type`、`currency`、`price_level`；字典项创建后不能修改类型。
-- 系统参数值为任意 JSON，序列化后不超过 16 KiB。`inventory.costing_method` 接受 `moving_average`、`monthly_average`、`fifo`、`specific`。`moving_average`（默认）、`fifo` 与 `specific` 已接入双端库存记账：`fifo` 入库建立成本层，出库按层序号先进先出并可为一次出库生成多条成本流水，反审核撤销原成本流水后自动回层；`specific` 在 `LedgerEntry.cost_layer_id` 指定成本层后按该层原成本出库，缺层、耗尽、负库存或指定成本均拒绝过账（当前仅账本层支持，单据/Web 选择入口待接入）。`monthly_average` 的出库算法尚未接入，保存参数不等于已启用。`fifo`/`specific` 无对应成本层的历史库存出库会被拒绝，需先完成成本层初始化。
+- 系统参数值为任意 JSON，序列化后不超过 16 KiB。`inventory.costing_method` 接受 `moving_average`、`monthly_average`、`fifo`、`specific`。`moving_average`（默认）、`fifo` 与 `specific` 已接入双端库存记账：`fifo` 入库建立成本层，出库按层序号先进先出并可为一次出库生成多条成本流水，反审核撤销原成本流水后自动回层；`specific` 在 `LedgerEntry.cost_layer_id` 指定成本层后按该层原成本出库，缺层、耗尽、负库存或指定成本均拒绝过账；单据执行请求可显式携带可选 `cost_layer_id`，Web 单据详情执行区提供成本层下拉（留空表示按仓库计价策略）。`GET /api/v2/cost-layers?warehouse_id=&sku_id=` 列出该仓该 SKU 未冲销的成本层余量（越权仓库返回 403）。`monthly_average` 的出库算法尚未接入，保存参数不等于已启用。`fifo`/`specific` 无对应成本层的历史库存出库会被拒绝，需先完成成本层初始化。
 - `inventory.check.freeze_mode` 支持 `strict|snapshot`，`inventory.check.gain_cost_method` 支持 `average|last_receipt|specified`；`stock.expiry.warning_days` 默认 30。
 - 所有引用在应用层或写事务内按 `tenant_id` 复查；跨租户 ID 视为不存在或校验失败。
 

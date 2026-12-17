@@ -817,6 +817,20 @@ impl ApiClient {
             .await
     }
 
+    pub async fn cost_layers(
+        &self,
+        warehouse_id: Uuid,
+        sku_id: Uuid,
+    ) -> Result<Vec<CostLayerDto>, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/v2/cost-layers?warehouse_id={warehouse_id}&sku_id={sku_id}"),
+            None,
+            true,
+        )
+        .await
+    }
+
     pub async fn movements_page(
         &self,
         limit: i64,

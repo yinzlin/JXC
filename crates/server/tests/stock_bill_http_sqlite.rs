@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use jxc_contracts::{ApiResponse, LoginRequest, LoginResponse, StockBalanceV2Dto, StockBillDto};
+use jxc_contracts::{
+    ApiResponse, CostLayerDto, LoginRequest, LoginResponse, StockBalanceV2Dto, StockBillDto,
+};
 use reqwest::{
     Method, StatusCode,
     blocking::{Client, Response},
@@ -3295,4 +3297,38 @@ fn cost_adjust_http_and_accounting_period_close_reopen_audit() {
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].status, "open");
     runtime.block_on(pool.close());
+}
+
+#[test]
+fn cost_layers_endpoint_is_authenticated_and_warehouse_scoped() {
+    let server = TestServer::start();
+    let anonymous = server.client();
+    let path = format!(
+        "/api/v2/cost-layers?warehouse_id={}&sku_id={}",
+        Uuid::now_v7(),
+        Uuid::now_v7()
+    );
+    assert_eq!(
+        server.get_response(&anonymous, &path).status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let client = server.client();
+    let _admin = server.login(&client, "admin");
+    let warehouse = create_warehouse(&server, &client, "COST-LAYER");
+    let sku = create_sku(&server, &client).1;
+    let layers: Vec<CostLayerDto> = decode(server.get_response(
+        &client,
+        &format!("/api/v2/cost-layers?warehouse_id={warehouse}&sku_id={sku}"),
+    ));
+    assert!(layers.is_empty());
+
+    let forbidden = server.get_response(
+        &client,
+        &format!(
+            "/api/v2/cost-layers?warehouse_id={}&sku_id={sku}",
+            Uuid::now_v7()
+        ),
+    );
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 }

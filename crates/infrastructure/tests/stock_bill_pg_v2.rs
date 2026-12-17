@@ -5,10 +5,12 @@ mod support;
 use chrono::Utc;
 use jxc_application::{
     ExecuteStockBill, ExecuteStockBillLine, LedgerDirection, LedgerEntry, Migrator,
-    StockBillRepository, StockLedger,
+    StockBillRepository, StockLedger, StockLedgerQueryRepository,
 };
 use jxc_domain::*;
-use jxc_infrastructure::{PgMigrator, PgStockBillRepository, PgStockLedger};
+use jxc_infrastructure::{
+    PgMigrator, PgStockBillRepository, PgStockLedger, PgStockQueryRepository,
+};
 use sqlx::PgPool;
 
 async fn fixture() -> (PgPool, TenantId, WarehouseId, SkuId) {
@@ -1163,4 +1165,101 @@ async fn pg_fifo_transfer_splits_layers_and_rebuilds_them_at_the_target() {
         .await
         .unwrap();
     assert_eq!(issued.cost_amount.raw(), 100_000);
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn pg_cost_layer_query_returns_open_balances_only() {
+    let (pool, tenant, warehouse, sku) = fixture().await;
+    sqlx::query(
+        "INSERT INTO system_settings (id,tenant_id,setting_key,value_json) \
+         VALUES ('66666666-6666-7666-8666-666666666666',$1,'inventory.costing_method',$2::jsonb) \
+         ON CONFLICT (tenant_id,setting_key) DO UPDATE SET value_json=excluded.value_json",
+    )
+    .bind(tenant.as_uuid())
+    .bind("\"specific\"")
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ledger = PgStockLedger::new(pool.clone());
+    for (line, cost) in [("pg-layer-query-in-1", "2"), ("pg-layer-query-in-2", "5")] {
+        ledger
+            .post(&LedgerEntry {
+                tenant_id: tenant,
+                warehouse_id: warehouse,
+                sku_id: sku,
+                batch_no: String::new(),
+                expire_date: None,
+                direction: LedgerDirection::In,
+                movement_type: "purchase_receipt".into(),
+                quantity: "10".parse().unwrap(),
+                unit_cost: cost.parse().unwrap(),
+                cost_override: None,
+                cost_layer_id: None,
+                allow_negative_stock: false,
+                expired_release: false,
+                released_reserved_quantity: Qty4::ZERO,
+                reference_type: "test_bill".into(),
+                reference_id: "layer-query".into(),
+                bill_id: None,
+                bill_detail_id: None,
+                source_line_key: line.into(),
+                request_key: format!("request-{line}"),
+                occurred_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+    let layer_ids: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM cost_layers ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    ledger
+        .post(&LedgerEntry {
+            tenant_id: tenant,
+            warehouse_id: warehouse,
+            sku_id: sku,
+            batch_no: String::new(),
+            expire_date: None,
+            direction: LedgerDirection::Out,
+            movement_type: "sales_shipment".into(),
+            quantity: "4".parse().unwrap(),
+            unit_cost: Price6::ZERO,
+            cost_override: None,
+            cost_layer_id: Some(layer_ids[1]),
+            allow_negative_stock: false,
+            expired_release: false,
+            released_reserved_quantity: Qty4::ZERO,
+            reference_type: "test_bill".into(),
+            reference_id: "layer-query".into(),
+            bill_id: None,
+            bill_detail_id: None,
+            source_line_key: "pg-layer-query-out".into(),
+            request_key: "request-pg-layer-query-out".into(),
+            occurred_at: Utc::now(),
+        })
+        .await
+        .unwrap();
+
+    let query = PgStockQueryRepository::new(pool.clone());
+    let layers = query
+        .list_cost_layers(tenant, None, warehouse, sku, 50)
+        .await
+        .unwrap();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].id, layer_ids[0]);
+    assert_eq!(layers[0].quantity, Qty4::from_raw(100_000).to_string());
+    assert_eq!(layers[0].unit_cost, Price6::from_raw(2_000_000).to_string());
+    assert_eq!(layers[1].id, layer_ids[1]);
+    assert_eq!(layers[1].quantity, Qty4::from_raw(60_000).to_string());
+    assert_eq!(layers[1].unit_cost, Price6::from_raw(5_000_000).to_string());
+    assert_eq!(layers[1].amount, Money4::from_raw(300_000).to_string());
+
+    let other = query
+        .list_cost_layers(tenant, None, WarehouseId::new(), sku, 50)
+        .await
+        .unwrap();
+    assert!(other.is_empty());
 }

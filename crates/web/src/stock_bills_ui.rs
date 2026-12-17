@@ -715,6 +715,8 @@ fn StockBillDetail(
     let mut employees = use_signal(Vec::<EmployeeDto>::new);
     let mut count_policy = use_signal(|| None::<CountPolicyDto>);
     let mut quantities = use_signal(HashMap::<Uuid, String>::new);
+    let mut layer_options = use_signal(HashMap::<Uuid, Vec<CostLayerDto>>::new);
+    let mut selected_layers = use_signal(HashMap::<Uuid, Option<Uuid>>::new);
     let mut revision = use_signal(|| 0_u64);
     let mut error = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
@@ -726,6 +728,7 @@ fn StockBillDetail(
             match api.stock_bill(id).await {
                 Ok(value) => {
                     let mut map = HashMap::new();
+                    let mut seen_skus = Vec::new();
                     for line in &value.details {
                         let planned = line.quantity.parse::<Decimal>().unwrap_or(Decimal::ZERO);
                         let executed = line
@@ -740,7 +743,24 @@ fn StockBillDetail(
                             (planned - executed).max(Decimal::ZERO).to_string()
                         };
                         map.insert(line.id, default);
+                        if !seen_skus.contains(&line.sku_id) {
+                            seen_skus.push(line.sku_id);
+                        }
                     }
+                    let layer_warehouse = value
+                        .transit_warehouse_id
+                        .filter(|_| value.is_in_transit())
+                        .or(value.warehouse_id);
+                    let mut options = HashMap::new();
+                    if let Some(warehouse_id) = layer_warehouse {
+                        for sku_id in seen_skus {
+                            if let Ok(layers) = api.cost_layers(warehouse_id, sku_id).await {
+                                options.insert(sku_id, layers);
+                            }
+                        }
+                    }
+                    layer_options.set(options);
+                    selected_layers.set(HashMap::new());
                     quantities.set(map);
                     bill.set(Some(value));
                 }
@@ -789,7 +809,7 @@ fn StockBillDetail(
                 Some(ExecuteStockBillLineRequest {
                     detail_id: *detail_id,
                     quantity: quantity.to_string(),
-                    cost_layer_id: None,
+                    cost_layer_id: selected_layers().get(detail_id).copied().flatten(),
                 })
             })
             .collect();
@@ -915,7 +935,7 @@ fn StockBillDetail(
                     div { class: "table-wrap",
                         h4 { if value.bill_type == "check" { "录入实盘数量" } else { "本次执行数量" } }
                         table {
-                            thead { tr { th { "行" } th { "SKU" } th { "剩余 / 账面" } th { if value.bill_type == "check" { "实盘数量" } else { "本次数量" } } if value.bill_type == "check" { th { "即时差异" } } } }
+                            thead { tr { th { "行" } th { "SKU" } th { "剩余 / 账面" } th { if value.bill_type == "check" { "实盘数量" } else { "本次数量" } } if value.bill_type != "check" { th { "成本层" } } if value.bill_type == "check" { th { "即时差异" } } } }
                             tbody {
                                 for line in value.details.clone() {
                                     tr { key: "exec-{line.id}",
@@ -937,6 +957,29 @@ fn StockBillDetail(
                                                         quantities.write().insert(line_id, event.value());
                                                     }
                                                 },
+                                            }
+                                        }
+                                        if value.bill_type != "check" {
+                                            td {
+                                                if let Some(layers) = layer_options().get(&line.sku_id).filter(|layers| !layers.is_empty()) {
+                                                    select {
+                                                        value: "{selected_layers().get(&line.id).copied().flatten().map(|id| id.to_string()).unwrap_or_default()}",
+                                                        onchange: {
+                                                            let line_id = line.id;
+                                                            move |event| {
+                                                                let raw = event.value();
+                                                                let chosen = if raw.is_empty() { None } else { raw.parse::<Uuid>().ok() };
+                                                                selected_layers.write().insert(line_id, chosen);
+                                                            }
+                                                        },
+                                                        option { value: "", "按仓库策略" }
+                                                        for layer in layers {
+                                                            option { value: "{layer.id}", "{layer_label(layer)}" }
+                                                        }
+                                                    }
+                                                } else {
+                                                    "—"
+                                                }
                                             }
                                         }
                                         if value.bill_type == "check" {
@@ -1039,8 +1082,14 @@ fn StockBillDetail(
                                     .filter_map(|(detail_id, quantity)| {
                                         let value = quantity.trim();
                                         if value.is_empty() { return None; }
+                                        let cost_layer_id = selected_layers()
+                                            .get(&detail_id)
+                                            .copied()
+                                            .flatten()
+                                            .map(|id| id.to_string());
                                         value.parse::<Decimal>().ok().map(|parsed| json!({
                                             "detail_id": detail_id, "quantity": parsed.to_string(),
+                                            "cost_layer_id": cost_layer_id,
                                         }))
                                     })
                                     .collect();
@@ -1093,6 +1142,18 @@ fn StockBillDetail(
             }
         } else if error().is_none() { div { class: "panel loading", "正在加载…" } }
     }
+}
+
+fn layer_label(layer: &CostLayerDto) -> String {
+    let batch = if layer.batch_no.is_empty() {
+        "无批次"
+    } else {
+        &layer.batch_no
+    };
+    format!(
+        "第 {} 层 · {} · 余 {} @ {}",
+        layer.sequence, batch, layer.quantity, layer.unit_cost
+    )
 }
 
 fn warehouse_name(warehouses: &[WarehouseDto], id: Option<Uuid>) -> String {
