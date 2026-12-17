@@ -2,9 +2,13 @@
 
 mod support;
 
-use jxc_application::{ExecuteStockBill, ExecuteStockBillLine, Migrator, StockBillRepository};
+use chrono::Utc;
+use jxc_application::{
+    ExecuteStockBill, ExecuteStockBillLine, LedgerDirection, LedgerEntry, Migrator,
+    StockBillRepository, StockLedger,
+};
 use jxc_domain::*;
-use jxc_infrastructure::{PgMigrator, PgStockBillRepository};
+use jxc_infrastructure::{PgMigrator, PgStockBillRepository, PgStockLedger};
 use sqlx::PgPool;
 
 async fn fixture() -> (PgPool, TenantId, WarehouseId, SkuId) {
@@ -191,6 +195,7 @@ async fn pg_purchase_bill_partial_execution_and_cost_snapshot() {
                 lines: vec![ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(40_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "pg-execute-1".into(),
                 release_expired: false,
@@ -208,6 +213,7 @@ async fn pg_purchase_bill_partial_execution_and_cost_snapshot() {
                 lines: vec![ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(60_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "pg-execute-2".into(),
                 release_expired: false,
@@ -227,6 +233,7 @@ async fn pg_purchase_bill_partial_execution_and_cost_snapshot() {
                 lines: vec![ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(60_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "pg-execute-2".into(),
                 release_expired: false,
@@ -308,6 +315,7 @@ async fn pg_concurrent_create_status_and_execute_are_idempotent() {
         lines: vec![ExecuteStockBillLine {
             detail_id: approved.details[0].id,
             quantity: Qty4::from_raw(40_000),
+            cost_layer_id: None,
         }],
         idempotency_key: "pg-concurrent-execute-0001".into(),
         release_expired: false,
@@ -349,6 +357,7 @@ async fn pg_concurrent_create_status_and_execute_are_idempotent() {
             lines: vec![ExecuteStockBillLine {
                 detail_id,
                 quantity: remaining,
+                cost_layer_id: None,
             }],
             idempotency_key: format!("pg-concurrent-compete-000{index}"),
             release_expired: false,
@@ -450,6 +459,7 @@ async fn pg_in_transit_transfer_ships_receives_and_writes_off_shortage() {
                 lines: vec![ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(60_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "pg-transit-ship".into(),
                 release_expired: false,
@@ -467,6 +477,7 @@ async fn pg_in_transit_transfer_ships_receives_and_writes_off_shortage() {
                 lines: vec![ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(50_000),
+                    cost_layer_id: None,
                 }],
                 shortage: true,
                 idempotency_key: "pg-transit-receive".into(),
@@ -485,6 +496,7 @@ async fn pg_in_transit_transfer_ships_receives_and_writes_off_shortage() {
                 lines: vec![ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(50_000),
+                    cost_layer_id: None,
                 }],
                 shortage: true,
                 idempotency_key: "pg-transit-receive".into(),
@@ -633,6 +645,7 @@ async fn pg_count_freeze_void_and_expired_release_follow_the_same_boundaries() {
                 lines: vec![ExecuteStockBillLine {
                     detail_id: sale_detail,
                     quantity: Qty4::from_raw(10_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "pg-freeze-sale-blocked".into(),
                 release_expired: true,
@@ -665,6 +678,7 @@ async fn pg_count_freeze_void_and_expired_release_follow_the_same_boundaries() {
                 lines: vec![ExecuteStockBillLine {
                     detail_id: sale_detail,
                     quantity: Qty4::from_raw(10_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "pg-freeze-sale-expired".into(),
                 release_expired: false,
@@ -681,6 +695,7 @@ async fn pg_count_freeze_void_and_expired_release_follow_the_same_boundaries() {
                 lines: vec![ExecuteStockBillLine {
                     detail_id: sale_detail,
                     quantity: Qty4::from_raw(10_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "pg-freeze-sale-released".into(),
                 release_expired: true,
@@ -859,6 +874,7 @@ async fn pg_snapshot_recount_and_specified_gain_cost_work_with_zero_snapshot() {
                 lines: vec![ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(80_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "pg-recount-count-execute".into(),
                 release_expired: false,
@@ -868,4 +884,116 @@ async fn pg_snapshot_recount_and_specified_gain_cost_work_with_zero_snapshot() {
         .unwrap();
     assert_eq!(closed.status, StockBillStatus::Closed);
     assert_eq!(closed.details[0].cost_amount.unwrap().to_string(), "4.2500");
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn pg_sale_bill_executes_from_the_explicitly_selected_cost_layer() {
+    let (pool, tenant, warehouse, sku) = fixture().await;
+    sqlx::query(
+        "INSERT INTO system_settings (id,tenant_id,setting_key,value_json) \
+         VALUES ('44444444-4444-7444-8444-444444444444',$1,'inventory.costing_method',$2::jsonb) \
+         ON CONFLICT (tenant_id,setting_key) DO UPDATE SET value_json=excluded.value_json",
+    )
+    .bind(tenant.as_uuid())
+    .bind("\"specific\"")
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ledger = PgStockLedger::new(pool.clone());
+    for (line, cost) in [("pg-spec-bill-in-1", "2"), ("pg-spec-bill-in-2", "5")] {
+        ledger
+            .post(&LedgerEntry {
+                tenant_id: tenant,
+                warehouse_id: warehouse,
+                sku_id: sku,
+                batch_no: String::new(),
+                expire_date: None,
+                direction: LedgerDirection::In,
+                movement_type: "purchase_receipt".into(),
+                quantity: "10".parse().unwrap(),
+                unit_cost: cost.parse().unwrap(),
+                cost_override: None,
+                cost_layer_id: None,
+                allow_negative_stock: false,
+                expired_release: false,
+                released_reserved_quantity: Qty4::ZERO,
+                reference_type: "test_bill".into(),
+                reference_id: "layer-seed".into(),
+                bill_id: None,
+                bill_detail_id: None,
+                source_line_key: line.into(),
+                request_key: format!("request-{line}"),
+                occurred_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+    let layer_ids: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM cost_layers ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(layer_ids.len(), 2);
+
+    let repository = PgStockBillRepository::new(pool.clone());
+    let mut sale = bill_of_type(
+        tenant,
+        warehouse,
+        sku,
+        "SO-SPEC-PG-001",
+        StockBillType::SaleOut,
+        None,
+    );
+    let detail_id = sale.details[0].id;
+    repository.create(&sale, "pg-so-spec-create").await.unwrap();
+    sale.transition(StockBillStatus::Submitted).unwrap();
+    let submitted = repository
+        .save_status(&sale, "pg-so-spec-submit")
+        .await
+        .unwrap();
+    sale.version = submitted.version;
+    sale.transition(StockBillStatus::Approved).unwrap();
+    let approved = repository
+        .save_status(&sale, "pg-so-spec-approve")
+        .await
+        .unwrap();
+    sale.version = approved.version;
+
+    let executed = repository
+        .execute(
+            tenant,
+            ExecuteStockBill {
+                bill_id: sale.id,
+                lines: vec![ExecuteStockBillLine {
+                    detail_id,
+                    quantity: Qty4::from_raw(40_000),
+                    cost_layer_id: Some(CostLayerId::from(layer_ids[1])),
+                }],
+                idempotency_key: "pg-so-spec-execute".into(),
+                release_expired: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(executed.details[0].cost_amount.unwrap().raw(), 200_000);
+
+    let out_layer: uuid::Uuid = sqlx::query_scalar(
+        "SELECT cost_layer_id FROM stock_cost_flows \
+         WHERE direction='out' AND method='specific'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(out_layer, layer_ids[1]);
+    let cheap_layer_consumptions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_cost_flows \
+         WHERE direction='out' AND cost_layer_id=$1",
+    )
+    .bind(layer_ids[0])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cheap_layer_consumptions, 0);
 }

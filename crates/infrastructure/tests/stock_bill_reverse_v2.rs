@@ -560,6 +560,7 @@ mod sqlite_tests {
                 lines: vec![ExecuteStockBillLine {
                     detail_id: receipt.details[0].id,
                     quantity: Qty4::from_raw(40_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "rev-partial-exec-first".into(),
                 release_expired: false,

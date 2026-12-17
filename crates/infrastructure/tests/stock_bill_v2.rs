@@ -1,8 +1,12 @@
 #![cfg(feature = "sqlite")]
 
-use jxc_application::{ExecuteStockBill, ExecuteStockBillLine, Migrator, StockBillRepository};
+use chrono::Utc;
+use jxc_application::{
+    ExecuteStockBill, ExecuteStockBillLine, LedgerDirection, LedgerEntry, Migrator,
+    StockBillRepository, StockLedger,
+};
 use jxc_domain::*;
-use jxc_infrastructure::{SqliteMigrator, SqliteStockBillRepository};
+use jxc_infrastructure::{SqliteMigrator, SqliteStockBillRepository, SqliteStockLedger};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 async fn fixture() -> (sqlx::SqlitePool, TenantId, WarehouseId, SkuId) {
@@ -173,6 +177,7 @@ async fn purchase_bill_executes_partially_then_closes_with_cost_snapshot() {
                 lines: vec![jxc_application::ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(40_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "execute-1".into(),
                 release_expired: false,
@@ -192,6 +197,7 @@ async fn purchase_bill_executes_partially_then_closes_with_cost_snapshot() {
                 lines: vec![jxc_application::ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(60_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "execute-2".into(),
                 release_expired: false,
@@ -223,6 +229,7 @@ async fn purchase_bill_executes_partially_then_closes_with_cost_snapshot() {
                 lines: vec![jxc_application::ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(60_000),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "execute-2".into(),
                 release_expired: false,
@@ -246,6 +253,7 @@ async fn purchase_bill_executes_partially_then_closes_with_cost_snapshot() {
                 lines: vec![jxc_application::ExecuteStockBillLine {
                     detail_id,
                     quantity: Qty4::from_raw(1),
+                    cost_layer_id: None,
                 }],
                 idempotency_key: "execute-over".into(),
                 release_expired: false,
@@ -411,6 +419,7 @@ async fn sqlite_concurrent_create_status_and_execute_are_idempotent() {
         lines: vec![ExecuteStockBillLine {
             detail_id: saved.details[0].id,
             quantity: Qty4::from_raw(40_000),
+            cost_layer_id: None,
         }],
         idempotency_key: "concurrent-execute-0001".into(),
         release_expired: false,
@@ -459,6 +468,7 @@ async fn sqlite_concurrent_create_status_and_execute_are_idempotent() {
             lines: vec![ExecuteStockBillLine {
                 detail_id,
                 quantity: remaining,
+                cost_layer_id: None,
             }],
             idempotency_key: format!("concurrent-compete-000{index}"),
             release_expired: false,
@@ -482,4 +492,128 @@ async fn sqlite_concurrent_create_status_and_execute_are_idempotent() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+}
+
+#[tokio::test]
+async fn sale_bill_executes_from_the_explicitly_selected_cost_layer() {
+    let (pool, tenant, warehouse, sku) = fixture().await;
+    sqlx::query(
+        "INSERT INTO system_settings (id,tenant_id,setting_key,value_json) \
+         VALUES ('44444444-4444-7444-8444-444444444444',?1,'inventory.costing_method','\"specific\"')",
+    )
+    .bind(tenant.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ledger = SqliteStockLedger::new(pool.clone());
+    for (line, cost) in [("spec-bill-in-1", "2"), ("spec-bill-in-2", "5")] {
+        ledger
+            .post(&LedgerEntry {
+                tenant_id: tenant,
+                warehouse_id: warehouse,
+                sku_id: sku,
+                batch_no: String::new(),
+                expire_date: None,
+                direction: LedgerDirection::In,
+                movement_type: "purchase_receipt".into(),
+                quantity: "10".parse().unwrap(),
+                unit_cost: cost.parse().unwrap(),
+                cost_override: None,
+                cost_layer_id: None,
+                allow_negative_stock: false,
+                expired_release: false,
+                released_reserved_quantity: Qty4::ZERO,
+                reference_type: "test_bill".into(),
+                reference_id: "layer-seed".into(),
+                bill_id: None,
+                bill_detail_id: None,
+                source_line_key: line.into(),
+                request_key: format!("request-{line}"),
+                occurred_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+    }
+    let layer_ids: Vec<uuid::Uuid> =
+        sqlx::query_scalar::<_, String>("SELECT id FROM cost_layers ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|id| id.parse().unwrap())
+            .collect();
+    assert_eq!(layer_ids.len(), 2);
+
+    let detail = StockBillDetail::new(
+        tenant,
+        StockBillId::new(),
+        1,
+        sku,
+        None,
+        Qty4::from_raw(40_000),
+        Some(Price6::from_raw(9_000_000)),
+    )
+    .unwrap();
+    let repository = SqliteStockBillRepository::new(pool.clone());
+    let mut sale = StockBill::new(
+        tenant,
+        StockBillType::SaleOut,
+        "SO-SPEC-001",
+        Some(warehouse),
+        None,
+        vec![detail],
+    )
+    .unwrap();
+    let detail_id = sale.details[0].id;
+    repository.create(&sale, "so-spec-create").await.unwrap();
+    sale.transition(StockBillStatus::Submitted).unwrap();
+    let submitted = repository
+        .save_status(&sale, "so-spec-submit")
+        .await
+        .unwrap();
+    sale.version = submitted.version;
+    sale.transition(StockBillStatus::Approved).unwrap();
+    let approved = repository
+        .save_status(&sale, "so-spec-approve")
+        .await
+        .unwrap();
+    sale.version = approved.version;
+
+    let executed = repository
+        .execute(
+            tenant,
+            ExecuteStockBill {
+                bill_id: sale.id,
+                lines: vec![ExecuteStockBillLine {
+                    detail_id,
+                    quantity: Qty4::from_raw(40_000),
+                    cost_layer_id: Some(CostLayerId::from(layer_ids[1])),
+                }],
+                idempotency_key: "so-spec-execute".into(),
+                release_expired: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(executed.status, StockBillStatus::Closed);
+    assert_eq!(executed.details[0].cost_amount.unwrap().raw(), 200_000);
+
+    let out_layer: String = sqlx::query_scalar(
+        "SELECT cost_layer_id FROM stock_cost_flows \
+         WHERE direction='out' AND method='specific'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(out_layer, layer_ids[1].to_string());
+    let cheap_layer_consumptions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_cost_flows \
+         WHERE direction='out' AND cost_layer_id=?1",
+    )
+    .bind(layer_ids[0].to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cheap_layer_consumptions, 0);
 }

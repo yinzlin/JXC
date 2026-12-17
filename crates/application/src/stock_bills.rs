@@ -133,4 +133,6 @@ pub struct ExecuteStockBillLine {
     pub detail_id: jxc_domain::StockBillDetailId,
     /// Physical count for check bills; execution/receipt quantity otherwise.
     pub quantity: jxc_domain::Qty4,
+    /// Cost layer selected for a specific-costing issue.
+    pub cost_layer_id: Option<jxc_domain::CostLayerId>,
 }

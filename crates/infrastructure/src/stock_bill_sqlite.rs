@@ -288,34 +288,43 @@ impl StockBillRepository for SqliteStockBillRepository {
         }
 
         let is_cost_adjust_type = bill.bill_type == StockBillType::CostAdjust;
-        let requested: HashMap<StockBillDetailId, Qty4> = if command.lines.is_empty() {
-            bill.details
-                .iter()
-                .map(|line| {
-                    (
-                        line.id,
-                        if is_cost_adjust_type {
-                            // CostAdjust executes each line exactly once; the
-                            // nominal quantity is not used by the ledger.
-                            if line.executed_quantity.raw() == 0 {
-                                line.quantity
-                            } else {
-                                Qty4::ZERO
-                            }
-                        } else {
-                            line.remaining_quantity().unwrap_or(Qty4::ZERO)
-                        },
-                    )
-                })
-                .filter(|(_, qty)| qty.raw() > 0)
-                .collect()
-        } else {
-            command
-                .lines
-                .iter()
-                .map(|line| (line.detail_id, line.quantity))
-                .collect()
-        };
+        let requested: HashMap<StockBillDetailId, (Qty4, Option<Uuid>)> =
+            if command.lines.is_empty() {
+                bill.details
+                    .iter()
+                    .map(|line| {
+                        (
+                            line.id,
+                            (
+                                if is_cost_adjust_type {
+                                    // CostAdjust executes each line exactly once; the
+                                    // nominal quantity is not used by the ledger.
+                                    if line.executed_quantity.raw() == 0 {
+                                        line.quantity
+                                    } else {
+                                        Qty4::ZERO
+                                    }
+                                } else {
+                                    line.remaining_quantity().unwrap_or(Qty4::ZERO)
+                                },
+                                None,
+                            ),
+                        )
+                    })
+                    .filter(|(_, (qty, _))| qty.raw() > 0)
+                    .collect()
+            } else {
+                command
+                    .lines
+                    .iter()
+                    .map(|line| {
+                        (
+                            line.detail_id,
+                            (line.quantity, line.cost_layer_id.map(|id| id.as_uuid())),
+                        )
+                    })
+                    .collect()
+            };
         if requested.is_empty() {
             return Err(AppError::validation("没有可执行的剩余数量"));
         }
@@ -336,7 +345,7 @@ impl StockBillRepository for SqliteStockBillRepository {
 
         for line in &mut bill.details {
             let is_cost_adjust = bill.bill_type == StockBillType::CostAdjust;
-            let Some(&quantity) = requested.get(&line.id) else {
+            let Some(&(quantity, cost_layer_id)) = requested.get(&line.id) else {
                 continue;
             };
             if is_cost_adjust {
@@ -371,7 +380,7 @@ impl StockBillRepository for SqliteStockBillRepository {
                 quantity: if is_cost_adjust { Qty4::ZERO } else { quantity },
                 unit_cost: line.unit_price.unwrap_or(Price6::ZERO),
                 cost_override: None,
-                cost_layer_id: None,
+                cost_layer_id,
                 allow_negative_stock: false,
                 expired_release: command.release_expired,
                 released_reserved_quantity: Qty4::ZERO,
@@ -652,42 +661,54 @@ impl StockBillRepository for SqliteStockBillRepository {
                 "调拨单尚未发货，不能确认到货或核销在途差异",
             ));
         }
-        let requested: HashMap<StockBillDetailId, Qty4> = if command.lines.is_empty() {
-            in_transit_by_line
-                .iter()
-                .map(|(id, qty)| (*id, if command.shortage { Qty4::ZERO } else { *qty }))
-                .collect()
-        } else {
-            let mut scoped = HashMap::new();
-            for line in &command.lines {
-                let Some(&in_transit) = in_transit_by_line.get(&line.detail_id) else {
-                    return Err(AppError::validation("到货明细不属于当前单据"));
-                };
-                if scoped.insert(line.detail_id, line.quantity).is_some() {
-                    return Err(AppError::validation("同一到货明细不能重复出现"));
+        let requested: HashMap<StockBillDetailId, (Qty4, Option<Uuid>)> =
+            if command.lines.is_empty() {
+                in_transit_by_line
+                    .iter()
+                    .map(|(id, qty)| {
+                        (
+                            *id,
+                            (if command.shortage { Qty4::ZERO } else { *qty }, None),
+                        )
+                    })
+                    .collect()
+            } else {
+                let mut scoped = HashMap::new();
+                for line in &command.lines {
+                    let Some(&in_transit) = in_transit_by_line.get(&line.detail_id) else {
+                        return Err(AppError::validation("到货明细不属于当前单据"));
+                    };
+                    if scoped
+                        .insert(
+                            line.detail_id,
+                            (line.quantity, line.cost_layer_id.map(|id| id.as_uuid())),
+                        )
+                        .is_some()
+                    {
+                        return Err(AppError::validation("同一到货明细不能重复出现"));
+                    }
+                    if line.quantity.raw() < 0 || line.quantity > in_transit {
+                        return Err(AppError::validation(format!(
+                            "到货数量超过在途数量 {in_transit}"
+                        )));
+                    }
                 }
-                if line.quantity.raw() < 0 || line.quantity > in_transit {
-                    return Err(AppError::validation(format!(
-                        "到货数量超过在途数量 {in_transit}"
-                    )));
-                }
-            }
-            scoped
-        };
+                scoped
+            };
         if !in_transit_by_line.values().any(|qty| qty.raw() > 0) {
             return Err(AppError::validation("没有待确认的在途数量"));
         }
-        if !command.shortage && !requested.values().any(|qty| qty.raw() > 0) {
+        if !command.shortage && !requested.values().any(|(qty, _)| qty.raw() > 0) {
             return Err(AppError::validation("到货数量必须大于 0"));
         }
 
         for line in &mut bill.details {
-            let Some(&want) = requested.get(&line.id) else {
+            let Some(&(want, cost_layer_id)) = requested.get(&line.id) else {
                 continue;
             };
             let in_transit = in_transit_by_line[&line.id];
             if want.raw() > 0 {
-                let out_entry = special_entry(
+                let mut out_entry = special_entry(
                     tenant_id,
                     bill_id,
                     StockBillType::Transfer,
@@ -701,6 +722,7 @@ impl StockBillRepository for SqliteStockBillRepository {
                     "receive",
                     command.release_expired,
                 );
+                out_entry.cost_layer_id = cost_layer_id;
                 let posted = super::ledger_sqlite::post_in_transaction(&mut tx, &out_entry).await?;
                 let in_entry = special_entry(
                     tenant_id,
@@ -1100,16 +1122,21 @@ async fn execute_special(
             return Err(AppError::validation("责任人不属于当前租户"));
         }
     }
-    let requested: HashMap<StockBillDetailId, Qty4> = if command.lines.is_empty() {
+    let requested: HashMap<StockBillDetailId, (Qty4, Option<Uuid>)> = if command.lines.is_empty() {
         bill.details
             .iter()
-            .map(|line| (line.id, line.quantity))
+            .map(|line| (line.id, (line.quantity, None)))
             .collect()
     } else {
         command
             .lines
             .iter()
-            .map(|line| (line.detail_id, line.quantity))
+            .map(|line| {
+                (
+                    line.detail_id,
+                    (line.quantity, line.cost_layer_id.map(|id| id.as_uuid())),
+                )
+            })
             .collect()
     };
     if requested.is_empty() {
@@ -1134,7 +1161,7 @@ async fn execute_special(
     let mut executed_any = false;
 
     for line in &mut bill.details {
-        let Some(&input_qty) = requested.get(&line.id) else {
+        let Some(&(input_qty, cost_layer_id)) = requested.get(&line.id) else {
             continue;
         };
         if execution_exists(tx, bill.tenant_id, &command.idempotency_key, line.id).await? {
@@ -1221,7 +1248,7 @@ async fn execute_special(
             Price6::ZERO
         };
         if qty.raw() > 0 {
-            let out_entry = special_entry(
+            let mut out_entry = special_entry(
                 tenant_id,
                 bill_id,
                 bill_type,
@@ -1235,6 +1262,9 @@ async fn execute_special(
                 ship_stage,
                 command.release_expired,
             );
+            if direction == LedgerDirection::Out {
+                out_entry.cost_layer_id = cost_layer_id;
+            }
             let posted = super::ledger_sqlite::post_in_transaction(&mut *tx, &out_entry).await?;
             line.cost_amount = Some(
                 line.cost_amount

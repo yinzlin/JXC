@@ -314,6 +314,7 @@ impl StockBillService {
                     Ok(ExecuteStockBillLine {
                         detail_id: line.detail_id.into(),
                         quantity: line.quantity.parse::<Qty4>()?,
+                        cost_layer_id: line.cost_layer_id.map(CostLayerId::from),
                     })
                 })
                 .collect::<Result<Vec<_>, AppError>>()?,
@@ -431,6 +432,7 @@ impl StockBillService {
                     Ok(ExecuteStockBillLine {
                         detail_id: line.detail_id.into(),
                         quantity: line.quantity.parse::<Qty4>()?,
+                        cost_layer_id: line.cost_layer_id.map(CostLayerId::from),
                     })
                 })
                 .collect::<Result<Vec<_>, AppError>>()?,

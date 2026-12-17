@@ -789,6 +789,7 @@ fn StockBillDetail(
                 Some(ExecuteStockBillLineRequest {
                     detail_id: *detail_id,
                     quantity: quantity.to_string(),
+                    cost_layer_id: None,
                 })
             })
             .collect();

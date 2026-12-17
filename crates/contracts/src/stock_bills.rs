@@ -66,6 +66,9 @@ pub struct ReceiveTransitRequest {
 pub struct ExecuteStockBillLineRequest {
     pub detail_id: Uuid,
     pub quantity: String,
+    /// Explicit cost layer for specific costing; omitted for other methods.
+    #[serde(default)]
+    pub cost_layer_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
