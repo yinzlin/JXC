@@ -9,6 +9,15 @@ use jxc_domain::OpeningBalanceKind;
 pub struct OpeningStockLineRequest {
     pub warehouse_id: Uuid,
     pub product_id: Uuid,
+    /// 指定库存 SKU；省略时使用商品的绑定 SKU。
+    #[serde(default)]
+    pub sku_id: Option<Uuid>,
+    /// v2 批次号；省略表示无批次。
+    #[serde(default)]
+    pub batch_no: Option<String>,
+    /// v2 效期；省略表示无有效期。
+    #[serde(default)]
+    pub expire_date: Option<NaiveDate>,
     /// 商品基准单位数量。
     pub quantity: Decimal,
     /// 按商品基准单位填写的成本单价。
@@ -39,6 +48,9 @@ pub struct OpeningStockLineDto {
     pub id: Uuid,
     pub warehouse_id: Uuid,
     pub product_id: Uuid,
+    pub sku_id: Option<Uuid>,
+    pub batch_no: String,
+    pub expire_date: Option<NaiveDate>,
     pub quantity: Decimal,
     pub unit_cost: Decimal,
     pub total_cost: Decimal,
@@ -82,14 +94,20 @@ impl From<jxc_domain::OpeningInitialization> for OpeningInitializationDto {
             stock_lines: value
                 .stock_lines
                 .into_iter()
-                .map(|line| OpeningStockLineDto {
-                    id: line.id,
-                    warehouse_id: line.warehouse_id.as_uuid(),
-                    product_id: line.product_id.as_uuid(),
-                    total_cost: line.total_cost().unwrap_or_default(),
-                    quantity: line.quantity,
-                    unit_cost: line.unit_cost,
-                    note: line.note,
+                .map(|line| {
+                    let total_cost = line.total_cost().unwrap_or_default();
+                    OpeningStockLineDto {
+                        id: line.id,
+                        warehouse_id: line.warehouse_id.as_uuid(),
+                        product_id: line.product_id.as_uuid(),
+                        sku_id: line.sku_id.map(|id| id.as_uuid()),
+                        batch_no: line.batch_no,
+                        expire_date: line.expire_date,
+                        total_cost,
+                        quantity: line.quantity,
+                        unit_cost: line.unit_cost,
+                        note: line.note,
+                    }
                 })
                 .collect(),
             balance_lines: value

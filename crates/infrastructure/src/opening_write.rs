@@ -99,6 +99,14 @@ impl OpeningWritePort for PgOpeningWriter {
                         line.product_id
                     ))
                 })?;
+            if line
+                .sku_id
+                .is_some_and(|requested| requested.as_uuid() != *sku_id)
+            {
+                return Err(AppError::validation("期初行指定的 SKU 与商品绑定不一致"));
+            }
+            let batch_no = line.batch_no.as_str();
+            let expire_date = line.expire_date;
 
             let total_cost = line.total_cost()?;
             let qty_int = decimal_to_qty_int(line.quantity)?;
@@ -107,7 +115,7 @@ impl OpeningWritePort for PgOpeningWriter {
             let amount_4dp = decimal_to_qty_int(amount_dec)?;
 
             sqlx::query(
-                "INSERT INTO opening_stock_lines (id, tenant_id, initialization_id, warehouse_id, product_id, quantity, unit_cost, total_cost, sku_id, sku_qty, sku_unit_cost, note) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                "INSERT INTO opening_stock_lines (id, tenant_id, initialization_id, warehouse_id, product_id, quantity, unit_cost, total_cost, sku_id, sku_qty, sku_unit_cost, note, batch_no, expire_date) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
             )
             .bind(line.id)
             .bind(initialization.tenant_id.as_uuid())
@@ -121,26 +129,14 @@ impl OpeningWritePort for PgOpeningWriter {
             .bind(qty_int)
             .bind(cost_int)
             .bind(&line.note)
+            .bind(batch_no)
+            .bind(expire_date)
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;
 
-            // Legacy v1 ledger
-            let inserted_balance = sqlx::query(
-                "INSERT INTO stock_balances (tenant_id, warehouse_id, product_id, quantity, updated_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING tenant_id",
-            )
-            .bind(initialization.tenant_id.as_uuid())
-            .bind(line.warehouse_id.as_uuid())
-            .bind(line.product_id.as_uuid())
-            .bind(line.quantity)
-            .bind(initialization.created_at)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(InfraError::from)?;
-            if inserted_balance.is_none() {
-                return Err(AppError::conflict("库存余额已存在，不能执行上线期初初始化"));
-            }
-
+            // Legacy v1 stock_movements stay per line; stock_balances is
+            // aggregated below because v1 balances have no batch dimension.
             let unit = units
                 .get(&line.product_id)
                 .ok_or_else(|| AppError::validation("期初商品基准单位不存在"))?;
@@ -168,8 +164,8 @@ impl OpeningWritePort for PgOpeningWriter {
             .bind(initialization.tenant_id.as_uuid())
             .bind(line.warehouse_id.as_uuid())
             .bind(sku_id)
-            .bind("")
-            .bind(Option::<chrono::NaiveDate>::None)
+            .bind(batch_no)
+            .bind(expire_date)
             .bind(qty_int)
             .bind(cost_int)
             .bind(amount_4dp)
@@ -187,7 +183,7 @@ impl OpeningWritePort for PgOpeningWriter {
             .bind(initialization.tenant_id.as_uuid())
             .bind(line.warehouse_id.as_uuid())
             .bind(sku_id)
-            .bind("")
+            .bind(batch_no)
             .bind(qty_int)
             .bind(Option::<i64>::None)
             .bind(initialization.id.to_string())
@@ -206,7 +202,7 @@ impl OpeningWritePort for PgOpeningWriter {
             .bind(initialization.tenant_id.as_uuid())
             .bind(line.warehouse_id.as_uuid())
             .bind(sku_id)
-            .bind("")
+            .bind(batch_no)
             .bind(qty_int)
             .bind(cost_int)
             .bind(amount_4dp)
@@ -214,6 +210,30 @@ impl OpeningWritePort for PgOpeningWriter {
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;
+        }
+
+        // v1 balances cannot represent batches, so sum all batches of the same
+        // warehouse/product into one legacy balance row.
+        let mut legacy_balances: HashMap<(Uuid, Uuid), Decimal> = HashMap::new();
+        for line in &initialization.stock_lines {
+            let key = (line.warehouse_id.as_uuid(), line.product_id.as_uuid());
+            *legacy_balances.entry(key).or_insert(Decimal::ZERO) += line.quantity;
+        }
+        for ((warehouse_id, product_id), quantity) in legacy_balances {
+            let inserted_balance = sqlx::query(
+                "INSERT INTO stock_balances (tenant_id, warehouse_id, product_id, quantity, updated_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING tenant_id",
+            )
+            .bind(initialization.tenant_id.as_uuid())
+            .bind(warehouse_id)
+            .bind(product_id)
+            .bind(quantity)
+            .bind(initialization.created_at)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
+            if inserted_balance.is_none() {
+                return Err(AppError::conflict("库存余额已存在，不能执行上线期初初始化"));
+            }
         }
 
         for line in &initialization.balance_lines {

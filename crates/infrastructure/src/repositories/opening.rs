@@ -26,6 +26,9 @@ struct OpeningStockLineRow {
     id: Uuid,
     warehouse_id: Uuid,
     product_id: Uuid,
+    sku_id: Option<Uuid>,
+    batch_no: String,
+    expire_date: Option<NaiveDate>,
     quantity: Decimal,
     unit_cost: Decimal,
     note: Option<String>,
@@ -78,7 +81,7 @@ pub(crate) async fn load_latest(
     };
 
     let stock_lines = sqlx::query_as::<_, OpeningStockLineRow>(
-        "SELECT id, warehouse_id, product_id, quantity, unit_cost, note FROM opening_stock_lines WHERE tenant_id=$1 AND initialization_id=$2 ORDER BY id",
+        "SELECT id, warehouse_id, product_id, sku_id, batch_no, expire_date, quantity, unit_cost, note FROM opening_stock_lines WHERE tenant_id=$1 AND initialization_id=$2 ORDER BY id",
     )
     .bind(tenant_id.as_uuid())
     .bind(header.id)
@@ -89,6 +92,9 @@ pub(crate) async fn load_latest(
         id: row.id,
         warehouse_id: row.warehouse_id.into(),
         product_id: row.product_id.into(),
+        sku_id: row.sku_id.map(Into::into),
+        batch_no: row.batch_no,
+        expire_date: row.expire_date,
         quantity: row.quantity,
         unit_cost: row.unit_cost,
         note: row.note,

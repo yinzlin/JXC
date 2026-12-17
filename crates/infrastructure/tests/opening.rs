@@ -503,6 +503,140 @@ mod sqlite {
     }
 
     #[tokio::test]
+    async fn opening_initialization_persists_batch_and_expiry_dimensions() {
+        let fixture = fixture().await;
+        let writer = SqliteOpeningWriter::new(fixture.pool.clone());
+        let expire_a = chrono::NaiveDate::parse_from_str("2027-01-31", "%Y-%m-%d").unwrap();
+        let expire_b = chrono::NaiveDate::parse_from_str("2027-06-30", "%Y-%m-%d").unwrap();
+        let warehouse_b = Warehouse::new(
+            fixture.tenant_id,
+            "OPENING-WH-B".into(),
+            "期初仓库B".into(),
+            None,
+        )
+        .unwrap();
+        SqliteRepositories::new(fixture.pool.clone())
+            .warehouse_repository()
+            .create(&warehouse_b)
+            .await
+            .unwrap();
+        let request = OpeningInitialization::new(
+            fixture.tenant_id,
+            chrono::Utc::now().date_naive(),
+            fixture.user_id,
+            None,
+            vec![
+                OpeningStockLine::new_with_dimensions(
+                    fixture.warehouse.id,
+                    fixture.product.id,
+                    Some(fixture.sku_id),
+                    "BATCH-A".into(),
+                    Some(expire_a),
+                    Decimal::from(4),
+                    Decimal::new(200, 2),
+                    None,
+                )
+                .unwrap(),
+                OpeningStockLine::new_with_dimensions(
+                    fixture.warehouse.id,
+                    fixture.product.id,
+                    None,
+                    "BATCH-B".into(),
+                    Some(expire_b),
+                    Decimal::from(6),
+                    Decimal::new(250, 2),
+                    None,
+                )
+                .unwrap(),
+                OpeningStockLine::new_with_dimensions(
+                    warehouse_b.id,
+                    fixture.product.id,
+                    None,
+                    String::new(),
+                    None,
+                    Decimal::from(2),
+                    Decimal::ONE,
+                    None,
+                )
+                .unwrap(),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        writer
+            .initialize(&request, "opening-batch-expiry-check")
+            .await
+            .unwrap();
+
+        let tenant = fixture.tenant_id.to_string();
+        let warehouse = fixture.warehouse.id.to_string();
+        let sku = fixture.sku_id.to_string();
+        let rows: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT batch_no, expire_date, qty FROM stocks \
+             WHERE tenant_id=?1 AND warehouse_id=?2 AND sku_id=?3 ORDER BY batch_no",
+        )
+        .bind(&tenant)
+        .bind(&warehouse)
+        .bind(&sku)
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("BATCH-A".into(), Some("2027-01-31".into()), 40_000),
+                ("BATCH-B".into(), Some("2027-06-30".into()), 60_000),
+            ]
+        );
+
+        let flows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT batch_no, method FROM stock_cost_flows \
+             WHERE tenant_id=?1 AND sku_id=?2 ORDER BY batch_no",
+        )
+        .bind(&tenant)
+        .bind(&sku)
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            flows,
+            vec![
+                (String::new(), "moving_avg".into()),
+                ("BATCH-A".into(), "moving_avg".into()),
+                ("BATCH-B".into(), "moving_avg".into()),
+            ]
+        );
+
+        let cross_warehouse: (String, Option<String>, i64) = sqlx::query_as(
+            "SELECT batch_no, expire_date, qty FROM stocks \
+             WHERE tenant_id=?1 AND warehouse_id=?2 AND sku_id=?3",
+        )
+        .bind(&tenant)
+        .bind(warehouse_b.id.to_string())
+        .bind(&sku)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        assert_eq!(cross_warehouse, (String::new(), None, 20_000));
+
+        let saved = SqliteRepositories::new(fixture.pool.clone())
+            .opening_repository()
+            .latest(fixture.tenant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.stock_lines.len(), 3);
+        assert_eq!(saved.stock_lines[0].sku_id, Some(fixture.sku_id));
+        assert_eq!(saved.stock_lines[1].sku_id, Some(fixture.sku_id));
+        assert_eq!(saved.stock_lines[2].sku_id, Some(fixture.sku_id));
+        assert_eq!(saved.stock_lines[0].batch_no, "BATCH-A");
+        assert_eq!(saved.stock_lines[1].expire_date, Some(expire_b));
+        assert_eq!(saved.stock_lines[2].batch_no, "");
+        assert_eq!(saved.stock_lines[2].expire_date, None);
+        fixture.pool.close().await;
+    }
+
+    #[tokio::test]
     async fn opening_initialization_survives_concurrent_replays_with_same_aggregate() {
         // Two parallel calls with the same idempotency key must both succeed
         // and return the same OpeningInitialization aggregate — opening is
@@ -767,7 +901,11 @@ mod postgres {
         support::postgres_test_database_url("JXC_INFRA_TEST_DATABASE_URL")
     }
 
-    async fn bridge_product_to_sku_pg(pool: &PgPool, tenant_id: TenantId, product: &Product) {
+    async fn bridge_product_to_sku_pg(
+        pool: &PgPool,
+        tenant_id: TenantId,
+        product: &Product,
+    ) -> SkuId {
         let goods_id = Uuid::now_v7();
         let sku_id = Uuid::now_v7();
         let base_unit_id = product.base_unit_id.as_uuid();
@@ -821,6 +959,7 @@ mod postgres {
         .execute(pool)
         .await
         .unwrap();
+        SkuId::from_uuid(sku_id)
     }
 
     #[tokio::test]
@@ -893,7 +1032,7 @@ mod postgres {
             .await
             .unwrap();
 
-        bridge_product_to_sku_pg(&pool, tenant_id, &product).await;
+        let sku_id = bridge_product_to_sku_pg(&pool, tenant_id, &product).await;
 
         let request = OpeningInitialization::new(
             tenant_id,
@@ -975,6 +1114,37 @@ mod postgres {
                 "opening_initialization".into()
             )
         );
+
+        let stock: (Decimal, Decimal, Decimal, i32, String) = sqlx::query_as(
+            "SELECT qty, avg_cost, total_amount, version, batch_no FROM stocks \
+             WHERE tenant_id=$1 AND sku_id=$2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(sku_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stock.0, Decimal::from(100_000));
+        assert_eq!(stock.1, Decimal::from(2_500_000));
+        assert_eq!(stock.2, Decimal::from(250_000));
+        assert_eq!(stock.3, 0);
+        assert_eq!(stock.4, "");
+
+        let cost_flow: (Decimal, Decimal, Decimal, String, String) = sqlx::query_as(
+            "SELECT qty, unit_cost, amount, method, batch_no FROM stock_cost_flows \
+             WHERE tenant_id=$1 AND sku_id=$2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(sku_id.as_uuid())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(cost_flow.0, Decimal::from(100_000));
+        assert_eq!(cost_flow.1, Decimal::from(2_500_000));
+        assert_eq!(cost_flow.2, Decimal::from(250_000));
+        assert_eq!(cost_flow.3, "moving_avg");
+        assert_eq!(cost_flow.4, "");
+
         pool.close().await;
     }
 }

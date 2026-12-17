@@ -44,6 +44,96 @@ pub struct CostMovement {
     pub estimated: bool,
 }
 
+/// Valuation method selected by the `inventory.costing_method` system setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostingMethod {
+    #[default]
+    MovingAverage,
+    MonthlyAverage,
+    Fifo,
+    Specific,
+}
+
+impl CostingMethod {
+    pub const SETTING_KEY: &'static str = "inventory.costing_method";
+
+    pub fn parse_setting(value: &str) -> Option<Self> {
+        match value.trim() {
+            "moving_average" => Some(Self::MovingAverage),
+            "monthly_average" => Some(Self::MonthlyAverage),
+            "fifo" => Some(Self::Fifo),
+            "specific" => Some(Self::Specific),
+            _ => None,
+        }
+    }
+
+    pub fn parse_db(value: &str) -> Option<Self> {
+        match value.trim() {
+            "moving_avg" => Some(Self::MovingAverage),
+            "monthly_avg" => Some(Self::MonthlyAverage),
+            "fifo" => Some(Self::Fifo),
+            "specific" => Some(Self::Specific),
+            _ => None,
+        }
+    }
+
+    pub fn as_setting_str(self) -> &'static str {
+        match self {
+            Self::MovingAverage => "moving_average",
+            Self::MonthlyAverage => "monthly_average",
+            Self::Fifo => "fifo",
+            Self::Specific => "specific",
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::MovingAverage => "moving_avg",
+            Self::MonthlyAverage => "monthly_avg",
+            Self::Fifo => "fifo",
+            Self::Specific => "specific",
+        }
+    }
+}
+
+/// A permanent cost layer created by one receipt. `sequence` gives FIFO its
+/// stable ordering; persistence supplies it from an append-only flow sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostLayer {
+    pub id: uuid::Uuid,
+    pub quantity: Qty4,
+    pub unit_cost: Price6,
+    pub amount: Money4,
+    pub sequence: i64,
+}
+
+impl CostLayer {
+    pub fn new(quantity: Qty4, unit_cost: Price6, sequence: i64) -> Result<Self, DomainError> {
+        if quantity.raw() <= 0 {
+            return Err(DomainError::validation("成本层数量必须大于 0"));
+        }
+        unit_cost.require_non_negative()?;
+        let amount = Money4::from_qty_and_price(quantity, unit_cost)?;
+        Ok(Self {
+            id: uuid::Uuid::now_v7(),
+            quantity,
+            unit_cost,
+            amount,
+            sequence,
+        })
+    }
+}
+
+/// One layer consumed by an issue. Persistence writes one cost flow per entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerConsumption {
+    pub layer_id: uuid::Uuid,
+    pub quantity: Qty4,
+    pub unit_cost: Price6,
+    pub amount: Money4,
+}
+
 pub struct MovingAverageCosting;
 
 impl MovingAverageCosting {
@@ -266,6 +356,143 @@ impl MovingAverageCosting {
     }
 }
 
+pub struct FifoCosting;
+
+impl FifoCosting {
+    /// Rebuilds the mutable balance that the layer set represents.
+    pub fn balance(layers: &[CostLayer]) -> Result<CostBalance, DomainError> {
+        let quantity = Qty4::sum(layers.iter().map(|layer| layer.quantity))?;
+        let total_amount = Money4::sum(layers.iter().map(|layer| layer.amount))?;
+        let avg_cost = if quantity.raw() > 0 {
+            Price6::from_amount_and_qty(total_amount, quantity)?
+        } else {
+            Price6::ZERO
+        };
+        Ok(CostBalance::new(quantity, total_amount, avg_cost))
+    }
+
+    /// Opens a new cost layer. `sequence` must be strictly increasing so that
+    /// persistence can order layers without relying on wall-clock timestamps.
+    pub fn receive(
+        layers: &mut Vec<CostLayer>,
+        quantity: Qty4,
+        unit_cost: Price6,
+        sequence: i64,
+    ) -> Result<(CostLayer, CostBalance), DomainError> {
+        let layer = CostLayer::new(quantity, unit_cost, sequence)?;
+        if layers.iter().any(|existing| existing.sequence >= sequence) {
+            return Err(DomainError::validation("FIFO 成本层序号必须严格递增"));
+        }
+        layers.push(layer.clone());
+        Ok((layer, Self::balance(layers)?))
+    }
+
+    /// Consumes the oldest layers first. The last slice taken from a layer
+    /// carries its exact residual amount so four-decimal rounding never
+    /// leaves an orphan amount behind.
+    pub fn issue(
+        layers: &mut Vec<CostLayer>,
+        quantity: Qty4,
+    ) -> Result<(Vec<LayerConsumption>, CostBalance), DomainError> {
+        if quantity.raw() <= 0 {
+            return Err(DomainError::validation("出库数量必须大于 0"));
+        }
+        let available = Self::balance(layers)?;
+        // Reject before touching any layer so a failed issue cannot leave a
+        // partially consumed layer set behind for the caller to roll back.
+        if quantity > available.quantity {
+            return Err(DomainError::InsufficientStock {
+                available: available.quantity.to_string(),
+                requested: quantity.to_string(),
+            });
+        }
+        layers.sort_by_key(|layer| (layer.sequence, layer.id));
+        let mut remaining = quantity;
+        let mut consumptions = Vec::new();
+        for layer in layers.iter_mut() {
+            if remaining.raw() == 0 {
+                break;
+            }
+            let take = if layer.quantity < remaining {
+                layer.quantity
+            } else {
+                remaining
+            };
+            if take.raw() == 0 {
+                continue;
+            }
+            let mut amount = if take == layer.quantity {
+                layer.amount
+            } else {
+                Money4::from_qty_and_price(take, layer.unit_cost)?
+            };
+            layer.quantity = layer.quantity.checked_sub(take)?;
+            layer.amount = layer.amount.checked_sub(amount)?;
+            if layer.quantity.raw() == 0 && layer.amount.raw() != 0 {
+                amount = amount.checked_add(layer.amount)?;
+                layer.amount = Money4::ZERO;
+            }
+            consumptions.push(LayerConsumption {
+                layer_id: layer.id,
+                quantity: take,
+                unit_cost: layer.unit_cost,
+                amount,
+            });
+            remaining = remaining.checked_sub(take)?;
+        }
+        if remaining.raw() > 0 {
+            return Err(DomainError::InsufficientStock {
+                available: available.quantity.to_string(),
+                requested: quantity.to_string(),
+            });
+        }
+        layers.retain(|layer| layer.quantity.raw() > 0);
+        Ok((consumptions, Self::balance(layers)?))
+    }
+}
+
+pub struct SpecificCosting;
+
+impl SpecificCosting {
+    /// Issues from one explicitly identified layer. Missing or insufficient
+    /// layers are hard failures; specific costing never guesses a cost.
+    pub fn issue_at_layer(
+        layers: &mut Vec<CostLayer>,
+        layer_id: uuid::Uuid,
+        quantity: Qty4,
+    ) -> Result<(LayerConsumption, CostBalance), DomainError> {
+        if quantity.raw() <= 0 {
+            return Err(DomainError::validation("出库数量必须大于 0"));
+        }
+        let position = layers
+            .iter()
+            .position(|layer| layer.id == layer_id)
+            .ok_or_else(|| DomainError::validation("个别计价必须指定存在的成本层"))?;
+        let layer = &mut layers[position];
+        if layer.quantity < quantity {
+            return Err(DomainError::InsufficientStock {
+                available: layer.quantity.to_string(),
+                requested: quantity.to_string(),
+            });
+        }
+        let amount = if layer.quantity == quantity {
+            layer.amount
+        } else {
+            Money4::from_qty_and_price(quantity, layer.unit_cost)?
+        };
+        layer.quantity = layer.quantity.checked_sub(quantity)?;
+        layer.amount = layer.amount.checked_sub(amount)?;
+        let consumption = LayerConsumption {
+            layer_id,
+            quantity,
+            unit_cost: layer.unit_cost,
+            amount,
+        };
+        layers.retain(|layer| layer.quantity.raw() > 0);
+        Ok((consumption, FifoCosting::balance(layers)?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +570,156 @@ mod tests {
         let (balance, _) = MovingAverageCosting::receive(balance, qty("1"), price("2.5")).unwrap();
         assert_eq!(balance.total_amount.raw(), 25_000);
         assert_eq!(balance.avg_cost, price("2.5"));
+    }
+
+    #[test]
+    fn costing_method_bridges_setting_and_database_vocabulary() {
+        assert_eq!(CostingMethod::default(), CostingMethod::MovingAverage);
+        assert_eq!(
+            CostingMethod::parse_setting("moving_average"),
+            Some(CostingMethod::MovingAverage)
+        );
+        assert_eq!(
+            CostingMethod::parse_setting(" fifo "),
+            Some(CostingMethod::Fifo)
+        );
+        assert_eq!(CostingMethod::parse_setting("unknown"), None);
+        assert_eq!(
+            CostingMethod::parse_db("monthly_avg"),
+            Some(CostingMethod::MonthlyAverage)
+        );
+        assert_eq!(
+            CostingMethod::parse_db("specific"),
+            Some(CostingMethod::Specific)
+        );
+        assert_eq!(CostingMethod::parse_db("moving_average"), None);
+        for method in [
+            CostingMethod::MovingAverage,
+            CostingMethod::MonthlyAverage,
+            CostingMethod::Fifo,
+            CostingMethod::Specific,
+        ] {
+            assert_eq!(
+                CostingMethod::parse_setting(method.as_setting_str()),
+                Some(method)
+            );
+            assert_eq!(CostingMethod::parse_db(method.as_db_str()), Some(method));
+        }
+    }
+
+    #[test]
+    fn fifo_receipts_build_layered_balance() {
+        let mut layers = Vec::new();
+        let (first, balance) =
+            FifoCosting::receive(&mut layers, qty("10"), price("2.00"), 1).unwrap();
+        assert_eq!(first.sequence, 1);
+        assert_eq!(balance.quantity, qty("10"));
+        assert_eq!(balance.total_amount.raw(), 200_000);
+        assert_eq!(balance.avg_cost, price("2.00"));
+
+        let (second, balance) =
+            FifoCosting::receive(&mut layers, qty("10"), price("4.00"), 2).unwrap();
+        assert_eq!(second.sequence, 2);
+        assert_eq!(layers.len(), 2);
+        assert_eq!(balance.quantity, qty("20"));
+        assert_eq!(balance.total_amount.raw(), 600_000);
+        assert_eq!(balance.avg_cost, price("3.00"));
+    }
+
+    #[test]
+    fn fifo_issue_consumes_oldest_layers_first() {
+        let mut layers = Vec::new();
+        FifoCosting::receive(&mut layers, qty("10"), price("2.00"), 1).unwrap();
+        FifoCosting::receive(&mut layers, qty("10"), price("4.00"), 2).unwrap();
+        let oldest = layers[0].id;
+
+        let (consumptions, balance) = FifoCosting::issue(&mut layers, qty("15")).unwrap();
+        assert_eq!(consumptions.len(), 2);
+        assert_eq!(consumptions[0].layer_id, oldest);
+        assert_eq!(consumptions[0].quantity, qty("10"));
+        assert_eq!(consumptions[0].amount.raw(), 200_000);
+        assert_eq!(consumptions[1].quantity, qty("5"));
+        assert_eq!(consumptions[1].unit_cost, price("4.00"));
+        assert_eq!(consumptions[1].amount.raw(), 200_000);
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].quantity, qty("5"));
+        assert_eq!(balance.quantity, qty("5"));
+        assert_eq!(balance.total_amount.raw(), 200_000);
+        assert_eq!(balance.avg_cost, price("4.00"));
+    }
+
+    #[test]
+    fn fifo_last_slice_clears_exact_rounding_residue() {
+        // Two units at 0.000150 round to 0.0003, but each single unit rounds
+        // to 0.0002. The final slice must carry the stored residual (0.0001)
+        // instead of recomputing 0.0002 and orphaning four raw units.
+        let mut layers = Vec::new();
+        let (layer, _) = FifoCosting::receive(&mut layers, qty("2"), price("0.000150"), 1).unwrap();
+        assert_eq!(layer.amount.raw(), 3);
+
+        let (first, balance) = FifoCosting::issue(&mut layers, qty("1")).unwrap();
+        assert_eq!(first[0].amount.raw(), 2);
+        assert_eq!(balance.total_amount.raw(), 1);
+
+        let (last, balance) = FifoCosting::issue(&mut layers, qty("1")).unwrap();
+        assert_eq!(last[0].layer_id, layer.id);
+        assert_eq!(last[0].amount.raw(), 1);
+        assert_eq!(balance.quantity, Qty4::ZERO);
+        assert_eq!(balance.total_amount, Money4::ZERO);
+        assert!(layers.is_empty());
+    }
+
+    #[test]
+    fn fifo_issue_is_transactional_on_insufficient_stock() {
+        let mut layers = Vec::new();
+        FifoCosting::receive(&mut layers, qty("10"), price("2.00"), 1).unwrap();
+        FifoCosting::receive(&mut layers, qty("5"), price("4.00"), 2).unwrap();
+        let before = FifoCosting::balance(&layers).unwrap();
+
+        let error = FifoCosting::issue(&mut layers, qty("16")).unwrap_err();
+        assert!(matches!(error, DomainError::InsufficientStock { .. }));
+        assert_eq!(FifoCosting::balance(&layers).unwrap(), before);
+        assert_eq!(layers.len(), 2);
+    }
+
+    #[test]
+    fn fifo_rejects_non_increasing_layer_sequence() {
+        let mut layers = Vec::new();
+        FifoCosting::receive(&mut layers, qty("1"), price("1"), 5).unwrap();
+        assert!(FifoCosting::receive(&mut layers, qty("1"), price("1"), 5).is_err());
+        assert!(FifoCosting::receive(&mut layers, qty("1"), price("1"), 4).is_err());
+        assert_eq!(layers.len(), 1);
+    }
+
+    #[test]
+    fn specific_issue_uses_only_the_requested_layer() {
+        let mut layers = Vec::new();
+        let (older, _) = FifoCosting::receive(&mut layers, qty("10"), price("2.00"), 1).unwrap();
+        let (newer, _) = FifoCosting::receive(&mut layers, qty("10"), price("4.00"), 2).unwrap();
+
+        let (consumption, balance) =
+            SpecificCosting::issue_at_layer(&mut layers, newer.id, qty("4")).unwrap();
+        assert_eq!(consumption.layer_id, newer.id);
+        assert_eq!(consumption.unit_cost, price("4.00"));
+        assert_eq!(consumption.amount.raw(), 160_000);
+        assert_eq!(layers.len(), 2);
+        assert_eq!(layers[0].id, older.id);
+        assert_eq!(layers[0].quantity, qty("10"));
+        assert_eq!(layers[1].quantity, qty("6"));
+        assert_eq!(balance.quantity, qty("16"));
+        assert_eq!(balance.total_amount.raw(), 440_000);
+    }
+
+    #[test]
+    fn specific_issue_rejects_missing_or_insufficient_layer() {
+        let mut layers = Vec::new();
+        let (layer, _) = FifoCosting::receive(&mut layers, qty("2"), price("3.00"), 1).unwrap();
+        assert!(
+            SpecificCosting::issue_at_layer(&mut layers, uuid::Uuid::now_v7(), qty("1")).is_err()
+        );
+        let error = SpecificCosting::issue_at_layer(&mut layers, layer.id, qty("3")).unwrap_err();
+        assert!(matches!(error, DomainError::InsufficientStock { .. }));
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].quantity, qty("2"));
     }
 }

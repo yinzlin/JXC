@@ -80,7 +80,7 @@ impl OpeningWritePort for SqliteOpeningWriter {
 
         // Tracked for future audit cross-checking; intentionally unused right now.
         for line in &initialization.stock_lines {
-            let sku_id = product_to_sku
+            let bound_sku = product_to_sku
                 .get(&line.product_id.as_uuid())
                 .ok_or_else(|| {
                     AppError::validation(format!(
@@ -88,6 +88,15 @@ impl OpeningWritePort for SqliteOpeningWriter {
                         line.product_id
                     ))
                 })?;
+            if line
+                .sku_id
+                .is_some_and(|requested| requested.as_uuid() != *bound_sku)
+            {
+                return Err(AppError::validation("期初行指定的 SKU 与商品绑定不一致"));
+            }
+            let sku_id = bound_sku.to_string();
+            let batch_no = line.batch_no.as_str();
+            let expire_date = line.expire_date.map(|date| date.to_string());
 
             let total_cost = line.total_cost()?;
 
@@ -95,7 +104,7 @@ impl OpeningWritePort for SqliteOpeningWriter {
             let qty_int = decimal_to_qty_int(line.quantity)?;
             let cost_int = decimal_to_cost_int(line.unit_cost)?;
             sqlx::query(
-                "INSERT INTO opening_stock_lines (id, tenant_id, initialization_id, warehouse_id, product_id, quantity, unit_cost, total_cost, sku_id, sku_qty, sku_unit_cost, note) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                "INSERT INTO opening_stock_lines (id, tenant_id, initialization_id, warehouse_id, product_id, quantity, unit_cost, total_cost, sku_id, sku_qty, sku_unit_cost, note, batch_no, expire_date) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             )
             .bind(line.id.to_string())
             .bind(initialization.tenant_id.to_string())
@@ -105,30 +114,18 @@ impl OpeningWritePort for SqliteOpeningWriter {
             .bind(line.quantity.to_string())
             .bind(line.unit_cost.to_string())
             .bind(total_cost.to_string())
-            .bind(sku_id.to_string())
+            .bind(&sku_id)
             .bind(qty_int)
             .bind(cost_int)
             .bind(&line.note)
+            .bind(batch_no)
+            .bind(expire_date.as_deref())
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;
 
-            // Legacy v1 ledger (stock_balances + stock_movements)
-            let result = sqlx::query(
-                "INSERT INTO stock_balances (tenant_id, warehouse_id, product_id, quantity, updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
-            )
-            .bind(initialization.tenant_id.to_string())
-            .bind(line.warehouse_id.to_string())
-            .bind(line.product_id.to_string())
-            .bind(line.quantity.to_string())
-            .bind(timestamp(initialization.created_at))
-            .execute(&mut *tx)
-            .await
-            .map_err(InfraError::from)?;
-            if result.rows_affected() == 0 {
-                return Err(AppError::conflict("库存余额已存在，不能执行上线期初初始化"));
-            }
-
+            // Legacy v1 stock_movements stay per line; stock_balances is
+            // aggregated below because v1 balances have no batch dimension.
             let unit = units
                 .get(&line.product_id)
                 .ok_or_else(|| AppError::validation("期初商品基准单位不存在"))?;
@@ -161,9 +158,9 @@ impl OpeningWritePort for SqliteOpeningWriter {
             .bind(stock_id.to_string())
             .bind(initialization.tenant_id.to_string())
             .bind(line.warehouse_id.to_string())
-            .bind(sku_id.to_string())
-            .bind("")
-            .bind(None::<&str>)
+            .bind(&sku_id)
+            .bind(batch_no)
+            .bind(expire_date.as_deref())
             .bind(qty_int)
             .bind(cost_int)
             .bind(amount_4dp)
@@ -181,8 +178,8 @@ impl OpeningWritePort for SqliteOpeningWriter {
             .bind(flow_id.to_string())
             .bind(initialization.tenant_id.to_string())
             .bind(line.warehouse_id.to_string())
-            .bind(sku_id.to_string())
-            .bind("")
+            .bind(&sku_id)
+            .bind(batch_no)
             .bind(qty_int)
             .bind(None::<i64>)
             .bind(initialization.id.to_string())
@@ -201,8 +198,8 @@ impl OpeningWritePort for SqliteOpeningWriter {
             .bind(cost_flow_id.to_string())
             .bind(initialization.tenant_id.to_string())
             .bind(line.warehouse_id.to_string())
-            .bind(sku_id.to_string())
-            .bind("")
+            .bind(&sku_id)
+            .bind(batch_no)
             .bind(qty_int)
             .bind(cost_int)
             .bind(amount_4dp)
@@ -210,6 +207,30 @@ impl OpeningWritePort for SqliteOpeningWriter {
             .execute(&mut *tx)
             .await
             .map_err(InfraError::from)?;
+        }
+
+        // v1 balances cannot represent batches, so sum all batches of the same
+        // warehouse/product into one legacy balance row.
+        let mut legacy_balances: HashMap<(String, String), Decimal> = HashMap::new();
+        for line in &initialization.stock_lines {
+            let key = (line.warehouse_id.to_string(), line.product_id.to_string());
+            *legacy_balances.entry(key).or_insert(Decimal::ZERO) += line.quantity;
+        }
+        for ((warehouse_id, product_id), quantity) in legacy_balances {
+            let result = sqlx::query(
+                "INSERT INTO stock_balances (tenant_id, warehouse_id, product_id, quantity, updated_at) VALUES (?1,?2,?3,?4,?5) ON CONFLICT DO NOTHING",
+            )
+            .bind(initialization.tenant_id.to_string())
+            .bind(warehouse_id)
+            .bind(product_id)
+            .bind(quantity.to_string())
+            .bind(timestamp(initialization.created_at))
+            .execute(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
+            if result.rows_affected() == 0 {
+                return Err(AppError::conflict("库存余额已存在，不能执行上线期初初始化"));
+            }
         }
 
         for line in &initialization.balance_lines {

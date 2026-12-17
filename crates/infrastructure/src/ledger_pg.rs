@@ -8,8 +8,8 @@ use jxc_application::{
     AppError, LedgerDirection, LedgerEntry, LedgerResult, StockLedger, validate_entry,
 };
 use jxc_domain::{
-    BillDirection, CostBalance, DomainError, Money4, MovingAverageCosting, Price6, Qty4,
-    StockCostFlowId, StockFlowId, StockId,
+    BillDirection, CostBalance, CostLayer, CostMovement, CostingMethod, DomainError, FifoCosting,
+    Money4, MovingAverageCosting, Price6, Qty4, StockCostFlowId, StockFlowId, StockId, TenantId,
 };
 
 use crate::error::InfraError;
@@ -48,6 +48,110 @@ pub(crate) async fn post_reversal_in_transaction(
     original_cost_amount: Money4,
 ) -> Result<LedgerResult, AppError> {
     post_in_transaction_with_reversal(tx, entry, Some(original_cost_amount)).await
+}
+
+/// Method selection is read inside the posting transaction so it observes the
+/// same committed setting as the locked stock row. Unknown values fall back to
+/// the historical moving-average engine.
+async fn load_costing_method(
+    tx: &mut PgConnection,
+    tenant_id: TenantId,
+) -> Result<CostingMethod, AppError> {
+    let value: Option<String> = sqlx::query_scalar(
+        "SELECT s.value_json #>> '{}' FROM system_settings s \
+         WHERE s.tenant_id=$1 AND s.setting_key=$2",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(CostingMethod::SETTING_KEY)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    Ok(value
+        .as_deref()
+        .and_then(CostingMethod::parse_setting)
+        .unwrap_or_default())
+}
+
+/// A layer's remaining quantity is its receipt quantity minus unreversed
+/// outgoing cost flows referencing it. Reversing an issue marks those flows
+/// reversed, restoring every consumed layer without mutating layer rows.
+async fn load_cost_layers(
+    tx: &mut PgConnection,
+    entry: &LedgerEntry,
+) -> Result<Vec<CostLayer>, AppError> {
+    let rows: Vec<(uuid::Uuid, i64, Decimal, Decimal, Decimal)> = sqlx::query_as(
+        "SELECT id,sequence,remaining_qty,unit_cost,remaining_amount \
+           FROM ( \
+             SELECT l.id,l.sequence,l.unit_cost, \
+                    l.qty - COALESCE(SUM(CASE WHEN f.direction='out' AND f.reversed=FALSE \
+                                         THEN f.qty ELSE 0 END),0) AS remaining_qty, \
+                    l.amount - COALESCE(SUM(CASE WHEN f.direction='out' AND f.reversed=FALSE \
+                                           THEN f.amount ELSE 0 END),0) AS remaining_amount \
+               FROM cost_layers l \
+               LEFT JOIN stock_cost_flows f \
+                 ON f.tenant_id=l.tenant_id AND f.cost_layer_id=l.id \
+              WHERE l.tenant_id=$1 AND l.warehouse_id=$2 AND l.sku_id=$3 AND l.batch_no=$4 \
+                AND EXISTS (SELECT 1 FROM stock_cost_flows r \
+                             WHERE r.tenant_id=l.tenant_id AND r.id=l.cost_flow_id \
+                               AND r.reversed=FALSE) \
+              GROUP BY l.id,l.sequence,l.unit_cost,l.qty,l.amount \
+           ) t \
+          WHERE remaining_qty > 0 ORDER BY sequence,id",
+    )
+    .bind(entry.tenant_id.as_uuid())
+    .bind(entry.warehouse_id.as_uuid())
+    .bind(entry.sku_id.as_uuid())
+    .bind(&entry.batch_no)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    rows.into_iter()
+        .map(
+            |(id, sequence, remaining_qty, unit_cost, remaining_amount)| {
+                Ok(CostLayer {
+                    id,
+                    quantity: Qty4::from_decimal(remaining_qty)?,
+                    unit_cost: Price6::from_decimal(unit_cost)?,
+                    amount: Money4::from_decimal(remaining_amount)?,
+                    sequence,
+                })
+            },
+        )
+        .collect::<Result<Vec<_>, DomainError>>()
+        .map_err(AppError::from)
+}
+
+async fn next_layer_sequence(tx: &mut PgConnection, entry: &LedgerEntry) -> Result<i64, AppError> {
+    let next: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(sequence),0)+1 FROM cost_layers \
+         WHERE tenant_id=$1 AND warehouse_id=$2 AND sku_id=$3 AND batch_no=$4",
+    )
+    .bind(entry.tenant_id.as_uuid())
+    .bind(entry.warehouse_id.as_uuid())
+    .bind(entry.sku_id.as_uuid())
+    .bind(&entry.batch_no)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(InfraError::from)?;
+    Ok(next)
+}
+
+/// One cost-flow write produced by a posting. A layered issue produces one
+/// per consumed layer; all other paths produce exactly one.
+struct PostingMovement {
+    movement: CostMovement,
+    cost_layer_id: Option<uuid::Uuid>,
+    created_layer: Option<CostLayer>,
+}
+
+impl PostingMovement {
+    fn plain(movement: CostMovement) -> Self {
+        Self {
+            movement,
+            cost_layer_id: None,
+            created_layer: None,
+        }
+    }
 }
 
 async fn post_in_transaction_with_reversal(
@@ -142,18 +246,60 @@ async fn post_in_transaction_with_reversal(
         version: i64::from(stock.version),
     };
 
-    let (next, movement) = if let Some(original_amount) = reverse_cost_amount {
+    let method = load_costing_method(tx, entry.tenant_id).await?;
+    let layered = matches!(method, CostingMethod::Fifo | CostingMethod::Specific);
+
+    let (next, postings): (CostBalance, Vec<PostingMovement>) = if let Some(original_amount) =
+        reverse_cost_amount
+    {
+        // Reversals restore the exact historical amount on the aggregate
+        // balance; layers are restored by un-reversing original cost flows.
         let direction = match entry.direction {
             LedgerDirection::In => BillDirection::In,
             LedgerDirection::Out => BillDirection::Out,
             LedgerDirection::Adjust => BillDirection::Adjust,
         };
-        MovingAverageCosting::reverse_exact(balance, direction, entry.quantity, original_amount)
-            .map_err(AppError::from)?
+        let (next, movement) = MovingAverageCosting::reverse_exact(
+            balance,
+            direction,
+            entry.quantity,
+            original_amount,
+        )
+        .map_err(AppError::from)?;
+        (next, vec![PostingMovement::plain(movement)])
     } else {
         match entry.direction {
             LedgerDirection::In => {
-                MovingAverageCosting::receive(balance, entry.quantity, entry.unit_cost)
+                if layered {
+                    let sequence = next_layer_sequence(tx, entry).await?;
+                    let mut layers = load_cost_layers(tx, entry).await?;
+                    let (layer, next_balance) = FifoCosting::receive(
+                        &mut layers,
+                        entry.quantity,
+                        entry.unit_cost,
+                        sequence,
+                    )
+                    .map_err(AppError::from)?;
+                    let movement = CostMovement {
+                        quantity: layer.quantity,
+                        unit_cost: layer.unit_cost,
+                        amount: layer.amount,
+                        estimated: false,
+                    };
+                    (
+                        next_balance,
+                        vec![PostingMovement {
+                            movement,
+                            cost_layer_id: Some(layer.id),
+                            created_layer: Some(layer),
+                        }],
+                    )
+                } else {
+                    let (next, movement) =
+                        MovingAverageCosting::receive(balance, entry.quantity, entry.unit_cost)
+                            .map_err(AppError::from)?;
+                    (next, vec![PostingMovement::plain(movement)])
+                }
             }
             LedgerDirection::Out => {
                 // Expiry gate: expired batches are blocked unless explicitly
@@ -186,18 +332,54 @@ async fn post_in_transaction_with_reversal(
                         requested: entry.quantity.to_string(),
                     }));
                 }
-                if let Some(source_cost) = entry.cost_override {
-                    MovingAverageCosting::issue_at_source_cost(balance, entry.quantity, source_cost)
+                if layered {
+                    if entry.cost_override.is_some() || entry.allow_negative_stock {
+                        return Err(AppError::validation(
+                            "分层计价出库不支持负库存或指定成本，请按实际成本层出库",
+                        ));
+                    }
+                    let mut layers = load_cost_layers(tx, entry).await?;
+                    let (consumptions, next_balance) =
+                        FifoCosting::issue(&mut layers, entry.quantity).map_err(AppError::from)?;
+                    let postings = consumptions
+                        .into_iter()
+                        .map(|consumption| PostingMovement {
+                            movement: CostMovement {
+                                quantity: consumption.quantity,
+                                unit_cost: consumption.unit_cost,
+                                amount: consumption.amount,
+                                estimated: false,
+                            },
+                            cost_layer_id: Some(consumption.layer_id),
+                            created_layer: None,
+                        })
+                        .collect();
+                    (next_balance, postings)
+                } else if let Some(source_cost) = entry.cost_override {
+                    let (next, movement) = MovingAverageCosting::issue_at_source_cost(
+                        balance,
+                        entry.quantity,
+                        source_cost,
+                    )
+                    .map_err(AppError::from)?;
+                    (next, vec![PostingMovement::plain(movement)])
                 } else {
-                    MovingAverageCosting::issue(
+                    let (next, movement) = MovingAverageCosting::issue(
                         balance,
                         entry.quantity,
                         entry.allow_negative_stock,
                         Some(entry.unit_cost),
                     )
+                    .map_err(AppError::from)?;
+                    (next, vec![PostingMovement::plain(movement)])
                 }
             }
             LedgerDirection::Adjust => {
+                if layered {
+                    return Err(AppError::validation(
+                        "分层计价不支持直接成本调整，请通过出入库或月末结转处理成本差异",
+                    ));
+                }
                 // Cost adjustment: quantity stays the same, avg_cost / total_amount
                 // are replaced directly by the target values.
                 if quantity.raw() <= 0 {
@@ -208,16 +390,15 @@ async fn post_in_transaction_with_reversal(
                 let new_total = Money4::from_qty_and_price(quantity, new_cost)?;
                 let next_balance = CostBalance::new(quantity, new_total, new_cost);
                 let delta = new_total.checked_sub(balance.total_amount)?;
-                let mv = jxc_domain::costing::CostMovement {
+                let mv = CostMovement {
                     quantity: Qty4::ZERO,
                     unit_cost: new_cost,
                     amount: delta,
                     estimated: false,
                 };
-                Ok((next_balance, mv))
+                (next_balance, vec![PostingMovement::plain(mv)])
             }
         }
-        .map_err(AppError::from)?
     };
 
     let updated = sqlx::query(
@@ -243,6 +424,11 @@ async fn post_in_transaction_with_reversal(
         return Err(AppError::conflict("库存行已被其他事务修改，请重试"));
     }
 
+    let movement_qty =
+        Qty4::sum(postings.iter().map(|p| p.movement.quantity)).map_err(AppError::from)?;
+    let movement_amount =
+        Money4::sum(postings.iter().map(|p| p.movement.amount)).map_err(AppError::from)?;
+
     let flow_id = StockFlowId::new();
     sqlx::query(
         "INSERT INTO stock_flows \
@@ -258,7 +444,7 @@ async fn post_in_transaction_with_reversal(
     .bind(&entry.batch_no)
     .bind(entry.direction.as_str())
     .bind(&entry.movement_type)
-    .bind(movement.quantity.to_decimal())
+    .bind(movement_qty.to_decimal())
     .bind(next.quantity.to_decimal())
     .bind(&entry.reference_type)
     .bind(&entry.reference_id)
@@ -271,41 +457,82 @@ async fn post_in_transaction_with_reversal(
     .await
     .map_err(InfraError::from)?;
 
-    let cost_flow_id = StockCostFlowId::new();
-    sqlx::query(
-        "INSERT INTO stock_cost_flows \
-             (id,tenant_id,warehouse_id,sku_id,batch_no,direction,qty,unit_cost,amount,method, \
-              is_estimated,reversed,occurred_at,created_at,bill_id,bill_detail_id,stock_flow_id) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'moving_avg',$10,FALSE,$11,$11,$12,$13,$14)",
-    )
-    .bind(cost_flow_id.as_uuid())
-    .bind(entry.tenant_id.as_uuid())
-    .bind(entry.warehouse_id.as_uuid())
-    .bind(entry.sku_id.as_uuid())
-    .bind(&entry.batch_no)
-    .bind(entry.direction.as_str())
-    .bind(movement.quantity.to_decimal())
-    .bind(movement.unit_cost.to_decimal())
-    .bind(movement.amount.to_decimal())
-    .bind(movement.estimated)
-    .bind(entry.occurred_at)
-    .bind(entry.bill_id.map(|id| id.as_uuid()))
-    .bind(entry.bill_detail_id.map(|id| id.as_uuid()))
-    .bind(flow_id.as_uuid())
-    .execute(&mut *tx)
-    .await
-    .map_err(InfraError::from)?;
+    let mut first_cost_flow_id = None;
+    for posting in &postings {
+        let cost_flow_id = StockCostFlowId::new();
+        if first_cost_flow_id.is_none() {
+            first_cost_flow_id = Some(cost_flow_id);
+        }
+        sqlx::query(
+            "INSERT INTO stock_cost_flows \
+                 (id,tenant_id,warehouse_id,sku_id,batch_no,direction,qty,unit_cost,amount,method, \
+                  is_estimated,reversed,occurred_at,created_at,bill_id,bill_detail_id, \
+                  stock_flow_id,cost_layer_id) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,FALSE,$12,$12,$13,$14,$15,$16)",
+        )
+        .bind(cost_flow_id.as_uuid())
+        .bind(entry.tenant_id.as_uuid())
+        .bind(entry.warehouse_id.as_uuid())
+        .bind(entry.sku_id.as_uuid())
+        .bind(&entry.batch_no)
+        .bind(entry.direction.as_str())
+        .bind(posting.movement.quantity.to_decimal())
+        .bind(posting.movement.unit_cost.to_decimal())
+        .bind(posting.movement.amount.to_decimal())
+        .bind(method.as_db_str())
+        .bind(posting.movement.estimated)
+        .bind(entry.occurred_at)
+        .bind(entry.bill_id.map(|id| id.as_uuid()))
+        .bind(entry.bill_detail_id.map(|id| id.as_uuid()))
+        .bind(flow_id.as_uuid())
+        .bind(posting.cost_layer_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
+
+        if let Some(layer) = &posting.created_layer {
+            sqlx::query(
+                "INSERT INTO cost_layers \
+                     (id,tenant_id,warehouse_id,sku_id,batch_no,sequence,qty,unit_cost, \
+                      amount,cost_flow_id,created_at) \
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            )
+            .bind(layer.id)
+            .bind(entry.tenant_id.as_uuid())
+            .bind(entry.warehouse_id.as_uuid())
+            .bind(entry.sku_id.as_uuid())
+            .bind(&entry.batch_no)
+            .bind(layer.sequence)
+            .bind(layer.quantity.to_decimal())
+            .bind(layer.unit_cost.to_decimal())
+            .bind(layer.amount.to_decimal())
+            .bind(cost_flow_id.as_uuid())
+            .bind(entry.occurred_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(InfraError::from)?;
+        }
+    }
+
+    let cost_unit_price = if postings.len() > 1 && movement_qty.raw() > 0 {
+        Price6::from_amount_and_qty(movement_amount, movement_qty).map_err(AppError::from)?
+    } else {
+        postings
+            .first()
+            .map(|p| p.movement.unit_cost)
+            .unwrap_or(Price6::ZERO)
+    };
 
     Ok(LedgerResult {
         stock_id: stock.stock_id,
         quantity_after: next.quantity,
         amount_after: next.total_amount,
         avg_cost_after: next.avg_cost,
-        cost_amount: movement.amount,
-        cost_unit_price: movement.unit_cost,
+        cost_amount: movement_amount,
+        cost_unit_price,
         replayed: false,
         stock_flow_id: Some(flow_id),
-        stock_cost_flow_id: Some(cost_flow_id),
+        stock_cost_flow_id: first_cost_flow_id,
     })
 }
 

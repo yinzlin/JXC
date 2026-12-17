@@ -152,7 +152,7 @@
 - 单位组是单位定义模板，不会自动复制到商品；商品实际换算仍由商品单位接口维护。
 - 部门树禁止环，人员必须引用当前租户的有效部门；仓库负责人必须引用当前租户的有效人员。
 - 字典类型为 `region`、`settlement_method`、`movement_type`、`currency`、`price_level`；字典项创建后不能修改类型。
-- 系统参数值为任意 JSON，序列化后不超过 16 KiB。`inventory.costing_method` 接受 `moving_average`、`monthly_average`、`fifo`；当前实际落地的是移动加权平均，`monthly_average`/`fifo` 仍属于后续成本方法，不应把参数可保存解读为算法已实现。
+- 系统参数值为任意 JSON，序列化后不超过 16 KiB。`inventory.costing_method` 接受 `moving_average`、`monthly_average`、`fifo`、`specific`。`moving_average`（默认）与 `fifo` 已接入双端库存记账：`fifo` 入库建立成本层，出库按层序号先进先出并可为一次出库生成多条成本流水，反审核撤销原成本流水后自动回层；`monthly_average` 与 `specific` 的出库算法尚未接入单据/Web 入口，保存参数不等于已启用。`fifo` 无对应成本层的历史库存出库会被拒绝，需先完成成本层初始化。
 - `inventory.check.freeze_mode` 支持 `strict|snapshot`，`inventory.check.gain_cost_method` 支持 `average|last_receipt|specified`；`stock.expiry.warning_days` 默认 30。
 - 所有引用在应用层或写事务内按 `tenant_id` 复查；跨租户 ID 视为不存在或校验失败。
 
@@ -191,7 +191,7 @@
 
 ### 期初初始化
 
-`POST /api/opening-initialization` 的库存行使用商品基准单位数量和基准单位成本单价；应收、应付、预收、预付金额均填写正数，方向由 `kind` 表达。每个租户只允许一次上线期初初始化：已有期初记录、库存流水、库存余额、采购单或销售单时拒绝执行。成功后在同一个事务内写期初档案、库存余额、库存流水和财务期初余额行；财务期初行不等同于完整总账。
+`POST /api/opening-initialization` 的库存行使用商品基准单位数量和基准单位成本单价；可选 `sku_id`（省略时按商品绑定解析，指定时必须与绑定一致）、`batch_no`、`expire_date` 会写入 v2 批次账本，空批次表示无批次库存；应收、应付、预收、预付金额均填写正数，方向由 `kind` 表达。每个租户只允许一次上线期初初始化：已有期初记录、库存流水、库存余额、采购单或销售单时拒绝执行。成功后在同一个事务内写期初档案、库存余额、库存流水和财务期初余额行；财务期初行不等同于完整总账。
 
 ### 食品行业可选扩展
 

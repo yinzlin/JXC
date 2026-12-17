@@ -199,3 +199,88 @@ async fn pg_moving_average_ledger_replay_and_append_only_constraints() {
             .is_err()
     );
 }
+
+async fn set_costing_method(pool: &PgPool, tenant: TenantId, method: &str) {
+    sqlx::query(
+        "INSERT INTO system_settings (id,tenant_id,setting_key,value_json) \
+         VALUES ('22222222-2222-7222-8222-222222222222',$1,'inventory.costing_method',$2::jsonb) \
+         ON CONFLICT (tenant_id,setting_key) DO UPDATE SET value_json=excluded.value_json",
+    )
+    .bind(tenant.as_uuid())
+    .bind(format!("\"{method}\""))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires JXC_INFRA_TEST_DATABASE_URL and a disposable PostgreSQL database"]
+async fn pg_fifo_ledger_creates_layers_and_consumes_oldest_first() {
+    let (pool, tenant, warehouse, sku) = fixture().await;
+    set_costing_method(&pool, tenant, "fifo").await;
+    let ledger = PgStockLedger::new(pool.clone());
+
+    ledger
+        .post(&entry(
+            tenant,
+            warehouse,
+            sku,
+            LedgerDirection::In,
+            "10",
+            "2",
+            "fifo-in-1",
+        ))
+        .await
+        .unwrap();
+    let second = ledger
+        .post(&entry(
+            tenant,
+            warehouse,
+            sku,
+            LedgerDirection::In,
+            "10",
+            "4",
+            "fifo-in-2",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second.avg_cost_after, "3".parse().unwrap());
+
+    let layer_ids: Vec<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM cost_layers ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(layer_ids.len(), 2);
+    let methods: Vec<String> = sqlx::query_scalar("SELECT DISTINCT method FROM stock_cost_flows")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(methods, vec!["fifo".to_string()]);
+
+    let issued = ledger
+        .post(&entry(
+            tenant,
+            warehouse,
+            sku,
+            LedgerDirection::Out,
+            "15",
+            "0",
+            "fifo-out-1",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(issued.cost_amount.raw(), 400_000);
+    assert_eq!(issued.quantity_after.raw(), 50_000);
+    assert_eq!(issued.amount_after.raw(), 200_000);
+    assert_eq!(issued.avg_cost_after, "4".parse().unwrap());
+
+    let out_layers: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT cost_layer_id FROM stock_cost_flows \
+         WHERE direction='out' AND method='fifo' ORDER BY unit_cost",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(out_layers, layer_ids);
+}

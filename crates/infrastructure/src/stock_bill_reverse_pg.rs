@@ -117,18 +117,18 @@ pub(crate) async fn reverse_execute(
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
-        if let Some(cost_flow_id) = flow.cost_flow_id {
-            sqlx::query(
-                "UPDATE stock_cost_flows SET reversed=TRUE,reversal_of=$1 \
-                 WHERE id=$2 AND tenant_id=$3",
-            )
-            .bind(result.stock_cost_flow_id.map(|id| id.as_uuid()))
-            .bind(cost_flow_id)
-            .bind(tenant_id.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(InfraError::from)?;
-        }
+        // A FIFO issue writes one cost flow per consumed layer. Mark them all
+        // reversed so every consumed layer is restored, not just the first.
+        sqlx::query(
+            "UPDATE stock_cost_flows SET reversed=TRUE,reversal_of=$1 \
+             WHERE tenant_id=$2 AND stock_flow_id=$3 AND reversed=FALSE",
+        )
+        .bind(result.stock_cost_flow_id.map(|id| id.as_uuid()))
+        .bind(tenant_id.as_uuid())
+        .bind(flow.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
     }
 
     restore_details(tx, tenant_id, &bill, &reverse_key, &executed_details).await?;
@@ -231,17 +231,18 @@ async fn resolve_original_cost(
     if flow.cost_amount.is_some() {
         return Ok(());
     }
-    let direct: Option<(uuid::Uuid, rust_decimal::Decimal)> = sqlx::query_as(
-        "SELECT id,amount FROM stock_cost_flows \
+    // One quantity flow may have several cost flows under FIFO; the reversal
+    // must carry their combined amount and mark every one of them reversed.
+    let direct: Option<rust_decimal::Decimal> = sqlx::query_scalar(
+        "SELECT SUM(amount) FROM stock_cost_flows \
          WHERE tenant_id=$1 AND stock_flow_id=$2",
     )
     .bind(tenant_id.as_uuid())
     .bind(flow.id)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     .map_err(InfraError::from)?;
-    if let Some((id, amount)) = direct {
-        flow.cost_flow_id = Some(id);
+    if let Some(amount) = direct {
         flow.cost_amount = Some(amount);
         return Ok(());
     }
@@ -378,7 +379,11 @@ async fn lock_flow_stocks_pre_flows(
     let mut keys = std::collections::BTreeSet::new();
     if let Some(warehouse_id) = bill.warehouse_id {
         for line in &bill.details {
-            keys.insert((warehouse_id.as_uuid(), line.sku_id.as_uuid(), line.batch_no.clone()));
+            keys.insert((
+                warehouse_id.as_uuid(),
+                line.sku_id.as_uuid(),
+                line.batch_no.clone(),
+            ));
         }
     }
     for (warehouse_id, sku_id, batch_no) in keys {

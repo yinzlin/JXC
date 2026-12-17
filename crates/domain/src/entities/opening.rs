@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     DomainError, OpeningBalanceId, OpeningInitializationId, PartnerId, PartnerRole, ProductId,
-    TenantId, UserId, WarehouseId, validate_base_quantity,
+    SkuId, TenantId, UserId, WarehouseId, validate_base_quantity,
 };
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -55,6 +55,15 @@ pub struct OpeningStockLine {
     pub id: uuid::Uuid,
     pub warehouse_id: WarehouseId,
     pub product_id: ProductId,
+    /// 明确指定的库存 SKU；为空时由写端口按商品绑定解析。
+    #[serde(default)]
+    pub sku_id: Option<SkuId>,
+    /// v2 批次维度；空批次表示无批次库存。
+    #[serde(default)]
+    pub batch_no: String,
+    /// v2 效期维度。
+    #[serde(default)]
+    pub expire_date: Option<NaiveDate>,
     /// 数量统一使用商品基准单位，成本单价也按基准单位填写。
     pub quantity: Decimal,
     pub unit_cost: Decimal,
@@ -69,15 +78,45 @@ impl OpeningStockLine {
         unit_cost: Decimal,
         note: Option<String>,
     ) -> Result<Self, DomainError> {
+        Self::new_with_dimensions(
+            warehouse_id,
+            product_id,
+            None,
+            String::new(),
+            None,
+            quantity,
+            unit_cost,
+            note,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_dimensions(
+        warehouse_id: WarehouseId,
+        product_id: ProductId,
+        sku_id: Option<SkuId>,
+        batch_no: String,
+        expire_date: Option<NaiveDate>,
+        quantity: Decimal,
+        unit_cost: Decimal,
+        note: Option<String>,
+    ) -> Result<Self, DomainError> {
         if quantity <= Decimal::ZERO {
             return Err(DomainError::validation("期初库存数量必须大于 0"));
         }
         validate_base_quantity(quantity)?;
         validate_money(unit_cost, "期初单位成本")?;
+        let batch_no = batch_no.trim().to_string();
+        if batch_no.chars().count() > 64 {
+            return Err(DomainError::validation("期初批次号不能超过 64 个字符"));
+        }
         let line = Self {
             id: uuid::Uuid::now_v7(),
             warehouse_id,
             product_id,
+            sku_id,
+            batch_no,
+            expire_date,
             quantity,
             unit_cost,
             note: normalize_note(note)?,
@@ -101,6 +140,9 @@ impl OpeningStockLine {
         }
         validate_base_quantity(self.quantity)?;
         validate_money(self.unit_cost, "期初单位成本")?;
+        if self.batch_no.chars().count() > 64 {
+            return Err(DomainError::validation("期初批次号不能超过 64 个字符"));
+        }
         self.total_cost()?;
         Ok(())
     }
@@ -167,9 +209,9 @@ impl OpeningInitialization {
         let mut stock_keys = HashSet::new();
         for line in &stock_lines {
             line.validate()?;
-            if !stock_keys.insert((line.warehouse_id, line.product_id)) {
+            if !stock_keys.insert((line.warehouse_id, line.product_id, line.batch_no.clone())) {
                 return Err(DomainError::validation(
-                    "同一仓库和商品不能重复录入期初库存",
+                    "同一仓库、商品和批次不能重复录入期初库存",
                 ));
             }
         }
@@ -273,6 +315,51 @@ mod tests {
                 None,
                 Vec::new(),
                 vec![balance.clone(), balance],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn allows_distinct_batches_and_rejects_duplicate_batch_keys() {
+        let (tenant, user, warehouse, product, _) = ids();
+        let expire = Utc::now().date_naive() + chrono::Duration::days(30);
+        let stock_a = OpeningStockLine::new_with_dimensions(
+            warehouse,
+            product,
+            None,
+            "BATCH-A".into(),
+            Some(expire),
+            Decimal::from(2),
+            Decimal::ONE,
+            None,
+        )
+        .unwrap();
+        let mut stock_b = stock_a.clone();
+        stock_b.id = uuid::Uuid::now_v7();
+        stock_b.batch_no = "BATCH-B".into();
+        let mut stock_a_duplicate = stock_a.clone();
+        stock_a_duplicate.id = uuid::Uuid::now_v7();
+
+        assert!(
+            OpeningInitialization::new(
+                tenant,
+                Utc::now().date_naive(),
+                user,
+                None,
+                vec![stock_a, stock_b],
+                Vec::new(),
+            )
+            .is_ok()
+        );
+        assert!(
+            OpeningInitialization::new(
+                tenant,
+                Utc::now().date_naive(),
+                user,
+                None,
+                vec![stock_a_duplicate.clone(), stock_a_duplicate],
+                Vec::new(),
             )
             .is_err()
         );

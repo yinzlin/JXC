@@ -228,3 +228,159 @@ async fn moving_average_ledger_replay_and_insufficient_stock() {
             .is_err()
     );
 }
+
+async fn set_costing_method(pool: &sqlx::SqlitePool, tenant: TenantId, method: &str) {
+    sqlx::query(
+        "INSERT INTO system_settings (id,tenant_id,setting_key,value_json) \
+         VALUES ('22222222-2222-7222-8222-222222222222',?1,'inventory.costing_method',?2) \
+         ON CONFLICT (tenant_id,setting_key) DO UPDATE SET value_json=excluded.value_json",
+    )
+    .bind(tenant.to_string())
+    .bind(format!("\"{method}\""))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fifo_ledger_creates_layers_and_consumes_oldest_first() {
+    let (pool, tenant, warehouse, sku) = fixture().await;
+    set_costing_method(&pool, tenant, "fifo").await;
+    let ledger = SqliteStockLedger::new(pool.clone());
+
+    let first = ledger
+        .post(&entry(
+            tenant,
+            warehouse,
+            sku,
+            LedgerDirection::In,
+            "10",
+            "2",
+            "fifo-in-1",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.amount_after.raw(), 200_000);
+
+    let second = ledger
+        .post(&entry(
+            tenant,
+            warehouse,
+            sku,
+            LedgerDirection::In,
+            "10",
+            "4",
+            "fifo-in-2",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second.avg_cost_after, "3".parse().unwrap());
+
+    let layer_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM cost_layers ORDER BY sequence")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(layer_ids.len(), 2);
+    let methods: Vec<String> = sqlx::query_scalar("SELECT DISTINCT method FROM stock_cost_flows")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(methods, vec!["fifo".to_string()]);
+    let unlinked: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_cost_flows WHERE cost_layer_id IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unlinked, 0);
+
+    let issued = ledger
+        .post(&entry(
+            tenant,
+            warehouse,
+            sku,
+            LedgerDirection::Out,
+            "15",
+            "0",
+            "fifo-out-1",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(issued.cost_amount.raw(), 400_000);
+    assert_eq!(issued.quantity_after, "5".parse().unwrap());
+    assert_eq!(issued.amount_after.raw(), 200_000);
+    assert_eq!(issued.avg_cost_after, "4".parse().unwrap());
+
+    let out_layers: Vec<String> = sqlx::query_scalar(
+        "SELECT cost_layer_id FROM stock_cost_flows \
+         WHERE direction='out' AND method='fifo' ORDER BY unit_cost",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(out_layers, layer_ids);
+
+    let out_amounts: Vec<i64> = sqlx::query_scalar(
+        "SELECT amount FROM stock_cost_flows WHERE direction='out' ORDER BY unit_cost",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(out_amounts, vec![200_000, 200_000]);
+
+    let final_issue = ledger
+        .post(&entry(
+            tenant,
+            warehouse,
+            sku,
+            LedgerDirection::Out,
+            "5",
+            "0",
+            "fifo-out-2",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(final_issue.cost_amount.raw(), 200_000);
+    assert_eq!(final_issue.quantity_after, Qty4::ZERO);
+    assert_eq!(final_issue.amount_after, Money4::ZERO);
+    assert_eq!(final_issue.avg_cost_after, Price6::ZERO);
+}
+
+#[tokio::test]
+async fn layered_issue_without_receipt_is_rejected() {
+    let (pool, tenant, warehouse, sku) = fixture().await;
+    set_costing_method(&pool, tenant, "fifo").await;
+    let ledger = SqliteStockLedger::new(pool.clone());
+
+    // Seed a stock row directly: switching an existing moving-average balance
+    // to FIFO has no layers to consume and must fail closed.
+    sqlx::query(
+        "INSERT INTO stocks (id,tenant_id,warehouse_id,sku_id,batch_no,qty,avg_cost, \
+         total_amount,version,created_at,updated_at) \
+         VALUES ('33333333-3333-7333-8333-333333333333',?1,?2,?3,'',100000,2000000,200000,0, \
+         '2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')",
+    )
+    .bind(tenant.to_string())
+    .bind(warehouse.to_string())
+    .bind(sku.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let error = ledger
+        .post(&entry(
+            tenant,
+            warehouse,
+            sku,
+            LedgerDirection::Out,
+            "1",
+            "0",
+            "fifo-no-layer",
+        ))
+        .await;
+    assert!(error.is_err());
+    let flows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stock_cost_flows")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(flows, 0);
+}

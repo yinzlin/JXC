@@ -123,18 +123,18 @@ pub(crate) async fn reverse_execute(
         .execute(&mut *tx)
         .await
         .map_err(InfraError::from)?;
-        if let Some(cost_flow_id) = &flow.cost_flow_id {
-            sqlx::query(
-                "UPDATE stock_cost_flows SET reversed=1,reversal_of=?1 \
-                 WHERE id=?2 AND tenant_id=?3",
-            )
-            .bind(result.stock_cost_flow_id.map(|id| id.to_string()))
-            .bind(cost_flow_id)
-            .bind(tenant_id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(InfraError::from)?;
-        }
+        // A FIFO issue writes one cost flow per consumed layer. Mark them all
+        // reversed so every consumed layer is restored, not just the first.
+        sqlx::query(
+            "UPDATE stock_cost_flows SET reversed=1,reversal_of=?1 \
+             WHERE tenant_id=?2 AND stock_flow_id=?3 AND reversed=0",
+        )
+        .bind(result.stock_cost_flow_id.map(|id| id.to_string()))
+        .bind(tenant_id.to_string())
+        .bind(&flow.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(InfraError::from)?;
     }
 
     restore_details(tx, tenant_id, &bill, &reverse_key, &executed_details).await?;
@@ -264,17 +264,18 @@ async fn resolve_original_cost(
         return Ok(());
     }
 
-    let direct: Option<(String, i64)> = sqlx::query_as(
-        "SELECT id,amount FROM stock_cost_flows \
+    // One quantity flow may have several cost flows under FIFO; the reversal
+    // must carry their combined amount and mark every one of them reversed.
+    let direct: Option<i64> = sqlx::query_scalar(
+        "SELECT SUM(amount) FROM stock_cost_flows \
          WHERE tenant_id=?1 AND stock_flow_id=?2",
     )
     .bind(tenant_id.to_string())
     .bind(&flow.id)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
     .map_err(InfraError::from)?;
-    if let Some((id, amount)) = direct {
-        flow.cost_flow_id = Some(id);
+    if let Some(amount) = direct {
         flow.cost_amount = Some(amount);
         return Ok(());
     }

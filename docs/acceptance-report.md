@@ -359,7 +359,7 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 
 ### 12.3 边界与未执行项
 
-- 成本核算参数目前只是配置边界，尚未实现移动加权平均、全月平均或 FIFO 的完整成本引擎；商品负库存、库存管理及采购/销售属性也尚未全面接入所有单据与库存写路径。
+- 成本核算参数 `inventory.costing_method` 的默认移动加权平均与 `fifo` 已接入双端记账（`0050` 建立 `cost_layers` 层登记，FIFO 建层/跨层出库/反审核回层，成本流水写入实际方法）；`monthly_average`、`specific` 的出库算法及调拨拆层、租户默认/物料覆盖审批边界仍在实现中。商品负库存、库存管理及采购/销售属性也尚未全面接入所有单据与库存写路径。
 - 食品批次、效期、产地和检疫能力当前用于扩展档案与后续业务校验边界，不等同于完整批次库存、效期预警或检疫流程；期初财务余额也不等同于完整财务总账。
 - 未配置专用 PostgreSQL 测试库，因此 PostgreSQL 基础配置、食品扩展、期初和 API E2E 仅完成编译，未在本轮真实数据库执行。
 - 本轮未执行 Docker/Compose、镜像、k6 和浏览器人工交互验收；上述项目不得以构建或单元测试通过替代。
@@ -411,9 +411,10 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 
 ### 13.3 尚未完成的验收与能力
 
-- **Task 8B（期初）**：0044 迁移补 opening_stock_lines 的 sku_id/batch_no/expire_date 和 INTEGER 定点副本；SQLite/PG OpeningWritePort 同时写旧表和新 stocks/stock_flows/stock_cost_flows；SQLite opening 4/4 含 v2 账本断言、PG opening 1/1（bridge fixture 已建）；仍缺期初后出库成本连续专项、并发重放、Web 切换。
+- **Task 8B（期初）**：2026-12-17 收口。0044 + 0049 双端迁移支持 SKU/批次/效期与批次级唯一键；SQLite/PG OpeningWritePort 同时写旧表和新 stocks/stock_flows/stock_cost_flows；SQLite opening 8/8（v2 定点账本、同键重放、并发、成本连续、成本调整、不同批次、同 SKU 跨仓、空批次/效期）、PG opening 1/1（v2 账本断言）；Web 期初页可选已绑定 SKU 并录入批次/效期。往来期初的新合作伙伴报表边界仍由 Task 13 收口。
 - **Task 10 剩余边界**：Task 10 范围内的退货来源成本与可退数量、成本调整单（adjust、零数量、目标均价与差额成本流水）、结账/反结账/期间查询 API、管理员写权限、反结账原因、同事务期间+统一审计、创建/状态/执行/到货/重算及旧订单入口的期间锁均已实现；0046/0047 双端迁移与 SQLite/PG 定向测试、真实 HTTP 历史月份场景通过。反审核已接通管理员服务与 `POST /api/stock-bills/{id}/reverse-execute`，在事务内按原成本精确回冲、恢复明细/单据状态、写审计，并支持同键幂等、已结账期间拦截及同仓/SKU/批次后续出库或成本调整拦截；SQLite 反审核 5/5、PG 场景通过、HTTP 21/21、双端对账及全量回归通过。因此 TR-10.1/10.2/10.3 在 Task 10 约定范围内已有完成证据；剩余是 AC-10 中 FIFO、个别计价、月度加权与月结，由 Task 11/12 完成，不能据此宣称 AC-10 全部通过。
-- **Task 11–12**：FIFO、个别计价、全月加权与月结差异未开始。
+- **Task 11（进行中）**：领域层 `CostingMethod`/`CostLayer`/`FifoCosting`/`SpecificCosting` 与 8 条纯领域测试完成；0050 双端 `cost_layers` 迁移、schema 断言 50；双端记账事务读取 `inventory.costing_method`，FIFO 入库建层、按层出库、一次出库多条成本流水、反审核撤销原成本流水后自动回层均通过 SQLite/PG 测试；默认移动加权路径未变。剩余：个别计价显式层选择（需扩展 `LedgerEntry` 与单据/Web 入口）、调拨拆层/目标仓重建层、租户默认与物料覆盖审批边界、已结账期间方法切换隔离。
+- **Task 12**：全月一次加权平均与月结差异未开始。
 - **Task 13–15**：评分匹配与导入批次/冲突回滚、新价格表/BOM/序列号/自定义属性、日检告警/分区/SQLite→PG 迁移工具。
 - **Task 16**：Web 导航与全部新 API 页面整合、完整浏览器 E2E、390×844 移动视口验收；当前不能宣称 AC-16 ≥4。
 - **Task 17 / AC-17**：单 exe 干净目录与重启持久化尚需按发布流程复验；Win7 只有 nightly 交叉编译记录，动态 CRT/PE 依赖和 Win7 SP1 实机流程未验证，不能宣称支持。

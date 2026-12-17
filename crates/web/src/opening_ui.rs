@@ -10,6 +10,9 @@ use crate::api::ApiClient;
 struct StockDraft {
     warehouse_id: String,
     product_id: String,
+    sku_id: String,
+    batch_no: String,
+    expire_date: String,
     quantity: String,
     unit_cost: String,
     note: String,
@@ -29,6 +32,8 @@ pub fn OpeningPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elemen
     let mut products = use_signal(Vec::<ProductDto>::new);
     let mut warehouses = use_signal(Vec::<WarehouseDto>::new);
     let mut partners = use_signal(Vec::<PartnerDto>::new);
+    let mut skus = use_signal(Vec::<SkuDto>::new);
+    let mut bindings = use_signal(Vec::<ProductSkuBindingDto>::new);
     let mut loading = use_signal(|| true);
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
@@ -50,15 +55,26 @@ pub fn OpeningPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elemen
                 let products = api.products("").await?.items;
                 let warehouses = api.warehouses("").await?.items;
                 let partners = api.partners("").await?.items;
-                Ok::<_, String>((opening, products, warehouses, partners))
+                let skus = api.skus().await?;
+                let bindings = api.product_sku_bindings().await?;
+                Ok::<_, String>((opening, products, warehouses, partners, skus, bindings))
             }
             .await;
             match result {
-                Ok((opening_value, product_items, warehouse_items, partner_items)) => {
+                Ok((
+                    opening_value,
+                    product_items,
+                    warehouse_items,
+                    partner_items,
+                    sku_items,
+                    binding_items,
+                )) => {
                     opening.set(opening_value);
                     products.set(product_items);
                     warehouses.set(warehouse_items);
                     partners.set(partner_items);
+                    skus.set(sku_items);
+                    bindings.set(binding_items);
                 }
                 Err(message) => error.set(Some(message)),
             }
@@ -129,6 +145,7 @@ pub fn OpeningPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elemen
                     products: products(),
                     warehouses: warehouses(),
                     partners: partners(),
+                    skus: skus(),
                 }
             } else if !admin {
                 div { class: "panel empty", "当前租户尚未执行期初初始化，请联系管理员完成。" }
@@ -148,7 +165,7 @@ pub fn OpeningPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elemen
                     div { class: "panel-header opening-section-header",
                         div {
                             h3 { "期初库存" }
-                            span { class: "muted", "仓库 + 存货 + 基准单位数量 + 成本单价" }
+                            span { class: "muted", "仓库 + 存货/SKU + 批次/效期 + 基准单位数量 + 成本单价" }
                         }
                         button {
                             r#type: "button",
@@ -156,9 +173,16 @@ pub fn OpeningPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elemen
                             disabled: products().is_empty() || warehouses().is_empty(),
                             onclick: move |_| {
                                 let mut next = stock_lines();
+                                let product_id = products().first().map(|item| item.id).unwrap_or_default();
                                 next.push(StockDraft {
                                     warehouse_id: warehouses().first().map(|item| item.id.to_string()).unwrap_or_default(),
-                                    product_id: products().first().map(|item| item.id.to_string()).unwrap_or_default(),
+                                    sku_id: bound_sku_ids(&bindings(), product_id)
+                                        .first()
+                                        .map(ToString::to_string)
+                                        .unwrap_or_default(),
+                                    product_id: product_id.to_string(),
+                                    batch_no: String::new(),
+                                    expire_date: String::new(),
                                     quantity: String::new(),
                                     unit_cost: String::new(),
                                     note: String::new(),
@@ -182,12 +206,30 @@ pub fn OpeningPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elemen
                                     }
                                 }
                                 label { "商品"
-                                    select { value: "{line.product_id}", onchange: move |event| { let mut next = stock_lines(); next[index].product_id = event.value(); stock_lines.set(next); },
+                                    select { value: "{line.product_id}", onchange: move |event| {
+                                        let mut next = stock_lines();
+                                        next[index].product_id = event.value();
+                                        if let Ok(product_id) = next[index].product_id.parse::<Uuid>() {
+                                            next[index].sku_id = bound_sku_ids(&bindings(), product_id)
+                                                .first().map(ToString::to_string).unwrap_or_default();
+                                        }
+                                        stock_lines.set(next);
+                                    },
                                         for product in products().into_iter().filter(|item| item.active) {
                                             option { key: "{product.id}", value: "{product.id}", "{product.sku} · {product.display_name}（{product.unit}）" }
                                         }
                                     }
                                 }
+                                label { "SKU"
+                                    select { value: "{line.sku_id}", onchange: move |event| { let mut next = stock_lines(); next[index].sku_id = event.value(); stock_lines.set(next); },
+                                        option { value: "", "由商品绑定自动解析" }
+                                        for sku_id in bound_sku_ids(&bindings(), line.product_id.parse::<Uuid>().unwrap_or_default()) {
+                                            option { key: "{sku_id}", value: "{sku_id}", "{sku_label(&skus(), sku_id)}" }
+                                        }
+                                    }
+                                }
+                                label { "批次号" input { value: "{line.batch_no}", oninput: move |event| { let mut next = stock_lines(); next[index].batch_no = event.value(); stock_lines.set(next); } } }
+                                label { "效期" input { r#type: "date", value: "{line.expire_date}", oninput: move |event| { let mut next = stock_lines(); next[index].expire_date = event.value(); stock_lines.set(next); } } }
                                 label { "数量" input { value: "{line.quantity}", oninput: move |event| { let mut next = stock_lines(); next[index].quantity = event.value(); stock_lines.set(next); } } }
                                 label { "成本单价" input { value: "{line.unit_cost}", oninput: move |event| { let mut next = stock_lines(); next[index].unit_cost = event.value(); stock_lines.set(next); } } }
                                 label { "备注" input { value: "{line.note}", oninput: move |event| { let mut next = stock_lines(); next[index].note = event.value(); stock_lines.set(next); } } }
@@ -260,6 +302,7 @@ fn OpeningSummary(
     products: Vec<ProductDto>,
     warehouses: Vec<WarehouseDto>,
     partners: Vec<PartnerDto>,
+    skus: Vec<SkuDto>,
 ) -> Element {
     rsx! {
         div { class: "panel",
@@ -273,12 +316,14 @@ fn OpeningSummary(
             if let Some(note) = value.note { p { class: "muted", "备注：{note}" } }
             h3 { "期初库存明细" }
             div { class: "table-wrap", table {
-                thead { tr { th { "仓库" } th { "商品" } th { "数量" } th { "成本单价" } th { "成本金额" } th { "备注" } } }
+                thead { tr { th { "仓库" } th { "商品/SKU" } th { "批次" } th { "效期" } th { "数量" } th { "成本单价" } th { "成本金额" } th { "备注" } } }
                 tbody {
                     for line in value.stock_lines.iter().cloned() {
                         tr { key: "{line.id}",
                             td { {warehouse_name(&warehouses, line.warehouse_id)} }
-                            td { {product_name(&products, line.product_id)} }
+                            td { {opening_sku_name(&products, &skus, line.product_id, line.sku_id)} }
+                            td { {if line.batch_no.is_empty() { "—".into() } else { line.batch_no.clone() }} }
+                            td { {line.expire_date.map(|date| date.to_string()).unwrap_or_else(|| "—".into())} }
                             td { "{line.quantity}" }
                             td { "{line.unit_cost}" }
                             td { "{line.total_cost}" }
@@ -321,6 +366,24 @@ fn parse_stock_lines(drafts: &[StockDraft]) -> Result<Vec<OpeningStockLineReques
                 .trim()
                 .parse::<Uuid>()
                 .map_err(|_| "请选择期初商品".to_string())?;
+            let sku_id = if line.sku_id.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    line.sku_id
+                        .trim()
+                        .parse::<Uuid>()
+                        .map_err(|_| "期初 SKU 格式无效".to_string())?,
+                )
+            };
+            let expire_date = if line.expire_date.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    NaiveDate::parse_from_str(line.expire_date.trim(), "%Y-%m-%d")
+                        .map_err(|_| "期初效期格式应为 YYYY-MM-DD".to_string())?,
+                )
+            };
             let quantity = line
                 .quantity
                 .trim()
@@ -340,6 +403,9 @@ fn parse_stock_lines(drafts: &[StockDraft]) -> Result<Vec<OpeningStockLineReques
             Ok(OpeningStockLineRequest {
                 warehouse_id,
                 product_id,
+                sku_id,
+                batch_no: crate::catalog_ui::optional(line.batch_no.clone()),
+                expire_date,
                 quantity,
                 unit_cost,
                 note: crate::catalog_ui::optional(line.note.clone()),
@@ -375,6 +441,34 @@ fn parse_balance_lines(drafts: &[BalanceDraft]) -> Result<Vec<OpeningBalanceLine
         .collect()
 }
 
+fn bound_sku_ids(bindings: &[ProductSkuBindingDto], product_id: Uuid) -> Vec<Uuid> {
+    bindings
+        .iter()
+        .filter(|binding| binding.product_id == product_id)
+        .map(|binding| binding.sku_id)
+        .collect()
+}
+
+fn sku_label(skus: &[SkuDto], sku_id: Uuid) -> String {
+    skus.iter()
+        .find(|sku| sku.id == sku_id)
+        .map(|sku| format!("{} · {}", sku.sku_code, sku.unit_name))
+        .unwrap_or_else(|| sku_id.to_string())
+}
+
+fn opening_sku_name(
+    products: &[ProductDto],
+    skus: &[SkuDto],
+    product_id: Uuid,
+    sku_id: Option<Uuid>,
+) -> String {
+    let product = product_name(products, product_id);
+    match sku_id {
+        Some(id) => format!("{} / {}", product, sku_label(skus, id)),
+        None => product,
+    }
+}
+
 fn opening_kind_label(kind: OpeningBalanceKind) -> &'static str {
     match kind {
         OpeningBalanceKind::Receivable => "期初应收",
@@ -406,4 +500,52 @@ fn partner_name(partners: &[PartnerDto], id: Uuid) -> String {
         .find(|item| item.id == id)
         .map(|item| item.display_name.clone())
         .unwrap_or_else(|| id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft() -> StockDraft {
+        StockDraft {
+            warehouse_id: Uuid::now_v7().to_string(),
+            product_id: Uuid::now_v7().to_string(),
+            sku_id: Uuid::now_v7().to_string(),
+            batch_no: "B-2026-01".into(),
+            expire_date: "2027-01-31".into(),
+            quantity: "12".into(),
+            unit_cost: "3.50".into(),
+            note: "期初结存".into(),
+        }
+    }
+
+    #[test]
+    fn parse_stock_lines_keeps_sku_batch_and_expiry() {
+        let line = parse_stock_lines(&[draft()]).unwrap();
+        assert!(line[0].sku_id.is_some());
+        assert_eq!(line[0].batch_no.as_deref(), Some("B-2026-01"));
+        assert_eq!(
+            line[0].expire_date,
+            Some(NaiveDate::from_ymd_opt(2027, 1, 31).unwrap())
+        );
+    }
+
+    #[test]
+    fn parse_stock_lines_rejects_invalid_expiry() {
+        let mut line = draft();
+        line.expire_date = "2027/01/31".into();
+        assert!(parse_stock_lines(&[line]).is_err());
+    }
+
+    #[test]
+    fn parse_stock_lines_allows_blank_dimensions() {
+        let mut line = draft();
+        line.sku_id.clear();
+        line.batch_no.clear();
+        line.expire_date.clear();
+        let parsed = parse_stock_lines(&[line]).unwrap();
+        assert_eq!(parsed[0].sku_id, None);
+        assert_eq!(parsed[0].batch_no, None);
+        assert_eq!(parsed[0].expire_date, None);
+    }
 }

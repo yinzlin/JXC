@@ -246,7 +246,7 @@
   - 尚未完成：Web 页面（单据列表/详情/录入，TR-7.4 未评分）；在途调拨、部分到货/在途差异、盘点冻结策略、效期拦截与放行属于 Task 9，仍未完成。因此 Task 7 仍不能整体标记 completed。
 
 ## Task 8: 移动加权平均、期初建账与成本对账（拆分为 8A / 8B）
-- **Status**: `in_progress`（8A 计价与对账主体已完成、验收未闭环；8B 未开始）
+- **Status**: `completed`（2026-12-17：8A 计价/对账与 8B 期初建账均已有双端专项证据；自动成本修复与月度处理分别归入后续增强和 Task 12）
 - **Priority**: `high`
 - **Depends On**: Task 7
 - **Description**:
@@ -272,18 +272,20 @@
   - `rule` TR-8.2: 成本流水按仓库 + SKU + 批次汇总等于库存数量/金额，重复执行不产生重复成本。**主体已覆盖，需补批次维度专项汇总与验收记录。**
 
 ### Task 8B: 期初库存与往来期初重建
-- **Status**: `in_progress`（2026-12-16：0044 迁移、SQLite/PG opening_write 双端改造、现有 opening 测试适配均完成；剩双端 v2 账本断言、并发重放、期初后出库成本连续专项测试和 Web 切换）
+- **Status**: `completed`（2026-12-17：0044 + 0049 双端迁移、SKU/批次/效期读写、Web 输入、SQLite 8/8 与 PG v2 账本断言均完成；往来期初报表边界仍归 Task 13）
 - **Priority**: `high`
 - **Depends On**: Task 7（可与 8A 剩余工作并行）
 - **Progress**:
   - 0044 双端迁移为 `opening_stock_lines` 补 `sku_id`（TEXT/uuid 可空）、`batch_no`（NOT NULL DEFAULT ''，≤64）、`expire_date`（可空）、`sku_qty`/`sku_unit_cost` INTEGER 定点副本；按 `product_sku_bindings` 自动回填存量行 `sku_id`。补 `idx_opening_stock_lines_sku` 加速 v2 账本联查。
   - SQLite/PG `OpeningWritePort::initialize` 改为：`ensure_no_business_data` 同时检查 v1 与 v2 业务表；`validate_references` 之后查 `product_sku_bindings`，未绑定商品返回明确引导；逐行写 `opening_stock_lines`（含 sku_id + INTEGER 定点副本）+ 旧 `stock_balances`/`stock_movements` + 新 `stocks`/`stock_flows`/`stock_cost_flows`。新账本使用 INTEGER 定点（qty×10⁴、unit_cost×10⁶、amount 以 Decimal 乘完后转 4dp INTEGER），`version=0`、`stock_flows.qty_after=qty`、`stock_cost_flows.method=moving_avg`。幂等重放由既有 `reserve_idempotency` + 租户 `UNIQUE` 保证，`ensure_no_business_data` 含 v2 表后，期初后再次调用直接被"本租户已完成上线期初初始化"拦截。
   - SQLite `tests/opening.rs` fixture 补建 `units`（复用 `product.base_unit_id`）+ `goods`（关联 base_unit）+ `skus` + `sku_units` + `product_sku_bindings`；PG 端 `postgres` ignored 场景需同量桥接。现有 3 个 SQLite 测试（持久化聚合、无效引用事务回滚、空租户校验）全部通过；workspace/test/clippy/fmt/diff-check 全绿。
+- **Completed Evidence（2026-12-17）**:
+  - SQLite `tests/opening.rs` 8/8：v2 定点账本、同键重放、异键冲突、无效引用回滚、空租户校验、并发重放、期初后出库成本连续、成本调整修正。
+  - 新增批次专项：同仓同商品不同批次、同 SKU 跨仓、空批次/空效期均写入 `stocks`/`stock_flows`/`stock_cost_flows`；`opening_stock_lines` 回显 sku_id/批次/效期。0049 双端迁移把唯一键放宽到 `(tenant_id, initialization_id, warehouse_id, product_id, batch_no)`，v1 `stock_balances` 按仓库+商品聚合，v2 仍按批次逐行记账。
+  - PG ignored `opening` 1/1：原子性、同键重放、异键冲突、旧流水与 v2 定点账本断言一致；PG `schema_generation` ignored 2/2，双端迁移版本同为 0049。
+  - Web 期初页支持选择商品绑定 SKU、录入批次/效期，完成页展示 SKU/批次/效期；契约和 DTO 对旧客户端保持可选字段兼容。
 - **Remaining**:
-  - 双端 v2 账本专项断言：stocks 数量/金额与 Decimal 期初值一致、qty_after 流水重算、stock_cost_flows direction/method/reversed 正确。
-  - 期初后出库成本连续专项：从新 stocks 出库的 moving_avg 与期初 avg_cost 连续。
-  - 并发同租户多次调用、同 sku_id 跨仓库期初多行、空 batch_no/效期空场景。
-  - 往来期初继续复用旧 `opening_balance_lines`，新合作伙伴模型报表边界由 Task 13 收口；TR-8.3 验收待上述专项证据。
+  - 往来期初继续复用旧 `opening_balance_lines`；新合作伙伴模型报表边界由 Task 13 收口。
 - **Description**:
   - 将现有 `opening` 旧商品期初行（`warehouse_id + product_id + quantity + unit_cost`）扩展或重建为 `warehouse_id + sku_id + batch_no + expire_date + quantity + unit_cost`，经 `product_sku_bindings` 兼容旧商品导入；未绑定旧商品按既有规则明确拒绝或引导绑定，不猜测合并。
   - 期初确认生成可追溯的期初单据/库存与成本流水（或设计认可的等价初始化记录），保证数量、成本与后续移动平均余额连续；期初完成后锁定，重复提交被拒绝，之后只能通过其他入库/成本调整单修正。
@@ -422,9 +424,10 @@
 - **Fixed**: 2026-12-17；`lock_flow_stocks_pre_flows`（仅 bill.details 推键，BTreeSet 稳定顺序）在所有 `load_flows`/`executed_detail_ids` 之前执行；0048 双端迁移 `CREATE UNIQUE INDEX stock_bill_executions(tenant_id,bill_id,reversal_key) WHERE reversal_key IS NOT NULL`；schema 断言 48。Review R3 static pass。
 
 ## Task 11: 实现 FIFO 与个别计价
-- **Status**: `pending`
+- **Status**: `in_progress`
 - **Priority**: `medium`
 - **Depends On**: Task 10
+- **Progress**: 2026-12-17；已完成领域层 `CostingMethod`/`CostLayer`/`FifoCosting`/`SpecificCosting` 及 8 条纯领域测试（含尾差精确回补与失败事务原子性）；0050 双端 `cost_layers` 层登记迁移与 schema 断言 50。`inventory.costing_method` 已在双端记账事务内读取并落到 `stock_cost_flows.method`；FIFO 入库建层、按 sequence 跨层出库、一出库多成本流水、反审核撤销原成本流水后自动回层已接通双端，默认移动加权路径不变。SQLite 领域/账本/反审核测试与 PG 对等测试通过。剩余：个别计价出库需在 `LedgerEntry` 上显式指定成本层并接入单据/Web 选择入口；调拨拆层与目标仓重建层、租户默认方法与物料覆盖审批边界、已结账期间方法切换隔离尚未实现。
 - **Description**:
   - 新建 stock_cost_layer，实现 FIFO 入库建层、按 in_date/created_at 排序、跨层出库扣减、层关闭、成本流水和调拨拆层/目标仓重建层。
   - 实现个别计价的批次/序列号指定校验和原成本定位。

@@ -37,9 +37,12 @@ impl OpeningService {
             .stock_lines
             .into_iter()
             .map(|line| {
-                OpeningStockLine::new(
+                OpeningStockLine::new_with_dimensions(
                     line.warehouse_id.into(),
                     line.product_id.into(),
+                    line.sku_id.map(Into::into),
+                    line.batch_no.unwrap_or_default(),
+                    line.expire_date,
                     line.quantity,
                     line.unit_cost,
                     line.note,

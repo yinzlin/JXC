@@ -9,7 +9,7 @@ use jxc_domain::{
 
 use crate::{
     error::InfraError,
-    sqlite::support::{datetime, decimal, optional_text, text, uuid},
+    sqlite::support::{datetime, decimal, optional_date, optional_text, optional_uuid, text, uuid},
 };
 
 pub struct SqliteOpeningRepository {
@@ -52,7 +52,7 @@ pub(crate) async fn load_latest(
     let initialization_id = text(&header, "id")?;
 
     let stock_rows = sqlx::query(
-        "SELECT id, warehouse_id, product_id, quantity, unit_cost, note FROM opening_stock_lines WHERE tenant_id=?1 AND initialization_id=?2 ORDER BY id",
+        "SELECT id, warehouse_id, product_id, sku_id, batch_no, expire_date, quantity, unit_cost, note FROM opening_stock_lines WHERE tenant_id=?1 AND initialization_id=?2 ORDER BY id",
     )
     .bind(&tenant)
     .bind(&initialization_id)
@@ -65,6 +65,9 @@ pub(crate) async fn load_latest(
                 id: uuid(row, "id")?,
                 warehouse_id: uuid(row, "warehouse_id")?.into(),
                 product_id: uuid(row, "product_id")?.into(),
+                sku_id: optional_uuid(row, "sku_id")?.map(Into::into),
+                batch_no: text(row, "batch_no")?,
+                expire_date: optional_date(row, "expire_date")?,
                 quantity: decimal(row, "quantity")?,
                 unit_cost: decimal(row, "unit_cost")?,
                 note: optional_text(row, "note")?,
