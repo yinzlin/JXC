@@ -577,7 +577,7 @@
   - `rule` TR-17.3: 发布文档中的构建、打包、备份、恢复和升级命令按顺序实际执行成功。
 
 ## Task 18: 全量验证、文档校准与交付审查
-- **Status**: `in_progress`（TR-18.1、TR-18.2、TR-18.3 已满足；2026-12-18 补做全量基线复验（fmt/clippy/workspace 全量/架构边界 4/4/diff-check 全绿）与 AC-1~AC-18 证据对照（acceptance-report 第 16.1/16.3 节）。Task 18 整体仍待 Docker/k6 性能证据（本机无 docker/k6，blocked）与 Task 17 的 Win7 实机发布验收，保持 `in_progress`）
+- **Status**: `in_progress`（TR-18.1、TR-18.2、TR-18.3 已满足；2026-12-18 补做全量基线复验（fmt/clippy/workspace 全量/架构边界 4/4/diff-check 全绿）与 AC-1~AC-18 证据对照（acceptance-report 第 16.1/16.3 节）。k6 大数据量性能基线已于 2026-12-18 在本机 PG19 上真实执行并达标（seed-large.sql + 四脚本退出码 0，详见 docs/k6-large-data-report.md）。Task 18 整体仍待 Docker/Compose 发布形态与 Task 17 的 Win7 实机发布验收，保持 `in_progress`）
 - **Priority**: `high`
 - **Depends On**: Task 17
 - **Description**:

@@ -1,4 +1,6 @@
 target/
+# 本机工具二进制（如 k6.exe），不随仓库分发
+.tools/
 /node_modules/
 /export/
 /wsl.localhost/

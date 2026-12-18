@@ -180,7 +180,8 @@ Redis 不应成为 `/health/ready` 的硬依赖；PostgreSQL 不可用时就绪�
 - 单机 WSL2 Linux x86_64，4 vCPU，12 GiB RAM，ext4 虚拟磁盘；WSL 不暴露宿主物理磁盘类型，因此本基线不声称已确认物理 SSD。
 - PostgreSQL 16、API 与 Redis 均运行在同一 WSL 主机；API 使用 2 副本，Web 使用 1 副本。
 - 20 个读 VU、5 个写 VU，持续 2 分钟；读每 200ms 一次，写每 500ms 一次。每副本数据库池 20；性能目标数据量为至少 10 万库存流水、1 万商品、100 租户，实际行数在独立种子脚本和 EXPLAIN 证据中记录。
-- **当前缺口**：仓库尚未提供可复现的 10 万流水/1 万商品/100 租户种子脚本。`tests/k6/baseline.js` 的 `setup()` 只创建 1 个绑定共享 goods 的商品和 1 个仓库，因此现有脚本只能做小数据量冒烟/时延回归，**不能作为上述数据量下的性能达标证据**。在补齐种子、记录实际行数与 EXPLAIN 前，第 6 节门槛保持“未验收”状态。
+- **种子已补齐（2026-12-18）**：`tests/k6/seed-large.sql` 可复现生成 100 租户 / 1 万商品 / 10 万 v2 库存流水；`docs/k6-large-data-report.md` 记录了在 PostgreSQL 19 专用库 `jxc_perf_test` 上的真实执行结果（smoke/read/write/baseline 四个脚本全部退出码 0，读 P95 26.87ms、写 P95 35.41ms、失败率 0%），并附 EXPLAIN 证据。第 6 节门槛在本机 Windows 单副本环境下已实测达标；与约定的 WSL2/API 双副本拓扑不同，数值不作跨环境等同结论。
+- **`baseline.js` 的 `setup()` 仍只建 1 商品 1 仓**：它依赖外部种子提供大数据量；脱离 `seed-large.sql` 单独运行时只能做小数据量回归，不能作为大数据量达标证据。
 - 测试商品独立命名，避免污染业务数据；压测必须使用专用测试库，不得指向生产。
 
 ```powershell
@@ -191,6 +192,30 @@ k6 run tests/k6/baseline.js --summary-export=target/k6-summary.json
 ```
 
 门槛：读 P95 < 300ms，写 P95 < 500ms，HTTP 失败率 < 0.1%。未在约定环境运行的结果不能作为性能达标证据。
+
+### 6.1 最小可跑测试（功能/通路冒烟，非性能达标证据）
+
+为让"装好 k6 就能立即跑"的验证有明确入口，`tests/k6/` 提供三个独立小脚本，均只建 1 商品 1 仓的最小夹具：
+
+| 脚本 | 覆盖 | 默认负载 | 阈值 |
+| --- | --- | --- | --- |
+| `tests/k6/smoke.js` | `/health/live`、`/health/ready`、登录、`/api/products`、`/api/v2/stocks` 只读 | 1 VU × 3 次迭代，无种子、无写 | `http_req_failed < 1%` |
+| `tests/k6/read.js` | v2 库存余额与商品分页读 | 5 req/s，30 s，5 VU | 读 P95 < 300ms、失败率 < 0.1% |
+| `tests/k6/write.js` | 库存调整写（每次唯一 `Idempotency-Key`） | 2 req/s，30 s，5 VU | 写 P95 < 500ms、失败率 < 0.1% |
+
+`tests/k6/common.js` 为三者共享的登录/夹具/幂等写辅助；登录 Cookie 名为 `jxc_session`，写接口均带 `Idempotency-Key`。运行方式：
+
+```powershell
+$env:BASE_URL='http://127.0.0.1:8080'
+$env:USERNAME='admin'
+$env:PASSWORD='change-me'
+k6 run tests/k6/smoke.js
+k6 run tests/k6/read.js
+k6 run tests/k6/write.js
+# 可调：READ_RATE / WRITE_RATE / DURATION / READ_VUS / WRITE_VUS
+```
+
+**边界**：上述三个脚本单独运行只证明 API 通路与小数据量时延；**大数据量 NFR-2 达标证据**来自 `tests/k6/seed-large.sql` 种子 + `baseline.js`，见 `docs/k6-large-data-report.md`。可承载 k6 的 Compose 验收环境准备见 `docs/verification-docker.md`。
 
 ## 7. EXPLAIN ANALYZE
 

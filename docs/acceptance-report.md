@@ -555,11 +555,11 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 | AC-15 | 安全与旧库保护 | 通过 | Task 1/4 完成登记 + API 安全/旧库启动测试（历史证据） |
 | AC-16 | 完整 Web 工作流 | 通过（4/5） | 第 14 节 TR-16.3 4/5 + 第 15 节 TR-9.4 4/5，均达阈值 |
 | AC-17 | 单文件与 Windows 7 交付 | **部分 / Win7 blocked** | 单 exe 干净目录、重启持久化、SHA-256、发布命令本轮通过（16.2）；Win7 实机与 PE 导入检查无环境，见 16.4 |
-| AC-18 | 工程质量与交付文档 | 通过（4/5，受 blocked 限制） | TR-18.3 终审 4/5（第 13.4 节）+ 本轮全量基线；Docker/k6 与 Win7 发布验收未纳入，见 16.4 |
+| AC-18 | 工程质量与交付文档 | 通过（4/5，受 blocked 限制） | TR-18.3 终审 4/5（第 13.4 节）+ 本轮全量基线；k6 大数据量已实测达标（`docs/k6-large-data-report.md`）；Docker/Compose 与 Win7 发布验收仍未纳入，见 16.4 |
 
 ### 16.4 Blocked 与未完成验收项（如实登记，不宣称通过）
 
 - **Win7 SP1 x64 实机（TR-17.2 / AC-17）**：本机为 Windows 10 专业版 10.0.19045，无 Win7 实机或专用 VM，也无 Win7 浏览器（Firefox ESR/Supermium）授权环境；本机缺 `dumpbin`/PE 工具链，无法完成 PE 导入表对 Win7 必需 API 的核验。`scripts/build-win7-x64.ps1`、`scripts/check-win7-imports.ps1` 保留但未执行。按 `spec.md` Open Questions 与 Task 17 描述，此项保持 blocked，**不宣称"已验证 Win7"**。解除条件：提供 Win7 SP1 x64 实机/VM 与浏览器，按 Task 2 工具链构建后完成登录、入库、出库、重启、查询并留存版本/补丁/哈希/日志截图。
 - **Docker/Compose 发布形态（Task 18）**：本机无 `docker` 命令，无法执行镜像构建、Compose 启动与容器冒烟。保留为环境阻塞项。
-- **大数据量 k6 / EXPLAIN 性能基线（Task 18）**：本机无 `k6` 命令，且仓库 `tests/k6/baseline.js` 的 `setup()` 仅建 1 商品 1 仓（见 `docs/operations.md` 第 6 节），缺 10 万流水/1 万商品/100 租户种子。性能门槛保持"未验收"，不以小数据量冒烟替代。
+- **大数据量 k6 / EXPLAIN 性能基线（Task 18）——已解除（2026-12-18）**：本机原无 `k6`；本轮从 `dl.k6.io` 解出 k6 v2.4.0（置于 `.tools/k6/k6.exe`，未提交），补 `tests/k6/seed-large.sql`（100 租户 / 1 万商品 / 10 万流水）并在专用库 `jxc_perf_test` 实际执行 `smoke.js`/`read.js`/`write.js`/`baseline.js` 四个脚本，全部退出码 0、阈值通过（baseline 读 P95 26.87ms、写 P95 35.41ms、失败率 0%，1447/1447 check），附 EXPLAIN 证据。详见 `docs/k6-large-data-report.md` 与 `target/acceptance/k6-*.log`。边界：环境为本机 Windows 单副本，与第 6 节约定的 WSL2/API 双副本拓扑不同，数值不作跨环境等同结论。最小可跑脚本与说明见 `docs/operations.md` 第 6.1 节。
 - **PG 物理备份/恢复演练、月结巡检、"已审核单据 vs 执行/成本流水"维度**：沿用 Task 15 边界，本机演练缺客户端/未纳入本轮范围。
