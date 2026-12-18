@@ -495,7 +495,7 @@
   - `rubric` TR-14.4: 扩展配置界面完整性；scale 1-5；anchors 1 = 仅数据表无入口，3 = 基础 CRUD 可用，5 = 版本/生效期/状态与错误提示完整；threshold >= 4。
 
 ## Task 15: 完成一致性巡检、分区运维与 SQLite→PG 升级
-- **Status**: `in_progress`（TR-15.1 日检对账巡检切片已完成并双端验证；TR-15.2 SQLite→PG 迁移工具、TR-15.3 PG19 分区/滚动维护、TR-15.4 运维手册演练仍未完成）
+- **Status**: `completed`（2026-12-18：TR-15.1～TR-15.4 按验收口径完成；TR-15.4 自评 4/5 达到阈值。边界：月结巡检、“已审核单据 vs 执行/成本流水”维度和 PG 物理备份/恢复演练未纳入本轮验收）
 - **Priority**: `medium`
 - **Depends On**: Task 12
 - **Description**:
@@ -514,7 +514,27 @@
   - 巡检复用 `StockLedgerQueryRepository::reconcile_stocks`，只读库存账本；`inspect_all` 供后台遍历全部租户，HTTP 触发/查询/处理仅允许管理员且限定当前租户。
   - `crates/infrastructure/tests/reconciliation_inspection_sqlite.rs` 与 `crates/infrastructure/tests/reconciliation_inspection_pg.rs`（ignored，使用一次性 PG 测试库）均验证：正常账簿零误报，数量漂移与缺失成本流水定位到租户/仓库/SKU/批次/来源单据，告警可分页查询并关闭。
   - `cargo fmt --all -- --check`、`cargo check -p jxc-infrastructure --no-default-features --features sqlite`、`cargo check --workspace --all-features`、`cargo test -p jxc-domain --test architecture_boundaries -- --test-threads=1`、`cargo test --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 全部通过；PG 巡检用例在 `JXC_INFRA_TEST_DATABASE_URL` 指向的一次性库上以 `--ignored --test-threads=1` 单独通过。
-  - 边界：本切片只覆盖库存/流水/成本对账日检；“已审核单据 vs 执行流水”、月结巡检、TR-15.2/15.3/15.4 仍未实现或未验收；HTTP 入口要求 `Idempotency-Key` 请求头，但当前未实现按该键去重。
+  - 边界：本切片只覆盖库存/流水/成本对账日检；“已审核单据 vs 执行流水”和月结巡检仍未纳入；HTTP 入口要求 `Idempotency-Key` 请求头，但当前未实现按该键去重。
+- **2026-12-18 TR-15.2 进展（仅登记已验证切片，不代表 Task 15 完成）**:
+  - 新增离线维护 CLI `jxc-server.exe migrate-to-pg --database <jxc.db> --database-url <postgres://...> [--batch-size 500]`，实现于 `crates/server/src/sqlite_to_pg.rs`，并显式加入架构测试维护入口白名单。
+  - 源 SQLite 只读打开并做 `quick_check`/v2 代际校验；目标库执行 v2 迁移后在单事务内复制双端共有表。按非延迟外键拓扑排序，`SET CONSTRAINTS ALL DEFERRED` 处理 `products ↔ product_units` 等可延迟环；SQLite 定点整数按 PG `numeric_scale` 还原为十进制值。
+  - 提交前逐表校验行数、UUID 集合和 `stocks`/`stock_flows`/`stock_cost_flows` 的数量、单价、金额汇总；源库存在 PG 无对应表且有数据时拒绝迁移，避免静默丢数据；`ON CONFLICT DO NOTHING` 保证重复执行不新增行。
+  - `crates/server/src/sqlite_to_pg.rs` 的 ignored 集成测试在一次性 PG 库上验证核心 v2 数据集连续迁移两次：首次写入成功，第二次写入 0 行，UUID/行数/定点汇总一致。`cargo check -p jxc-server --all-features` 通过。
+  - 边界：迁移范围限定双端共有表；SQLite 特有兼容表若有数据必须人工映射。
+
+- **2026-12-18 TR-15.3 进展（仅登记已验证切片，不代表 Task 15 完成）**:
+  - 0060 双端迁移保持版本对齐：SQLite 为显式 no-op，PG 迁移以 `server_version_num < 190000` 硬失败，明确拒绝低版本；当前验收环境实测 `PG_VERSION=19.0 / server_version_num=190000`。
+  - PG 迁移新增按月 RANGE 分区的 `stock_flows_archive`、`stock_cost_flows_archive`，以及 `jxc_ensure_monthly_partitions`、`jxc_detach_expired_partitions`、`jxc_run_partition_maintenance` 三个白名单化的维护函数；`scripts/pg19/partition-maintenance.sql` 提供维护窗口执行入口。
+  - `crates/infrastructure/tests/pg19_partitions.rs`（ignored，一次性 PG19 库）验证预建分区可重复执行、分区可写入并读回、过期分区只 `DETACH` 不删除、滚动维护返回 PG19 标记与四组计数。
+  - 边界：分区归档表不改动当前业务写入表；旧分区数据在验证备份后的人工删除步骤仍由运维手册约束。
+
+- **2026-12-18 TR-15.4 进展与收口（Task 15 完成登记）**:
+  - `docs/operations.md` 第 9 节新增 Task 15 命令手册与演练记录，覆盖 SQLite 升级、在线备份、隔离恢复、PG v2/0060 升级、SQLite→PG 迁移、PG19 分区维护以及管理员 HTTP 巡检。
+  - 实际执行：SQLite 空库升级连续两次成功；`backup` 输出 `SQLite 备份完成`；恢复库再次迁移并从备份生成第二个校验备份成功；恢复库启动后管理员登录、创建仓库、触发巡检返回 `balanced=true, issues_total=0`，`runs` 查询返回同一条记录且 `total=1`。
+  - 实际执行：PG19 一次性库上通过 `PgMigrator` 应用到版本 60，分区预建/写入/卸载/滚动维护测试通过；`migrate-to-pg` 核心流程连续迁移两次，第二次写入 0 行。
+  - 自评 **4/5**，达到 TR-15.4 阈值 **>=4**，不登记为 5/5：本机没有 `psql`/`pg_dump`/`pg_restore`/Docker，PG 物理备份/恢复命令只写入手册而未实际执行；空库无仓库时巡检返回 `FORBIDDEN` 属预期边界；SQLite 特有兼容表若有数据需要人工映射。
+  - Task 15 按 TR-15.1～TR-15.4 验收口径完成。描述中的月结巡检、“已审核单据 vs 执行/成本流水”维度、SQLite 低峰 VACUUM 作业和 PG 物理备份演练仍作为后续增强，不伪装为本轮已验证成果。
+  - 收口复验：`cargo fmt --all -- --check`、`cargo check -p jxc-infrastructure --no-default-features --features sqlite`、`cargo check --workspace --all-features`、`cargo test -p jxc-domain --test architecture_boundaries -- --test-threads=1`、`cargo test --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`git diff --check` 全部通过；三个 PG 一次性库测试（巡检、PG19 分区、SQLite→PG 迁移）以 `--ignored --test-threads=1` 串行通过。
 
 ## Task 16: 整合 Web 导航、移动作业与视觉/交互回归
 - **Status**: `pending`

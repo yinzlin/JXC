@@ -10,6 +10,8 @@ mod handlers;
 mod importer;
 mod rate_limit;
 mod routes;
+#[cfg(all(feature = "sqlite", feature = "postgres"))]
+mod sqlite_to_pg;
 mod state;
 #[cfg(feature = "embedded-web")]
 mod web;
@@ -33,6 +35,8 @@ async fn main() -> Result<()> {
         match sub {
             "backup" => return backup::run(&arguments[1..]).await,
             "import" => return importer::run(&arguments[1..]).await,
+            #[cfg(feature = "postgres")]
+            "migrate-to-pg" => return sqlite_to_pg::run(&arguments[1..]).await,
             _ => {}
         }
     }

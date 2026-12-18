@@ -183,7 +183,7 @@ fn only_composition_and_maintenance_cli_entrypoints_use_database_adapters() {
     // `backup` and `importer` are standalone CLI entrypoints, not HTTP request
     // handlers. They intentionally open SQLite directly for offline
     // maintenance; all runtime HTTP adapters are assembled in composition.rs.
-    let maintenance_cli = ["backup.rs", "importer.rs"];
+    let maintenance_cli = ["backup.rs", "importer.rs", "sqlite_to_pg.rs"];
     for (path, text) in source_texts(&root, "jxc-server") {
         let file_name = path
             .file_name()

@@ -241,3 +241,77 @@ docker compose -f docker/compose.prod.yaml config --quiet
 ```
 
 数据库测试和 k6 的前置条件见 [README](../README.md) 与上文。PostgreSQL 主数据/库存/单据等 ignored 测试设置 `JXC_INFRA_TEST_DATABASE_URL` 且数据库名以 `_test` 结尾后，必须使用 `--test-threads=1` 串行执行（各用例会重置 `public` schema）：`cargo test -p jxc-infrastructure --no-default-features --features postgres --test postgres -- --ignored --test-threads=1`。2026-12-16 本机 PG19 / `jxc_infra_test` 已验证 postgres 16/16、stock_bill_pg_v2 5/5 及 ledger/reservation/reconciliation/expiry/external-mapping/food/schema/foundation/opening 对应 PG 场景（11 个测试文件合计 31 个 ignored 场景）；设置 `JXC_TEST_DATABASE_URL`（同样必须指向 `_test` 库）后，`cargo test -p jxc-server --no-default-features --features postgres --test api_e2e -- --ignored --test-threads=1` 也已在真实双 server 副本下通过。Docker/Compose 发布形态、Windows 单 exe 全流程和大数据量 k6/EXPLAIN 仍需在具备条件的环境另行验收；k6 种子缺口见第 6 节。SQLite 回归覆盖主数据、桥接、审计、统一单据、预占、对账、分类删除/排序、并发同键创建和完整库存重放矩阵。所有命令必须保留退出码和原始输出；不能以“文件存在”代替运行证据。
+
+## 9. Task 15 运维演练记录（2026-12-18）
+
+### 9.1 SQLite 升级、备份、恢复、巡检
+
+以下命令在仓库根目录的 Git Bash 中实际执行，退出码均为 0。演练用最小内嵌 Web 产物只用于满足 `windows-single` 的构建校验，不代表 Web 发布验收。
+
+```bash
+mkdir -p .ops-rehearsal/web-dist
+# .ops-rehearsal/web-dist/index.html 为最小占位页
+JXC_WEB_DIST=e:/JXC/.ops-rehearsal/web-dist \
+  cargo build -p jxc-server --no-default-features --features sqlite,embedded-web
+
+# 升级：空库迁移连续执行两次，第二次仍应成功
+JXC_PROFILE=windows-single SQLITE_PATH=.ops-rehearsal/rehearsal.db \
+  WEB_MODE=embedded RATE_LIMIT_MODE=local RUN_MIGRATIONS=true MIGRATE_ONLY=true \
+  BOOTSTRAP_ADMIN_PASSWORD='OpsRehearsal!2026' ./target/debug/jxc-server.exe
+
+# 在线备份：VACUUM INTO + quick_check + 备份文件二次校验
+./target/debug/jxc-server.exe backup \
+  --database .ops-rehearsal/rehearsal.db --output .ops-rehearsal/backup.db
+
+# 恢复演练：复制到隔离路径，再用迁移入口打开并再次备份校验
+cp .ops-rehearsal/backup.db .ops-rehearsal/restored.db
+JXC_PROFILE=windows-single SQLITE_PATH=.ops-rehearsal/restored.db \
+  WEB_MODE=embedded RATE_LIMIT_MODE=local RUN_MIGRATIONS=true MIGRATE_ONLY=true \
+  BOOTSTRAP_ADMIN_PASSWORD='OpsRehearsal!2026' ./target/debug/jxc-server.exe
+./target/debug/jxc-server.exe backup \
+  --database .ops-rehearsal/restored.db --output .ops-rehearsal/restored-check.db
+
+# 巡检：在恢复库上启动服务，登录后创建仓库，再触发日检并查询记录
+JXC_PROFILE=windows-single SQLITE_PATH=.ops-rehearsal/restored.db \
+  WEB_MODE=embedded RATE_LIMIT_MODE=local RUN_MIGRATIONS=true \
+  BOOTSTRAP_ADMIN_PASSWORD='OpsRehearsal!2026' HOST=127.0.0.1 PORT=3210 \
+  ./target/debug/jxc-server.exe
+curl -sS -c .ops-rehearsal/cookies.txt -H 'Content-Type: application/json' \
+  -X POST http://127.0.0.1:3210/api/auth/login \
+  --data '{"username":"admin","password":"OpsRehearsal!2026"}'
+curl -sS -b .ops-rehearsal/cookies.txt -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: ops-warehouse-2' -X POST http://127.0.0.1:3210/api/warehouses \
+  --data '{"code":"OPS-W","name":"Ops Warehouse","address":null}'
+curl -sS -b .ops-rehearsal/cookies.txt -H 'Idempotency-Key: ops-recon-run-3' \
+  -X POST http://127.0.0.1:3210/api/v2/reconciliation/run
+curl -sS -b .ops-rehearsal/cookies.txt \
+  'http://127.0.0.1:3210/api/v2/reconciliation/runs'
+```
+
+实际结果：两次 `MIGRATE_ONLY` 均输出 `database migrations completed`；备份输出 `SQLite 备份完成`；恢复库再次迁移和备份均成功；巡检返回 `balanced=true, issues_total=0`，`runs` 查询返回同一条记录，`total=1`。注意空库没有任何仓库时巡检会因无可巡检范围返回 `FORBIDDEN`，这是预期边界，需先建立至少一个有效仓库。
+
+### 9.2 PostgreSQL 升级、迁移与分区维护
+
+```bash
+# 生产 PG 升级：由独立 migrate 服务执行，API 进程保持 RUN_MIGRATIONS=false
+DATABASE_URL='postgres://.../jxc_prod' JXC_PROFILE=server \
+  RUN_MIGRATIONS=true MIGRATE_ONLY=true ./target/debug/jxc-server.exe
+
+# SQLite→PG 离线迁移（源库只读，目标库需为专用库）
+./target/debug/jxc-server.exe migrate-to-pg \
+  --database .ops-rehearsal/rehearsal.db \
+  --database-url "$JXC_INFRA_TEST_DATABASE_URL" --batch-size 500
+
+# PG19 滚动分区维护
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f scripts/pg19/partition-maintenance.sql
+
+# PG 物理备份与恢复（生产环境执行；本机演练环境缺少客户端，未实际执行）
+pg_dump -Fc --no-owner "$DATABASE_URL" -f jxc-prod.dump
+pg_restore --clean --if-exists --no-owner -d "$DATABASE_URL" jxc-prod.dump
+```
+
+实际执行证据：0060 迁移在 `PG_VERSION=19.0 / server_version_num=190000` 的一次性库上通过 `PgMigrator` 应用；分区测试验证预建重复执行、分区写入读回、过期分区 `DETACH` 与滚动维护 JSON 输出。`migrate-to-pg` 的核心流程由 server 二进制的 ignored 测试连续执行两次，第二次写入 0 行；UUID、行数、`stocks`/`stock_flows`/`stock_cost_flows` 的定点汇总一致。当前演练机没有 `psql`、`pg_dump`、`pg_restore` 或 Docker，因此 `psql` 脚本入口和 PG 物理备份/恢复命令**未实际演练**，不能按 5/5 登记。
+
+### 9.3 TR-15.4 自评
+
+自评 **4/5**：SQLite 备份/恢复/升级/巡检命令、PG v2 升级与 0060 分区维护、SQLite→PG 迁移流程均已实际执行；PG 物理备份/恢复因缺少 PG 客户端未演练，因此不宣称达到 5/5。若要提升到 5/5，需要在具备 `pg_dump`/`pg_restore` 的 PG19 环境按 9.2 命令完整演练，并保留退出码、转储文件哈希和恢复后校验输出。

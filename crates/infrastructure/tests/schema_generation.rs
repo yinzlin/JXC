@@ -88,7 +88,7 @@ async fn concurrent_postgres_migrations_and_generation_checks_agree_on_v2_databa
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(version, 59);
+    assert_eq!(version, 60);
     let generation: i32 =
         sqlx::query_scalar("SELECT generation FROM _jxc_schema_generation WHERE id=1")
             .fetch_one(&pool)
