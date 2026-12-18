@@ -1238,13 +1238,36 @@ impl ApiClient {
         .await
     }
 
-    pub async fn balances_page(
+    /// v2 库存台账余额：单据执行写入 stocks，旧汇总表不会同步，因此页面改读此端点。
+    /// 端点只返回当前页数组，额外探测下一页以驱动分页控件。
+    pub async fn stock_balances_v2_page(
         &self,
         limit: i64,
         offset: i64,
-    ) -> Result<Page<StockBalanceDto>, String> {
-        self.list_page("/api/inventory/balances", "", limit, offset)
-            .await
+    ) -> Result<(Vec<StockBalanceV2Dto>, i64), String> {
+        let items: Vec<StockBalanceV2Dto> = self
+            .send(
+                Method::GET,
+                &format!("/api/v2/stocks?limit={limit}&offset={offset}"),
+                None,
+                true,
+            )
+            .await?;
+        let mut total = offset + items.len() as i64;
+        if items.len() as i64 == limit {
+            let next: Vec<StockBalanceV2Dto> = self
+                .send(
+                    Method::GET,
+                    &format!("/api/v2/stocks?limit=1&offset={}", offset + limit),
+                    None,
+                    true,
+                )
+                .await?;
+            if !next.is_empty() {
+                total += 1;
+            }
+        }
+        Ok((items, total))
     }
 
     pub async fn cost_layers(

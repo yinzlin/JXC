@@ -842,13 +842,16 @@ td small { display: block; margin-top: 4px; color: var(--muted); }
 
 @media (max-width: 760px) {
     .scan-input-row { grid-template-columns: 1fr; }
-  .app-shell, .app-shell.sidebar-collapsed { grid-template-columns: 1fr; }
+  .app-shell, .app-shell.sidebar-collapsed {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
+  }
   .sidebar { position: static; height: auto; padding: 12px; }
   .sidebar-header { min-height: auto; padding-bottom: 10px; }
   .brand { padding: 0; }
   .app-shell.sidebar-collapsed .sidebar-header { justify-content: space-between; }
   .app-shell.sidebar-collapsed .sidebar-identity { display: block; }
-  .sidebar-nav { display: grid; max-height: 46vh; overflow-y: auto; }
+  .sidebar-nav { display: grid; max-height: 32vh; overflow-y: auto; }
   .app-shell.sidebar-collapsed .sidebar-nav { display: flex; overflow-x: auto; justify-content: flex-start; }
   .nav-flyout { position: fixed; top: auto; right: 12px; bottom: 12px; left: 12px; width: auto; max-width: none; max-height: 46vh; z-index: 1000; }
   .app-shell.sidebar-collapsed .nav-item { width: 48px; flex: 0 0 48px; }

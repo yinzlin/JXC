@@ -18,7 +18,7 @@ enum InventoryTab {
 pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Element {
     let mut tab = use_signal(|| InventoryTab::Balances);
     let mut revision = use_signal(|| 0_u64);
-    let mut balances = use_signal(Vec::<StockBalanceDto>::new);
+    let mut balances = use_signal(Vec::<StockBalanceV2Dto>::new);
     let mut movements = use_signal(Vec::<StockMovementDto>::new);
     let mut expiring = use_signal(Vec::<ExpiringStockV2Dto>::new);
     let mut release_audits = use_signal(Vec::<ExpiredReleaseAuditDto>::new);
@@ -55,10 +55,14 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
         error.set(None);
         spawn(async move {
             let api = ApiClient::new();
-            if let Err(message) = api.balances_page(20, offset).await.map(|page| {
-                balance_total.set(page.total);
-                balances.set(page.items)
-            }) {
+            if let Err(message) =
+                api.stock_balances_v2_page(20, offset)
+                    .await
+                    .map(|(items, total)| {
+                        balance_total.set(total);
+                        balances.set(items)
+                    })
+            {
                 error.set(Some(message));
                 loading.set(false);
                 return;
@@ -75,13 +79,13 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
             if let Ok(page) = api.warehouses("").await {
                 warehouses.set(page.items);
             }
-            if active_tab == InventoryTab::Expiring {
-                if let Ok(items) = api.expiring_stocks(30).await {
-                    expiring.set(items);
-                }
-                if let Ok(items) = api.skus().await {
-                    skus.set(items);
-                }
+            if let Ok(items) = api.skus().await {
+                skus.set(items);
+            }
+            if active_tab == InventoryTab::Expiring
+                && let Ok(items) = api.expiring_stocks(30).await
+            {
+                expiring.set(items);
             }
             if active_tab == InventoryTab::Reconciliation {
                 match api.reconcile_stocks(None).await {
@@ -109,7 +113,7 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
         div { class: "panel-header",
             div {
                 h3 { "库存余额与台账" }
-                span { class: "muted", "余额直接读取汇总表，台账按时间倒序分页" }
+                span { class: "muted", "余额读取 v2 库存台账快照，台账按时间倒序分页" }
             }
             if user.can_manage_inventory() {
                 button { class: "primary", onclick: move |_| show_adjust.set(true), "库存调整" }
@@ -139,14 +143,15 @@ pub fn InventoryPage(user: CurrentUser, on_notice: EventHandler<String>) -> Elem
         } else if tab() == InventoryTab::Balances {
             div { class: "table-wrap",
                 table {
-                    thead { tr { th { "商品" } th { "仓库" } th { "可用库存" } th { "更新时间" } } }
+                    thead { tr { th { "SKU" } th { "仓库" } th { "批次" } th { "可用库存" } th { "成本金额" } } }
                     tbody {
                         for item in balances() {
-                            tr { key: "{item.product_id}-{item.warehouse_id}",
-                                td { strong { {product_name(&products(), item.product_id)} } }
+                            tr { key: "{item.id}",
+                                td { strong { {sku_code(&skus(), item.sku_id)} } }
                                 td { {warehouse_name(&warehouses(), item.warehouse_id)} }
-                                td { span { class: if item.quantity < Decimal::ZERO { "tag red" } else { "tag green" }, "{item.quantity}" } }
-                                td { {item.updated_at.format("%Y-%m-%d %H:%M:%S").to_string()} }
+                                td { {batch_label(&item.batch_no)} }
+                                td { span { class: if item.available_quantity.starts_with('-') { "tag red" } else { "tag green" }, "{item.available_quantity}" } }
+                                td { "{item.total_amount}" }
                             }
                         }
                     }

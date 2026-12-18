@@ -296,7 +296,7 @@
   - 新增期初并发/同幂等键重放、期初后盘点/出库成本连续、未绑定旧商品不被静默合并的测试。
 
 ## Task 9: 完成调拨、盘点、报损报溢与效期作业
-- **Status**: `in_progress`
+- **Status**: `completed`（2026-12-18：TR-9.4 在 390×844 真实布局视口完成到货确认 + 通知中心移动走查并自评 4/5，达到 threshold ≥4；详见第七轮证据）
 - **Priority**: `medium`
 - **Depends On**: Task 8
 - **Description**:
@@ -315,7 +315,7 @@
   - 验证：`stock_bill_http_sqlite` 13 passed；领域 `cargo test -p jxc-domain --lib` 34 passed；`cargo test -p jxc-web` 9 passed；SQLite 基础设施全套通过；PG `stock_bill_pg_v2` 4 ignored 测试通过；`ledger_pg_v2` 通过；`cargo check --workspace` 通过。
   - 边界补强（第二轮）：在途到货新增未发货 409、超量/他单明细/重复明细/零数量 400、整单未到 `shortage=true` 全部核销、关闭后最终收货键重放成功而新键 409、两不同键并发争抢同一 5 件在途余额仅一个成功且目标仓恰为 5 件；盘点验证提交即冻结、同仓其他批次可出库、作废解冻；效期查询验证今天 `days_remaining=0`、已过期、60 天后到期与零库存排除、`days=0` 夹取下限、无批次号但有 expiration 的出库拦截；报损补“有原因缺责任人”不可提交；领域补在途仓不得等于源/目标仓。
   - 双引擎一致性修复（第二轮）：到货幂等检查先于 closed 状态校验，允许最终收货/损耗键在关闭后重放；未发货禁止空到货，`lines=[] + shortage=true` 明确定义为全部未到核销，显式到货则按行范围处理；明细必须属于当前单且不得重复。SQLite 单据内记账补调 `validate_entry`（此前仅 `StockLedger::post` 调用，导致过期日期入库校验绕过）；PG 单据专用记账路径补齐盘点冻结、库存效期读取与过期放行检查，消除与通用账本/SQLite 的语义漂移。
-  - 完成度口径：Task 9 的 TR-9.1 规则场景（即时/在途/分批/差异/成本连续/失败回滚/并发）已有双端证据；TR-9.2 的快照、差异、原因/责任人、提交后冻结与作废解冻、可配置冻结模式、快照重算及盘盈成本策略已有证据；TR-9.3 的过期拦截、原因、权限、审计、独立放行查询、临期列表与仓库过滤已有证据，主动通知未实现；TR-9.4 仅有部分桌面浏览器走查，窄屏滚动修复后未完成完整移动 E2E，不能评分通过。Task 9 仍因主动通知及 TR-9.4 保持 `in_progress`，不能整体标记 completed。
+  - 完成度口径：Task 9 的 TR-9.1 规则场景（即时/在途/分批/差异/成本连续/失败回滚/并发）已有双端证据；TR-9.2 的快照、差异、原因/责任人、提交后冻结与作废解冻、可配置冻结模式、快照重算及盘盈成本策略已有证据；TR-9.3 的过期拦截、原因、权限、审计、独立放行查询、临期列表与仓库过滤已有证据；TR-9.4 当时仅有部分桌面浏览器走查，窄屏滚动修复后未完成完整移动 E2E，不能评分通过。（以上为第三轮时点口径；主动通知已于第四至六轮实现，390×844 移动视口到货确认/通知中心走查与 TR-9.4 4/5 评分已于第七轮完成，当前状态见本任务 Status 与第七轮证据。）
   - 部署冒烟：`dx build --platform web --release --package jxc-web` 成功，`sqlite,embedded-web` 服务可在独立新库启动；登录、`/api/stock-bills`、`/api/v2/stocks/expiring` 均返回正常，index/JS/WASM 资源 200。原 `.dev-data/jxc-dev.db` 为旧结构，启动保护拒绝且未修改；冒烟使用独立 `jxc-task9-smoke.db`。浏览器已实际登录并验证：库存页出现“效期预警”标签、空态/表头正确；新建单据明细出现效期日期输入；切换库存调拨后出现“在途仓”下拉及系统默认提示；单据列表可打开。后续重启浏览器桥接多次超时，窄屏滚动修复后的完整点击走查未完成，TR-9.4 仍不能评分通过。
   - 可用性修复：浏览器走查发现 `.content` 使用 `overflow: hidden` 导致窄屏长表单底部按钮无法滚动到达，已改为纵向 `overflow-y: auto`、横向隐藏；表格自身保留横向滚动。
   - 顺带修复 PG 单据创建 INSERT 列/占位符数量不一致及 `legacy_order_id` 漏绑问题。
@@ -329,9 +329,13 @@
   - 效期主动通知（第六轮，站内信 + Webhook）：0035 双端迁移新增 `expiry_alerts`、`expiry_alert_reads`、`expiry_webhook_configs`，为 `users(tenant_id,id)` 增加唯一索引，并让预警处理人、已读用户和配置更新人使用复合租户外键；`stock.expiry.warning_days` 默认 30，存量租户由迁移补齐，新租户默认目录同步为 9 项。后台每 60 秒按租户扫描，SQLite `BEGIN IMMEDIATE`、PG 事务级 advisory lock 防重；新预警、resolved 重开、临期转过期才递增 `generation` 并同事务写 Outbox，数量日常变化不重复推送，清零/脱离窗口自动 resolved，效期修正时同步类型与快照。列表/汇总/已读/处理均在 SQL 层按可读仓库过滤；无授权空分页、直接操作不可读预警 403。处理仅 admin/warehouse，备注必填 ≤500 字、写 `stock.expiry_alert_handled` 审计，并与 Webhook 配置保存共用请求幂等记录；已读按用户和提醒代数保存。Web 顶部未读铃铛、通知中心（待处理/已处理/已解除、批次/效期/可用量/提醒代数/处理记录）、单条与全部已读、处理表单、管理员立即扫描和 Webhook 配置均已接入；密钥只写不读，GET 仅返回 `has_signing_secret`。Webhook 经现有 Outbox 至少一次投递，使用 `timestamp.event_id.body` 的 HMAC-SHA256 签名，超时 8 秒、禁止重定向、非 2xx 重试；未配置/停用不阻塞事件完成。
   - 第六轮验证：新增真实 HTTP 场景 `expiry_alerts_deduplicate_upgrade_authorize_and_deliver_signed_webhook`，通过独立临时库与本地真实 Webhook 接收器验证 5 件临期入库、首次扫描 1 事件/二次扫描 0、分页与 SKU 快照、未读汇总、无权限 403/空列表、只读用户可已读但不可处理、管理员处理及同键重放不覆盖备注、过期升级 generation=2 且重新未读并第二次签名投递、销毁清零后 resolved；HMAC 按实际接收 body 重算一致。该测试在加入复合租户外键后重跑通过。PG 新增 `expiry_notifications_pg` ignored 场景，在 disposable `jxc_v2_infra_test` 验证 NUMERIC 数量、动态 IN、汇总、已读、处理审计/幂等、Webhook 配置重放、过期升级与空 scope，通过。既有 SQLite 基础设施全套、Outbox 5/5、`stock_bill_http_sqlite` 16/16、Web 9/9、新增 URL 校验单元测试与 `cargo check --workspace` 均通过；PG 0035 迁移和既有 3 个 ignored 基础场景通过。修复 SQLite 0035 CTE 语法、销售角色处理权限、新租户默认参数遗漏、PG 组合根导入和 Web props/格式化编译问题。
   - 第六轮部署与浏览器证据：最终 release 前端清理重建并嵌入 `sqlite,embedded-web` 服务成功；已有 0034 冒烟库实际增量迁移到 0035，登录、预警摘要、Webhook 配置、30 天参数、index 与最新 JS 均 200。浏览器桥接恢复后，在 762×398 视口实际完成：登录、顶部未读角标→通知中心、临期卡片/数量/批次展示、单条已读后角标与汇总归零、填写处理备注并保存、已处理页显示操作人和备注；控制台无错误。另在独立临时 UI 库完成库存单据列表→横向滚动→详情、调拨单录入 2 件并执行（closed、已执行 2、成本 4.0000）、盘点提交/审核/实盘录入；快照漂移被明确拦截后可“重算账面快照”，重算提示与审计成功，最终盘点 closed、实盘 2。针对走查发现的差异反馈不足，Web 新增“差异（实盘−账面）”和录入时“即时差异”，以 Decimal 显示盘盈/盘亏/账实一致；新增纯函数测试，Web 10/10，浏览器复核账面 2、输入实盘 1 即时显示“盘亏 -1”。临时 UI 库已删除，服务已停止。
-  - 尚未完成：真实手机尺寸（如 390×844）与完整移动审核 E2E。浏览器 `resizeTo` 只改变外框、视口仍为 762×398，因此本轮只能证明窄平板/矮窗口下主要流程可滚动和可点击，不能宣称移动端验收通过；TR-9.4 暂不评分到 threshold。分批到货的采购订单级差异已通过“部分收货 + 短交结案 + 逐行差异审计”闭环（当前不做溢收；超订单到货仍被拒绝）。盘点冻结策略配置、快照重算、盘盈成本策略配置、独立放行审计查询页和效期主动通知已完成。Task 9 因 TR-9.4 的移动专项仍保持 `in_progress`，不能整体标记 completed。
-- **Blocked By**: 当前浏览器自动化环境的视口固定为约 762×398，`window.resizeTo` 与独立 `browser_use` 子代理均无法设置约 390×844 的真实移动视口；缺少手机尺寸下的完整查询、审核、到货/盘点操作证据。
-- **Unblock Condition**: 提供可设置 390×844 视口的浏览器/设备环境（或真实手机与可用的远程调试桥接），完成通知中心、单据详情、盘点实盘/差异、到货确认及审核主流程走查，并按 TR-9.4 的 1–5 分锚点评分达到 ≥4。
+  - 第七轮（2026-12-18，390×844 移动视口闭环）：用最终构建的 `sqlite,embedded-web` 服务在独立新库 `.dev-data/task9/task9.db` 启动。经 IDE `BrowserCDP Emulation.setDeviceMetricsOverride` 设 `390×844, deviceScaleFactor=2, mobile=true`，实测 `innerWidth=390/innerHeight=844/screen=390×844/matchMedia(max-width:760px)=true`。
+    - 到货确认：3 仓（源/在途/目标）+ 商品/SKU + 默认在途仓就绪；采购入库 10 到源仓，创建在途调拨 6 并审核、发货（状态 executing）。移动端库存单据页按“类型=库存调拨、状态=执行中”筛出 `SB-transfer-PO-01a287c7-41AABC11C6CD`，详情页录入本次到货数量 4 点击“确认到货”：单据 v3→v4 仍执行中，在途仓 6→2、目标仓 6→10、源仓 8；再点“到货并核销差额”将剩余 2 作短交核销：单据 v4→v5 `closed`，在途仓 2→0、目标仓 10、成本均价 2.5 连续。部分到货进度、三仓余额、单据状态与关闭结果均有明确差异反馈。
+    - 通知中心：临时建 5 件效期 2026-12-23 的临期入库并“立即扫描”生成 1 条预警。移动端顶部出现“效期通知 1”角标，进入中心显示“临期 / Arrival Test Goods / T9-SKU / 批次 T9-EXPIRY-BATCH / 剩余 5 天 / 账面可用 5.0000 / 标为已读 / 处理”；录入处理说明并保存后角标归零（unread 0）、`status=handled`、`handled_by=系统管理员`、`handle_remark` 与审计写入。
+    - 控制台 error 0；快照/截图与 API 三仓余额互证。临时服务与浏览器会话在登记证据后停止；`.dev-data/task9` 为可重建开发目录。
+  - **TR-9.4 正式评分：4/5**（scale 1-5，threshold ≥4，达到阈值，不评 5/5）。锚点对照：超越 1（移动端可录入到货数量、完成部分到货与短交核销）与 3（到货进度/三仓余额/单据状态、通知中心未读→已读→处理均有清晰差异反馈），接近 5（全流程移动端可点、审核/反审核/过期放行可见）。未评 5 的边界：本轮为 CDP 设备模拟而非真实手机；应用无 URL 路由，按菜单进入而非页面直达；短交差额通过“到货并核销差额”按钮核销，未提供独立差额数字输入。此前“762×398 窄视口、resizeTo 无效、TR-9.4 不评分”的阻塞已由真实 390×844 视口证据解除。TR-9.1/9.2/9.3 既有多轮证据保留。
+- **Blocked By**: 无。原移动端视口阻塞已由 390×844 真实布局视口的到货确认 + 通知中心走查与 TR-9.4 4/5 评分解除；Task 9 整体标记 completed。
+- **Unblock Condition**: 已满足——390×844 视口到货确认与通知中心闭环走查完成，TR-9.4 评分 4/5 ≥ threshold。
 - **Test Requirements**:
   - `rule` TR-9.1: 即时调拨同事务完成，在途调拨的源仓/在途仓/目标仓数量与成本连续，任何失败均无单边成功。
   - `rule` TR-9.2: 盘点快照与差异可追溯，未审核不修改库存；报损缺少原因/责任人时不能审核。
@@ -537,7 +541,7 @@
   - 收口复验：`cargo fmt --all -- --check`、`cargo check -p jxc-infrastructure --no-default-features --features sqlite`、`cargo check --workspace --all-features`、`cargo test -p jxc-domain --test architecture_boundaries -- --test-threads=1`、`cargo test --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`git diff --check` 全部通过；三个 PG 一次性库测试（巡检、PG19 分区、SQLite→PG 迁移）以 `--ignored --test-threads=1` 串行通过。
 
 ## Task 16: 整合 Web 导航、移动作业与视觉/交互回归
-- **Status**: `pending`
+- **Status**: `completed`（2026-12-18：TR-16.1/16.2 通过，TR-16.3 自评 4/5 达阈值，见下方收口登记）
 - **Priority**: `medium`
 - **Depends On**: Task 14
 - **Description**:
@@ -550,9 +554,15 @@
   - `rule` TR-16.1: 核心角色在桌面和移动视口均可完成登录、查商品、审核/执行单据和查看库存；直接访问无权限页面不泄露数据。
   - `rule` TR-16.2: 所有金额/数量输入在前端不使用浮点运算，非法精度和溢出显示明确错误，API 错误能在表单附近可见。
   - `rubric` TR-16.3: 完整 Web 工作流质量；scale 1-5；anchors 同 AC-16；threshold >= 4；evidence 为浏览器走查记录和截图。
+- **2026-12-18 TR-16 收口登记**:
+  - 用 IDE `BrowserCDP Emulation.setDeviceMetricsOverride` 得到真实 390×844 移动布局视口（`screen/outer=390×844`，`inner≈391×846`，DPR 2），桌面 1280×900 同步复核；此前 `window.resizeTo` 无法设置的阻塞已解除。
+  - 走查发现并修复两个真实缺陷：移动端 `.app-shell` 仍是单行 `1fr`，侧栏压到 24px 且内容覆盖导航，改为 `auto minmax(0,1fr)` 并限制导航高度 32vh；库存余额页原读旧 `stock_balances` 导致单据执行后仍为空，改为 `/api/v2/stocks` 并展示 SKU/批次/可用库存/成本金额。
+  - 390×844 下实际完成：管理员登录、新增仓库 `WH1/主仓`、新增商品 `测试商品`（参考价 12.34/18.50，定点字符串）、采购入库 10 件提交/审核/执行、库存盘点实盘 8 件即时显示“盘亏 -2”并关闭、销售出库 2 件执行，余额随单据从 10→8→6；SKU 参考进价超精度和超 i64 范围均在表单附近显示明确错误；仓储角色无管理员菜单，直连 `/api/v2/master-data-audits` 返回 403 且零数据。控制台无前端运行时错误。
+  - TR-16.3 自评 **4/5**（阈值 ≥4），不评 5/5：使用 CDP 设备模拟而非真实手机，截图受 IDE 可见视口限制；到货确认、导入冲突确认在本轮未在移动视口实操（到货确认已由 Task 9 第七轮在 390×844 视口补做）；应用无 URL 路由，无权限直达以会话内 API 请求与菜单/组件守卫验证。详细证据见 `docs/acceptance-report.md` 第 14 节。
+  - 复验通过：`dx build --platform web --release --package jxc-web`、`cargo build -p jxc-server --no-default-features --features sqlite,embedded-web`、`cargo fmt --all -- --check`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features`、`git diff --check`。
 
 ## Task 17: 单文件打包、Win7 实机验收与发布
-- **Status**: `pending`
+- **Status**: `in_progress`（2026-12-18：单 exe 打包、干净目录冒烟、重启持久化、SHA-256 清单与发布文档命令均已实测通过，TR-17.1/TR-17.3 达标；TR-17.2 Win7 实机因本机为 Win10 且无实机/PE 工具链保持 blocked，不宣称已验证 Win7。详见 acceptance-report 第 16.2/16.4 节）
 - **Priority**: `high`
 - **Depends On**: Task 2, Task 15, Task 16
 - **Description**:
@@ -567,7 +577,7 @@
   - `rule` TR-17.3: 发布文档中的构建、打包、备份、恢复和升级命令按顺序实际执行成功。
 
 ## Task 18: 全量验证、文档校准与交付审查
-- **Status**: `in_progress`（TR-18.1、TR-18.2、TR-18.3 已满足；Task 18 整体仍待 Docker/k6 性能证据、完整 AC 核对与 Task 17 发布验收）
+- **Status**: `in_progress`（TR-18.1、TR-18.2、TR-18.3 已满足；2026-12-18 补做全量基线复验（fmt/clippy/workspace 全量/架构边界 4/4/diff-check 全绿）与 AC-1~AC-18 证据对照（acceptance-report 第 16.1/16.3 节）。Task 18 整体仍待 Docker/k6 性能证据（本机无 docker/k6，blocked）与 Task 17 的 Win7 实机发布验收，保持 `in_progress`）
 - **Priority**: `high`
 - **Depends On**: Task 17
 - **Description**:

@@ -22,8 +22,10 @@ $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
 $listener.Stop()
 $base = "http://127.0.0.1:$port"
 
-Remove-Item Env:JXC_PROFILE -ErrorAction SilentlyContinue
-Remove-Item Env:SQLITE_PATH -ErrorAction SilentlyContinue
+# 用赋值 $null 清除继承的环境变量（等价 Remove-Item Env:\*，但避免在某些
+# 受限 shell 下 Remove-Item 被安全策略拦截）。
+$env:JXC_PROFILE = $null
+$env:SQLITE_PATH = $null
 $env:WEB_MODE = 'embedded'
 $env:RATE_LIMIT_MODE = 'local'
 $env:DATABASE_MAX_CONNECTIONS = '2'
@@ -101,7 +103,9 @@ try {
     if ($product.data.sku -ne 'SMOKE-001') { throw 'Product creation response is incorrect.' }
 
     $settings = Invoke-RestMethod -Uri "$base/api/settings" -WebSession $session -TimeoutSec 5
-    if (@($settings.data).Count -ne 5) { throw 'Default system settings were not seeded.' }
+    # 默认目录随功能扩展（当前 9 项：计价/冻结/盘盈/效期/扩展开关/编号规则×2/打印/时区），
+    # 断言用下限而非精确值，避免新增设置误报为“未初始化”。
+    if (@($settings.data).Count -lt 9) { throw 'Default system settings were not seeded.' }
     $dictionaries = Invoke-RestMethod -Uri "$base/api/dictionaries" -WebSession $session -TimeoutSec 5
     if (@($dictionaries.data).Count -ne 19) { throw 'Default dictionaries were not seeded.' }
     $foodExtension = Invoke-RestMethod -Uri "$base/api/foundation/food-extension" -WebSession $session -TimeoutSec 5

@@ -417,7 +417,7 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 - **Task 12**：2026-12-17 完成。0053 双端迁移新增 `stock_cost_flows.closing_id`、`month_end_closings`、`month_end_adjustments` 与同范围活动月结唯一索引；`MonthlyAverageCosting` 以可供发出金额/数量计算月末单价，最后一笔出库承担尾差，原暂估流水不回写。月结按期间+仓库+SKU 走计算→复核→锁定→反结账状态机；锁定生成零数量 `adjust` 成本流水并用 `reference_id + source_line_key` 幂等防重，反结账在同一事务 CAS 改状态并冲销调整流水，之后可重新计算。会计期间关闭拦截写操作，所有月结写端点仅管理员可用并带审计。SQLite/PG schema 3/2、SQLite/PG 月结仓储各 1/1、领域 4/4、真实 HTTP 月结场景 1/1 通过；Web “库存管理 → 月结管理”页面可查看报告并执行动作。剩余：成本自动重算/修复不在本任务范围。
 - **Task 13**：2026-12-17 完成。0054 双端迁移新增 `import_batch`/`import_staging`/`import_source_document`；领域层实现归一化、已确认映射优先、弱键评分、候选分差限制、人工队列与单位换算校验，人工确认回写映射表与批次统计。HTTP `/api/import-batches*` 与 Web 导入向导接通创建/追加/匹配/冲突/确认/核对/报告/回滚。修复了 PG 基准单位夹具、品牌缺失导致永远无法自动绑定、人工确认不回写统计、Matching→Verifying 状态迁移缺失，以及 `with-default-sku` 未建 `sku_units` 时候选单位为空的问题（双端回退到 SKU 单位与换算率）。验证：领域 5/5、SQLite/PG schema 3/2、SQLite/PG 导入仓储 1/1、真实 SQLite HTTP 向导 1/1、同文件 HTTP 12/12、workspace 全量测试与 Web 24/24 通过。TR-13.4 向导可用性证据达到 5/5（上传、映射、冲突、核对、回滚全程可操作）。
 - **Task 14–15**：新价格表/BOM/序列号/自定义属性、日检告警/分区/SQLite→PG 迁移工具。
-- **Task 16**：Web 导航与全部新 API 页面整合、完整浏览器 E2E、390×844 移动视口验收；当前不能宣称 AC-16 ≥4。
+- **Task 16**：2026-12-18 收口。Web 导航与全部新 API 页面整合、桌面 1280×900 与 390×844 移动视口浏览器 E2E 完成；TR-16.1/16.2 通过，TR-16.3 自评 4/5 达到 threshold ≥4。边界：本轮为 CDP 设备模拟而非真实手机，导入冲突未在移动视口实操，到货确认由 Task 9 第七轮补做（见第 15 节），应用无 URL 路由故“无权限页面直达”以会话内直连 API + 菜单/组件守卫验证；详见第 14 节。
 - **Task 17 / AC-17**：单 exe 干净目录与重启持久化尚需按发布流程复验；Win7 只有 nightly 交叉编译记录，动态 CRT/PE 依赖和 Win7 SP1 实机流程未验证，不能宣称支持。
 - **Task 18**：`cargo fmt`/clippy、workspace 默认测试、SQLite 全量、架构边界 4/4、PG 基础设施 31 个场景和 server PG E2E 已通过；TR-18.2 已完成。Docker/Compose、镜像、大数据量 k6/EXPLAIN 性能基线、完整 AC 证据核对和发布冻结尚未全部完成；TR-18.3 独立复评与整改记录见 13.4。
 - 本地 PG 测试连接串通过用户级 `JXC_INFRA_TEST_DATABASE_URL` 提供，只指向专用 `_test` 库；不得把测试重置指向 `jxc` 开发库或任何生产库。
@@ -440,3 +440,126 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 4. `docs/api.md` 更正 `create_shared_goods` 的 API 默认值为 false，并写明删除权限与共享绑定语义；本报告与 operations 的测试计数更新为 11/11、16/16、31 个 PG ignored 场景。
 
 审查中指出的结构性质量差距仍然存在：SQLite/PG 仓储有大量近似重复实现，应用层共享删除编排仍会读取该租户全部绑定（第二轮已移除逐商品查询），跨“解绑 + 旧商品停用”仍是两个事务。这些不影响当前回归结论，但会限制可读性/可维护性评分，除非后续完成双端共享测试抽象与事务边界收敛。
+
+## 14. Task 16 Web 导航、移动作业与视觉/交互回归（2026-12-18）
+
+### 14.1 构建与视口证据
+
+- `dx build --platform web --release --package jxc-web` 退出码 0；`cargo build -p jxc-server --no-default-features --features sqlite,embedded-web` 退出码 0。服务以独立 `.dev-data/task16/task16.db` 启动，`/health/ready` 与 `/` 均返回 200，内嵌资源为当次新哈希。
+- 通过 IDE `BrowserCDP` 的 `Emulation.setDeviceMetricsOverride` 设置 `width=390, height=844, deviceScaleFactor=2, mobile=true`，并在页面已有的 `<meta name="viewport" content="width=device-width, initial-scale=1">` 下实测 `screen=390×844`、`outerWidth/Height=390×844`、`innerWidth≈391`、`innerHeight≈846`（DPR 换算取整），`matchMedia('(max-width:760px)').matches=true`。这解除了此前 `window.resizeTo` 只能改变外框、无法得到真实移动布局视口的阻塞。
+- 桌面回归使用同一命令设置 `1280×900, mobile=false`：`.app-shell` 计算为 `grid-template-rows: 900px`、`grid-template-columns: 288px 992px`，侧栏高度 900px，主区正常。
+
+### 14.2 本轮修复的两个真实缺陷
+
+1. **移动侧栏坍塌**：`crates/web/src/styles.css` 的 760px 断点只改了 `grid-template-columns`，`.app-shell` 仍保留单行 `1fr`，导致侧栏计算高度只有 24px、表头/导航溢出且内容区覆盖导航，点击落入内容层。改为 `grid-template-rows: auto minmax(0, 1fr)`，导航最大高度调整为 `32vh`。修复后实测侧栏 365px、导航 270px、主区 479px，分组与二级菜单均可点击。
+2. **库存余额读取旧表**：`库存查询 → 库存余额` 原调用 `/api/inventory/balances`（读 `stock_balances`），而单据执行写入 v2 `stocks`/`stock_flows`，导致采购入库后页面仍显示“暂无库存余额”。`crates/web/src/api.rs` 改为调用 `/api/v2/stocks`，并在满页时探测下一页驱动分页；`crates/web/src/inventory.rs` 改用 `StockBalanceV2Dto`，展示 SKU/仓库/批次/可用库存/成本金额，并常驻加载 SKU 列表用于编码显示。
+
+### 14.3 浏览器走查记录（390×844 为主，桌面 1280×900 复核）
+
+| 步骤 | 移动端实际操作与观察 | 证据 |
+| --- | --- | --- |
+| 登录 | 管理员登录成功，侧栏分组可展开；移动布局可见 | 快照 + 截图 |
+| 主数据 | 基础资料 → 仓库资料新增 `WH1 / 主仓`；商品资料新增 `测试商品 / 500g / 件`，参考进价 `12.34`、售价 `18.50` | `GET /api/products` 返回 `sku=10000000`、价格字符串 `"12.34"/"18.50"`，无浮点 |
+| 采购入库 | 新建 `purchase_in`，SKU `10000000`、数量 10、单价 12.34 → 提交 → 审核 → 执行记账 | 单据 `closed`，`total_amount=123.4000`；余额页 `10000000 / 主仓 / 无批次 / 10.0000 / 123.4000` |
+| 库存盘点 | 新建 `check` 单 → 提交 → 审核 → 实盘数量填 8，页面即时显示“盘亏 -2” → 提交盘点 | 单据 `closed`，明细 `已执行 10.0000 / 实盘 8.0000 / 盘亏 -2`；余额降至 `8.0000 / 98.7200` |
+| 销售出库 | 新建 `sale_out`，数量 2、单价 18.50 → 提交 → 审核 → 执行记账 | 余额降至 `6.0000 / 74.0400`，`average_cost=12.340000` |
+| 成本/导入 | 单据详情显示成本单价/成本金额；系统设置 → 数据导入页正常加载批次表头与空态 | 页面文本；本轮没有导入批次，冲突确认未触发 |
+| 定点与错误 | SKU 资料 → 图片与参考价：参考进价输入 `1.234567890123` 与 `99999999999999999999` 分别保存 | 表单内显示“单价最多支持 6 位小数；超出精度的值必须先由调用方明确处理”和“单价超出 i64 定点存储范围” |
+| 越权检查 | 退出后用仓储角色 `wh_user` 登录（测试库直接插入用户，产品当前无建用户 API/页面） | 菜单无采购/销售及管理员专属项；直接请求 `/api/v2/master-data-audits` 返回 `403 {"code":"FORBIDDEN","message":"当前角色无权执行该操作"}` 且零数据；`/api/auth/me` 返回 `role=warehouse` |
+| 控制台 | 全量走查后读取浏览器控制台 | 仅有一次预期的 403（越权探测）与 IDE 注入日志，无前端运行时错误 |
+
+### 14.4 结论与边界
+
+- TR-16.1：通过。管理员在 390×844 与 1280×900 均完成登录、商品查询、采购/盘点/销售单据的审核与执行、库存余额查看；仓储角色直连管理员资源返回 403 且不泄露数据。
+- TR-16.2：通过。金额/数量均为字符串输入 + `Decimal` 解析，前端无 `f64` 业务运算；超精度、超范围错误在表单附近可见，API 错误统一进入 `alert error`。
+- TR-16.3：自评 **4/5**，达到 threshold ≥4，不评 5/5。理由：核心走查、差异反馈、移动端审核与截图证据齐备；但本轮使用 CDP 设备模拟而非真实手机，截图受 IDE 可见视口限制只能覆盖部分区域，导入冲突确认未在移动视口实操（在途到货确认已于第 15 节补做），应用无 URL 路由，所以“无权限页面直达”以会话内直接 API 请求 + 菜单/组件守卫验证，而非输入管理员页面 URL。
+- 验证命令全部通过：`cargo fmt --all -- --check`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features`、`git diff --check`。PG ignored 场景仍需专用测试库，本轮未重复执行。
+- 环境清理：临时服务与浏览器会话在登记证据后停止；`.dev-data/task16` 为可重建的开发目录。
+
+## 15. Task 9 到货确认与通知中心 390×844 移动验收（2026-12-18）
+
+### 15.1 构建、视口与数据
+- 使用最终构建的 `dx build --platform web --release --package jxc-web` 与 `cargo build -p jxc-server --no-default-features --features sqlite,embedded-web`（均退出码 0）产物，在独立新库 `.dev-data/task9/task9.db` 启动 `sqlite,embedded-web` 服务，`/health/ready` 返回 `{"status":"ready"}`。
+- `BrowserCDP Emulation.setDeviceMetricsOverride` 设 `width=390, height=844, deviceScaleFactor=2, mobile=true`，实测 `innerWidth=390`、`innerHeight=844`、`screen=390×844`、`devicePixelRatio≈2`、`matchMedia('(max-width:760px)').matches=true`。
+- 通过 API 准备：源/在途/目标 3 仓、商品 `T9-G`/SKU `T9-SKU`、默认在途仓设置；源仓采购入库 10，创建在途调拨 6 并审核、发货至 `executing`。
+
+### 15.2 移动走查记录
+| 场景 | 390×844 视口操作 | 结果 |
+| --- | --- | --- |
+| 单据筛选 | 库存单据页选“类型=库存调拨、状态=执行中” | 定位 `SB-transfer-PO-01a287c7-41AABC11C6CD`（执行中、¥15.0000） |
+| 部分到货 | 详情页录入本次到货 4，点“确认到货” | 单据 v3→v4 仍执行中；在途仓 6→2、目标仓 6→10、源仓 8 |
+| 短交核销 | 点“到货并核销差额”核销剩余 2 | 单据 v4→v5 `closed`；在途仓 2→0、目标仓 10、成本均价 2.5 连续 |
+| 通知角标 | 临期 2026-12-23 批次入库后“立即扫描” | 顶部出现“效期通知 1”角标；预警卡片显示 SKU/批次/剩余 5 天/账面可用 5.0000 |
+| 处理闭环 | 填处理说明并“保存处理结果” | 角标归零，API `status=handled`、`handled_by=系统管理员`、`handle_remark` 与审计写入 |
+| 控制台 | 全程 error 级别 | 0 条 |
+
+### 15.3 结论
+- **TR-9.4：4/5**（scale 1-5，threshold ≥4，达标）。超越锚点 1（移动端可录入到货、完成部分到货与短交核销）与锚点 3（到货进度/三仓余额/单据状态/通知未读→处理均有差异反馈），接近锚点 5（全流程移动端可点、审核/反审核/放行可见）。未评 5 的边界：CDP 设备模拟而非真实手机、无 URL 路由按菜单进入、短交由“核销差额”按钮完成而非独立差额输入。
+- Task 9 由 `in_progress` 转为 `completed`；TR-9.1/9.2/9.3 既有多轮证据保留。临时服务与浏览器会话在登记后停止，`.dev-data/task9` 为可重建开发目录。
+
+## 16. Task 17 / Task 18 收口验收（2026-12-18）
+
+### 16.1 本轮全量基线（TR-18.1 / TR-18.2）
+
+在仓库根目录 Git Bash 实际执行，退出码均为 0，原始输出留存于 `target/acceptance/final-20261218-*.log`：
+
+| 命令 | 结果 | 日志 |
+| --- | --- | --- |
+| `cargo fmt --all -- --check` | 通过（0） | `final-20261218-fmt.log` |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 通过（0） | `final-20261218-clippy.log` |
+| `cargo test --workspace --all-features` | 通过（0） | `final-20261218-workspace-tests.log` |
+| `cargo test -p jxc-domain --test architecture_boundaries -- --test-threads=1` | 4/4 通过 | `final-20261218-architecture.log` |
+| `git diff --check` | 通过（0） | `final-20261218-diffcheck.log` |
+
+架构边界 4 项（依赖六边形方向、业务层不依赖 IO 框架、业务层无引擎 feature 分支、仅组合根与维护 CLI 使用数据库适配器）全部通过，AC-1 的自动化检查保持有效。
+
+### 16.2 Task 17 单文件打包与冒烟（TR-17.1 / TR-17.3）
+
+**构建与打包**：`scripts/package-windows-single.ps1 -Version 0.1.2` 退出码 0（日志 `final-20261218-package.log`），内部按序完成 `dx build --platform web --release` → `cargo build --release --locked --no-default-features --features sqlite,embedded-web` → `smoke-windows-single.ps1` → 生成发布包与 `manifest.json`。产物：`target/release/jxc-windows-single-0.1.2/`（jxc-server.exe 70,171,136 字节 + caddy.exe + 4 个部署脚本 + Caddyfile + README + CADDY-LICENSE + manifest.json）。
+
+**哈希**：JXC exe SHA-256 `8F374E7BD9282CD17C5D61562385F9C318E3B2DF699D086D4291BAE605A5944D`（包内 exe 实测与 manifest 一致）；Caddy v2.11.9 SHA-256 `2622E239C79DF700B0EB92CBD950D1EDEE365E155A7859F358F0E55F002DF591`（与脚本期望值一致）。
+
+**干净目录冒烟（TR-17.1）**：把发布包 exe 复制到**项目树外**的 `%TEMP%\jxc-package-verify-20261218`（仅一个 exe，无 `.env`、无数据库），以最小环境变量启动（不显式设 `JXC_PROFILE`，验证默认 profile 落为 windows-single）。实测：
+- `/health/ready` 返回 `{"status":"ready"}`；exe 同目录自动创建 `jxc.db`。
+- 内嵌首页 200 且为完整 HTML；首页引用的 `/./assets/jxc-web-*.js` 实测 200 / 61,940 字节（真实 JS 资源，非 SPA 回退）。
+- 管理员登录成功、`/api/auth/permissions` 四项权限均为 true。
+- **重启持久化**：首次启动建仓库 `SMOKE-WH` 并写入；停止进程后用同一干净目录同一密码重启，仓库列表仍含 `SMOKE-WH`，登录与读回正常。
+- `scripts/smoke-windows-single.ps1` 独立运行退出码 0（日志 `final-20261218-smoke-single.log`），覆盖内嵌 Web、SPA fallback、登录、权限、商品创建、改密、旧密码失效、新密码登录、在线备份。
+
+**发布文档命令（TR-17.3）**：`docs/operations.md` 第 2.1、8、9 节登记的 `package-windows-single.ps1`、`smoke-windows-single.ps1`、`build-windows-single.ps1` 均在本机按序实际执行成功；`release-package.cmd` 为其批处理入口，等价路径已覆盖。
+
+**本轮修复的脚本缺陷**（均为实测暴露、非产品代码）：
+1. `scripts/build-windows-single.ps1`：Windows PowerShell 5.1 在 `$ErrorActionPreference='Stop'` 下把 dx/cargo 写往 stderr 的正常进度当终止错误，导致构建成功却报失败。改为 `Invoke-Native` 在调用期间临时降级为 `Continue`，始终以 `$LASTEXITCODE` 判定。
+2. `scripts/smoke-windows-single.ps1`：`Remove-Item Env:\*` 在受限 shell 下被安全删除策略拦截，改用 `$env:X = $null`；默认系统设置断言由精确 `=5` 改为下限 `>=9`（设置目录已扩展到 9 项）。
+
+### 16.3 AC-1 ~ AC-18 证据对照
+
+证据来源为 `tasks.md` 各 Task 的收口登记与 `docs/acceptance-report.md` 第 7–15 节的历史实测记录；本轮新增证据见 16.1/16.2。标注"历史证据"者表示由对应 Task 完成时留下、本轮未重跑但全量基线未发现回归。
+
+| AC | 主题 | 状态 | 主要证据 |
+| --- | --- | --- | --- |
+| AC-1 | 分层与依赖方向 | 通过 | 本轮架构边界 4/4 + `cargo check --workspace`（16.1）；TR-18.2 历史检查 |
+| AC-2 | UUIDv7 与 UTC | 通过 | Task 3 完成登记 + 领域/双端测试（历史证据，tasks.md Task 3） |
+| AC-3 | 定点数与金额不变量 | 通过 | Task 3/8 完成登记 + 成本/值对象边界测试（历史证据） |
+| AC-4 | 物料/SKU 与主数据 | 通过 | Task 4/5 完成登记 + HTTP 双轨/SQLite/PG 回归（历史证据） |
+| AC-5 | 多仓与 SQL 层数据权限 | 通过 | Task 4/6 完成登记 + 双端授权/API 越权测试（历史证据；Web 403 复核见第 14 节） |
+| AC-6 | 批次库存、预占、追加流水 | 通过 | Task 6/9 完成登记 + 并发/约束/重算测试（历史证据） |
+| AC-7 | 单据状态机与幂等 | 通过 | Task 7/10 完成登记 + 状态机/幂等/并发 E2E（历史证据） |
+| AC-8 | 按仓移动加权平均 | 通过 | 第 7 节 AC-8 验收记录 + Task 8A 双端证据（历史证据） |
+| AC-9 | 调拨/盘点/报损/效期闭环 | 通过 | 第 15 节 TR-9.4 4/5 + Task 9 七轮证据 |
+| AC-10 | FIFO/个别计价/月度加权 | 通过 | Task 11/12 完成登记 + 成本矩阵/月结报告（历史证据） |
+| AC-11 | 外部映射/匹配/导入批次 | 通过 | Task 13 完成登记 + 导入 E2E/回滚（历史证据） |
+| AC-12 | 价格/BOM/序列号/自定义属性 | 通过 | Task 14 完成登记 + 四层双端/HTTP/Web（历史证据） |
+| AC-13 | SQLite/PG 语义一致 | 通过 | Task 15 完成登记 + 双端 30+ ignored 场景串行（历史证据）；本轮 workspace 全量绿 |
+| AC-14 | 一致性巡检与升级迁移 | 通过 | 第 9 节 Task 15 演练记录 + Task 8/10/15 证据（历史证据） |
+| AC-15 | 安全与旧库保护 | 通过 | Task 1/4 完成登记 + API 安全/旧库启动测试（历史证据） |
+| AC-16 | 完整 Web 工作流 | 通过（4/5） | 第 14 节 TR-16.3 4/5 + 第 15 节 TR-9.4 4/5，均达阈值 |
+| AC-17 | 单文件与 Windows 7 交付 | **部分 / Win7 blocked** | 单 exe 干净目录、重启持久化、SHA-256、发布命令本轮通过（16.2）；Win7 实机与 PE 导入检查无环境，见 16.4 |
+| AC-18 | 工程质量与交付文档 | 通过（4/5，受 blocked 限制） | TR-18.3 终审 4/5（第 13.4 节）+ 本轮全量基线；Docker/k6 与 Win7 发布验收未纳入，见 16.4 |
+
+### 16.4 Blocked 与未完成验收项（如实登记，不宣称通过）
+
+- **Win7 SP1 x64 实机（TR-17.2 / AC-17）**：本机为 Windows 10 专业版 10.0.19045，无 Win7 实机或专用 VM，也无 Win7 浏览器（Firefox ESR/Supermium）授权环境；本机缺 `dumpbin`/PE 工具链，无法完成 PE 导入表对 Win7 必需 API 的核验。`scripts/build-win7-x64.ps1`、`scripts/check-win7-imports.ps1` 保留但未执行。按 `spec.md` Open Questions 与 Task 17 描述，此项保持 blocked，**不宣称"已验证 Win7"**。解除条件：提供 Win7 SP1 x64 实机/VM 与浏览器，按 Task 2 工具链构建后完成登录、入库、出库、重启、查询并留存版本/补丁/哈希/日志截图。
+- **Docker/Compose 发布形态（Task 18）**：本机无 `docker` 命令，无法执行镜像构建、Compose 启动与容器冒烟。保留为环境阻塞项。
+- **大数据量 k6 / EXPLAIN 性能基线（Task 18）**：本机无 `k6` 命令，且仓库 `tests/k6/baseline.js` 的 `setup()` 仅建 1 商品 1 仓（见 `docs/operations.md` 第 6 节），缺 10 万流水/1 万商品/100 租户种子。性能门槛保持"未验收"，不以小数据量冒烟替代。
+- **PG 物理备份/恢复演练、月结巡检、"已审核单据 vs 执行/成本流水"维度**：沿用 Task 15 边界，本机演练缺客户端/未纳入本轮范围。
