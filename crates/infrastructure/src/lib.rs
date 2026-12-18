@@ -66,6 +66,10 @@ pub mod price_strategy_pg;
 #[cfg(feature = "redis")]
 pub mod rate_limit;
 #[cfg(feature = "postgres")]
+pub mod reconciliation_inspection_pg;
+#[cfg(feature = "sqlite")]
+pub mod reconciliation_inspection_sqlite;
+#[cfg(feature = "postgres")]
 pub mod repositories;
 #[cfg(feature = "postgres")]
 pub mod reservation_pg;
@@ -169,6 +173,10 @@ pub use price_list_sqlite::SqlitePriceListRepository;
 pub use price_strategy_pg::{PgPriceStrategyRepository, PgPriceStrategyWriter};
 #[cfg(feature = "redis")]
 pub use rate_limit::RedisRateLimitStore;
+#[cfg(feature = "postgres")]
+pub use reconciliation_inspection_pg::PgReconciliationInspectionRepository;
+#[cfg(feature = "sqlite")]
+pub use reconciliation_inspection_sqlite::SqliteReconciliationInspectionRepository;
 #[cfg(feature = "postgres")]
 pub use reservation_pg::PgStockReservationRepository;
 #[cfg(feature = "sqlite")]

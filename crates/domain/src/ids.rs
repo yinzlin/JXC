@@ -110,3 +110,5 @@ typed_id!(BomItemId);
 typed_id!(SerialNumberId);
 typed_id!(AttributeDefinitionId);
 typed_id!(GoodsAttributeValueId);
+typed_id!(ReconciliationRunId);
+typed_id!(ReconciliationAlertId);

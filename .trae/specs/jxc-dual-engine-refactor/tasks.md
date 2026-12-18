@@ -495,7 +495,7 @@
   - `rubric` TR-14.4: 扩展配置界面完整性；scale 1-5；anchors 1 = 仅数据表无入口，3 = 基础 CRUD 可用，5 = 版本/生效期/状态与错误提示完整；threshold >= 4。
 
 ## Task 15: 完成一致性巡检、分区运维与 SQLite→PG 升级
-- **Status**: `pending`
+- **Status**: `in_progress`（TR-15.1 日检对账巡检切片已完成并双端验证；TR-15.2 SQLite→PG 迁移工具、TR-15.3 PG19 分区/滚动维护、TR-15.4 运维手册演练仍未完成）
 - **Priority**: `medium`
 - **Depends On**: Task 12
 - **Description**:
@@ -509,6 +509,12 @@
   - `rule` TR-15.2: 同一 SQLite 数据集迁移到 PG 后 UUID、业务键、行数、数量、金额和成本汇总一致，重复执行不产生重复数据。
   - `rule` TR-15.3: PG19 迁移、分区创建和滚动维护脚本在 PG19 环境执行成功；低版本 PG 的差异被明确检测。
   - `rubric` TR-15.4: 运维手册可执行性；scale 1-5；anchors 1 = 只有概念，3 = 有命令但未验证，5 = 备份/恢复/巡检/升级命令均实际演练；threshold >= 4。
+- **2026-12-18 TR-15.1 进展（仅登记已验证切片，不代表 Task 15 完成）**:
+  - 0059 双端迁移新增 `reconciliation_run`/`reconciliation_alert`；SQLite/PG 仓储、应用巡检服务和管理员 HTTP 入口已接入唯一组合根 `composition.rs`，普通业务请求不直接选择数据库适配器。
+  - 巡检复用 `StockLedgerQueryRepository::reconcile_stocks`，只读库存账本；`inspect_all` 供后台遍历全部租户，HTTP 触发/查询/处理仅允许管理员且限定当前租户。
+  - `crates/infrastructure/tests/reconciliation_inspection_sqlite.rs` 与 `crates/infrastructure/tests/reconciliation_inspection_pg.rs`（ignored，使用一次性 PG 测试库）均验证：正常账簿零误报，数量漂移与缺失成本流水定位到租户/仓库/SKU/批次/来源单据，告警可分页查询并关闭。
+  - `cargo fmt --all -- --check`、`cargo check -p jxc-infrastructure --no-default-features --features sqlite`、`cargo check --workspace --all-features`、`cargo test -p jxc-domain --test architecture_boundaries -- --test-threads=1`、`cargo test --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 全部通过；PG 巡检用例在 `JXC_INFRA_TEST_DATABASE_URL` 指向的一次性库上以 `--ignored --test-threads=1` 单独通过。
+  - 边界：本切片只覆盖库存/流水/成本对账日检；“已审核单据 vs 执行流水”、月结巡检、TR-15.2/15.3/15.4 仍未实现或未验收；HTTP 入口要求 `Idempotency-Key` 请求头，但当前未实现按该键去重。
 
 ## Task 16: 整合 Web 导航、移动作业与视觉/交互回归
 - **Status**: `pending`

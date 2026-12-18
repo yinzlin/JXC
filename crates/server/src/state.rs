@@ -5,8 +5,9 @@ use jxc_application::{
     CostingMethodChangeService, DatabaseHealth, ExpiryNotificationService, ExternalMappingService,
     FoundationService, GoodsService, ImportBatchService, InventoryService, MasterDataAuditService,
     MasterDataService, MonthEndClosingService, OpeningService, PriceListService,
-    PriceStrategyService, PurchaseService, SalesService, ScaleService, SerialNumberService,
-    StockBillService, StockQueryService, StockReservationService,
+    PriceStrategyService, PurchaseService, ReconciliationInspectionService, SalesService,
+    ScaleService, SerialNumberService, StockBillService, StockQueryService,
+    StockReservationService,
 };
 use jxc_domain::{AuditLogRepository, SessionRepository};
 
@@ -34,6 +35,7 @@ pub struct AppState {
     pub goods: Arc<GoodsService>,
     pub external_mappings: Arc<ExternalMappingService>,
     pub stock_query: Arc<StockQueryService>,
+    pub reconciliation_inspection: Arc<ReconciliationInspectionService>,
     pub expiry_notifications: Arc<ExpiryNotificationService>,
     pub stock_reservations: Arc<StockReservationService>,
     pub costing_method_changes: Arc<CostingMethodChangeService>,

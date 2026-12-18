@@ -9,8 +9,8 @@ use jxc_application::{
     ImportBatchService, InventoryService, MasterDataAuditService, MasterDataService,
     MonthEndClosingService, OpeningService, OutboxDispatcher, OutboxRepository, PasswordHasher,
     PriceListService, PriceStrategy, PriceStrategyService, PurchaseService, RateLimitStore,
-    SalesService, ScaleService, SerialNumberService, StockBillService, StockQueryService,
-    StockReservationService,
+    ReconciliationInspectionService, SalesService, ScaleService, SerialNumberService,
+    StockBillService, StockQueryService, StockReservationService,
 };
 use jxc_domain::*;
 use jxc_infrastructure::Argon2PasswordHasher;
@@ -254,6 +254,7 @@ struct RepositoryHandles {
     units: Arc<dyn UnitRepository>,
     external_mappings: Arc<dyn ExternalMappingRepository>,
     stock_query: Arc<dyn jxc_application::StockLedgerQueryRepository>,
+    reconciliation_inspection: Arc<dyn jxc_application::ReconciliationInspectionRepository>,
     expiry_notifications: Arc<dyn ExpiryNotificationRepository>,
     stock_reservations: Arc<dyn jxc_application::StockReservationRepository>,
     costing_method_changes: Arc<dyn jxc_domain::CostingMethodChangeRepository>,
@@ -309,6 +310,11 @@ impl RepositoryHandles {
             stock_query: Arc::new(jxc_infrastructure::PgStockQueryRepository::new(
                 repositories.pool.clone(),
             )),
+            reconciliation_inspection: Arc::new(
+                jxc_infrastructure::PgReconciliationInspectionRepository::new(
+                    repositories.pool.clone(),
+                ),
+            ),
             expiry_notifications: Arc::new(
                 jxc_infrastructure::PgExpiryNotificationRepository::new(repositories.pool.clone()),
             ),
@@ -388,6 +394,11 @@ impl RepositoryHandles {
             stock_query: Arc::new(jxc_infrastructure::SqliteStockQueryRepository::new(
                 repositories.pool().clone(),
             )),
+            reconciliation_inspection: Arc::new(
+                jxc_infrastructure::SqliteReconciliationInspectionRepository::new(
+                    repositories.pool().clone(),
+                ),
+            ),
             expiry_notifications: Arc::new(
                 jxc_infrastructure::SqliteExpiryNotificationRepository::new(
                     repositories.pool().clone(),
@@ -504,6 +515,10 @@ async fn assemble_state(
         repositories.products.clone(),
     ));
     let external_mappings = Arc::new(ExternalMappingService::new(repositories.external_mappings));
+    let reconciliation_inspection = Arc::new(ReconciliationInspectionService::new(
+        repositories.reconciliation_inspection,
+        repositories.stock_query.clone(),
+    ));
     let stock_query = Arc::new(StockQueryService::new(
         repositories.stock_query,
         repositories.warehouse_scopes.clone(),
@@ -582,6 +597,7 @@ async fn assemble_state(
         goods,
         external_mappings,
         stock_query,
+        reconciliation_inspection,
         expiry_notifications,
         stock_reservations,
         inventory: Arc::new(InventoryService::new(

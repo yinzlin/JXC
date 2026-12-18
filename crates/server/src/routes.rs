@@ -284,6 +284,13 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/v2/stocks", get(list_stock_balances_v2))
         .route("/v2/cost-layers", get(list_cost_layers_v2))
         .route("/v2/stocks/reconciliation", get(reconcile_stocks_v2))
+        .route("/v2/reconciliation/run", post(run_inspection))
+        .route("/v2/reconciliation/runs", get(list_runs))
+        .route("/v2/reconciliation/alerts", get(list_alerts))
+        .route(
+            "/v2/reconciliation/alerts/{id}/resolve",
+            post(resolve_alert),
+        )
         .route("/v2/stocks/expiring", get(list_expiring_stocks_v2))
         .route(
             "/v2/stocks/expired-release-audits",
