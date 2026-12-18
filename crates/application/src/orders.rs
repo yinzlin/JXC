@@ -3,20 +3,22 @@ use std::{
     sync::Arc,
 };
 
+use chrono::Utc;
 use rust_decimal::Decimal;
 
 use jxc_contracts::*;
 use jxc_domain::{
-    NameOwnerKind, Page, PartnerRepository, PartnerRole, ProductId, ProductRepository,
-    PurchaseOrder, PurchaseOrderId, PurchaseOrderLine, PurchaseOrderRepository, ReceiptLine,
-    SalesOrder, SalesOrderId, SalesOrderLine, SalesOrderRepository, ShipmentLine, StockBalance,
-    StockMovement, StockRepository, StockScope, TenantId, WarehouseAccess, WarehouseId,
-    WarehouseRepository, WarehouseScopeRepository,
+    NameOwnerKind, Page, PartnerRepository, PartnerRole, PriceListKind, PriceResolution,
+    PriceSource, ProductId, ProductRepository, PurchaseOrder, PurchaseOrderId, PurchaseOrderLine,
+    PurchaseOrderRepository, ReceiptLine, SalesOrder, SalesOrderId, SalesOrderLine,
+    SalesOrderRepository, ShipmentLine, SkuId, StockBalance, StockMovement, StockRepository,
+    StockScope, TenantId, WarehouseAccess, WarehouseId, WarehouseRepository,
+    WarehouseScopeRepository,
 };
 
 use crate::{
-    ActorContext, AppError, DocumentNumberGenerator, InventoryWritePort, PriceStrategy,
-    PurchaseOrderWritePort, SalesOrderWritePort, pagination,
+    ActorContext, AppError, DocumentNumberGenerator, InventoryWritePort, PriceListService,
+    PriceStrategy, PurchaseOrderWritePort, SalesOrderWritePort, pagination,
 };
 
 pub struct PurchaseService {
@@ -28,6 +30,7 @@ pub struct PurchaseService {
     numbers: Arc<dyn DocumentNumberGenerator>,
     pricing: Arc<dyn PriceStrategy>,
     catalog: Arc<dyn jxc_domain::CatalogRepository>,
+    price_lists: Option<Arc<PriceListService>>,
 }
 
 impl PurchaseService {
@@ -51,7 +54,13 @@ impl PurchaseService {
             numbers,
             pricing,
             catalog,
+            price_lists: None,
         }
+    }
+
+    pub fn with_price_lists(mut self, price_lists: Arc<PriceListService>) -> Self {
+        self.price_lists = Some(price_lists);
+        self
     }
 
     pub async fn create(
@@ -80,6 +89,7 @@ impl PurchaseService {
             })?;
 
         let mut lines = Vec::with_capacity(request.lines.len());
+        let mut resolutions = Vec::with_capacity(request.lines.len());
         for line in request.lines {
             let product = self
                 .products
@@ -108,14 +118,30 @@ impl PurchaseService {
             let (partner_product_name, partner_product_code) = link
                 .map(|value| (value.product_name, value.product_code))
                 .unwrap_or((None, None));
-            lines.push(PurchaseOrderLine::with_unit(
+            let at = Utc::now();
+            let (price, resolution) = resolve_order_price(
+                self.price_lists.as_deref(),
+                self.catalog.as_ref(),
+                self.pricing.as_ref(),
+                actor.tenant_id,
+                PriceListKind::Purchase,
+                product.id,
+                supplier.id,
+                PartnerRole::Supplier,
+                at,
+                line.unit_price,
+            )
+            .await?;
+            let created = PurchaseOrderLine::with_unit(
                 product.id,
                 line.quantity,
-                self.pricing.resolve(line.unit_price)?,
+                price,
                 &unit,
                 partner_product_name,
                 partner_product_code,
-            )?);
+            )?;
+            resolutions.push((created.id.as_uuid(), resolution));
+            lines.push(created);
         }
         let order = PurchaseOrder::new(
             actor.tenant_id,
@@ -130,6 +156,20 @@ impl PurchaseService {
             occurred_at: order.created_at,
         };
         let order = self.writer.create(&order, &event, idempotency_key).await?;
+        if let Some(price_lists) = &self.price_lists {
+            for (line_id, resolution) in resolutions {
+                price_lists
+                    .save_snapshot(
+                        actor.tenant_id,
+                        PriceListKind::Purchase,
+                        order.id.as_uuid(),
+                        line_id,
+                        &resolution,
+                        order.created_at,
+                    )
+                    .await?;
+            }
+        }
         self.purchase_response(order).await
     }
 
@@ -258,6 +298,8 @@ impl PurchaseService {
                 );
             }
         }
+        let tenant_id = order.tenant_id;
+        let order_id = order.id.as_uuid();
         let mut dto = purchase_order_dto(order);
         dto.supplier_display_name = supplier_display_name;
         dto.warehouse_display_name = warehouse_display_name;
@@ -266,6 +308,12 @@ impl PurchaseService {
                 .get(&line.product_id.into())
                 .cloned()
                 .flatten();
+        }
+        if let Some(price_lists) = &self.price_lists {
+            let snapshots = price_lists
+                .snapshots(tenant_id, PriceListKind::Purchase, order_id)
+                .await?;
+            apply_snapshots(&mut dto.lines, snapshots);
         }
         Ok(dto)
     }
@@ -357,6 +405,7 @@ pub struct SalesService {
     numbers: Arc<dyn DocumentNumberGenerator>,
     pricing: Arc<dyn PriceStrategy>,
     catalog: Arc<dyn jxc_domain::CatalogRepository>,
+    price_lists: Option<Arc<PriceListService>>,
 }
 
 impl SalesService {
@@ -380,7 +429,13 @@ impl SalesService {
             numbers,
             pricing,
             catalog,
+            price_lists: None,
         }
+    }
+
+    pub fn with_price_lists(mut self, price_lists: Arc<PriceListService>) -> Self {
+        self.price_lists = Some(price_lists);
+        self
     }
 
     pub async fn create(
@@ -409,6 +464,7 @@ impl SalesService {
             })?;
 
         let mut lines = Vec::with_capacity(request.lines.len());
+        let mut resolutions = Vec::with_capacity(request.lines.len());
         for line in request.lines {
             let product = self
                 .products
@@ -437,14 +493,30 @@ impl SalesService {
             let (partner_product_name, partner_product_code) = link
                 .map(|value| (value.product_name, value.product_code))
                 .unwrap_or((None, None));
-            lines.push(SalesOrderLine::with_unit(
+            let at = Utc::now();
+            let (price, resolution) = resolve_order_price(
+                self.price_lists.as_deref(),
+                self.catalog.as_ref(),
+                self.pricing.as_ref(),
+                actor.tenant_id,
+                PriceListKind::Sales,
+                product.id,
+                customer.id,
+                PartnerRole::Customer,
+                at,
+                line.unit_price,
+            )
+            .await?;
+            let created = SalesOrderLine::with_unit(
                 product.id,
                 line.quantity,
-                self.pricing.resolve(line.unit_price)?,
+                price,
                 &unit,
                 partner_product_name,
                 partner_product_code,
-            )?);
+            )?;
+            resolutions.push((created.id.as_uuid(), resolution));
+            lines.push(created);
         }
         let order = SalesOrder::new(
             actor.tenant_id,
@@ -459,6 +531,20 @@ impl SalesService {
             occurred_at: order.created_at,
         };
         let order = self.writer.create(&order, &event, idempotency_key).await?;
+        if let Some(price_lists) = &self.price_lists {
+            for (line_id, resolution) in resolutions {
+                price_lists
+                    .save_snapshot(
+                        actor.tenant_id,
+                        PriceListKind::Sales,
+                        order.id.as_uuid(),
+                        line_id,
+                        &resolution,
+                        order.created_at,
+                    )
+                    .await?;
+            }
+        }
         self.sales_response(order).await
     }
 
@@ -564,6 +650,8 @@ impl SalesService {
                 );
             }
         }
+        let tenant_id = order.tenant_id;
+        let order_id = order.id.as_uuid();
         let mut dto = sales_order_dto(order);
         dto.customer_display_name = customer_display_name;
         dto.warehouse_display_name = warehouse_display_name;
@@ -572,6 +660,12 @@ impl SalesService {
                 .get(&line.product_id.into())
                 .cloned()
                 .flatten();
+        }
+        if let Some(price_lists) = &self.price_lists {
+            let snapshots = price_lists
+                .snapshots(tenant_id, PriceListKind::Sales, order_id)
+                .await?;
+            apply_snapshots(&mut dto.lines, snapshots);
         }
         Ok(dto)
     }
@@ -853,6 +947,12 @@ pub fn purchase_order_dto(order: PurchaseOrder) -> PurchaseOrderDto {
                 remaining_base_quantity: line.base_quantity - line.received_base_quantity,
                 partner_product_name: line.partner_product_name,
                 partner_product_code: line.partner_product_code,
+                price_source: None,
+                price_list_id: None,
+                price_list_code: None,
+                price_list_name: None,
+                price_rule: None,
+                resolved_price: None,
             })
             .collect(),
         total_amount: order.total_amount,
@@ -890,11 +990,109 @@ pub fn sales_order_dto(order: SalesOrder) -> SalesOrderDto {
                 shipped_base_quantity: line.shipped_base_quantity,
                 partner_product_name: line.partner_product_name,
                 partner_product_code: line.partner_product_code,
+                price_source: None,
+                price_list_id: None,
+                price_list_code: None,
+                price_list_name: None,
+                price_rule: None,
+                resolved_price: None,
             })
             .collect(),
         total_amount: order.total_amount,
         created_at: order.created_at,
         updated_at: order.updated_at,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_order_price(
+    price_lists: Option<&PriceListService>,
+    catalog: &dyn jxc_domain::CatalogRepository,
+    default_pricing: &dyn PriceStrategy,
+    tenant_id: TenantId,
+    kind: PriceListKind,
+    product_id: ProductId,
+    partner_id: jxc_domain::PartnerId,
+    partner_role: PartnerRole,
+    at: chrono::DateTime<Utc>,
+    requested_price: Decimal,
+) -> Result<(Decimal, PriceResolution), AppError> {
+    let input_price = default_pricing.resolve(requested_price)?;
+    let Some(price_lists) = price_lists else {
+        return Ok((input_price, input_resolution(input_price)));
+    };
+    let Some(binding) = catalog.product_sku_binding(tenant_id, product_id).await? else {
+        return Ok((input_price, input_resolution(input_price)));
+    };
+    let resolution = price_lists
+        .resolve_for_order(
+            tenant_id,
+            kind,
+            SkuId::from(binding.sku_id.as_uuid()),
+            partner_id,
+            partner_role,
+            None,
+            at,
+            requested_price,
+        )
+        .await?;
+    Ok((resolution.price, resolution))
+}
+
+fn input_resolution(price: Decimal) -> PriceResolution {
+    PriceResolution {
+        price,
+        source: PriceSource::Input,
+        price_list_id: None,
+        price_list_code: None,
+        price_list_name: None,
+        priority: 0,
+        rule: "input".into(),
+    }
+}
+
+trait SnapshotCarrier {
+    fn line_id(&self) -> uuid::Uuid;
+    fn set_price_snapshot(&mut self, snapshot: &PriceSnapshotDto);
+}
+
+macro_rules! impl_snapshot_carrier {
+    ($dto:ty) => {
+        impl SnapshotCarrier for $dto {
+            fn line_id(&self) -> uuid::Uuid {
+                self.id
+            }
+
+            fn set_price_snapshot(&mut self, snapshot: &PriceSnapshotDto) {
+                self.price_source = Some(snapshot.price_source.clone());
+                self.price_list_id = snapshot.price_list_id.clone();
+                self.price_list_code = snapshot.price_list_code.clone();
+                self.price_list_name = snapshot.price_list_name.clone();
+                self.price_rule = snapshot.rule.clone();
+                self.resolved_price = Some(snapshot.resolved_price);
+            }
+        }
+    };
+}
+
+impl_snapshot_carrier!(PurchaseOrderLineDto);
+impl_snapshot_carrier!(SalesOrderLineDto);
+
+fn apply_snapshots<T: SnapshotCarrier>(lines: &mut [T], snapshots: Vec<PriceSnapshotDto>) {
+    let by_line: HashMap<uuid::Uuid, PriceSnapshotDto> = snapshots
+        .into_iter()
+        .filter_map(|snapshot| {
+            snapshot
+                .line_id
+                .parse::<uuid::Uuid>()
+                .ok()
+                .map(|id| (id, snapshot))
+        })
+        .collect();
+    for line in lines {
+        if let Some(snapshot) = by_line.get(&line.line_id()) {
+            line.set_price_snapshot(snapshot);
+        }
     }
 }
 

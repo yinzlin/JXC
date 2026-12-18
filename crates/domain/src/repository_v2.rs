@@ -899,3 +899,187 @@ pub trait ImportRepository: Send + Sync {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64, crate::DomainError>;
 }
+
+/// Task 14 价格表仓储：新价格表/明细与遗留价格策略共同参与取价解析。
+#[async_trait]
+pub trait PriceListRepository: Send + Sync {
+    async fn create_list(&self, list: &crate::PriceList) -> Result<(), crate::DomainError>;
+    async fn update_list(&self, list: &crate::PriceList) -> Result<(), crate::DomainError>;
+    async fn delete_list(
+        &self,
+        tenant_id: TenantId,
+        id: crate::PriceListId,
+    ) -> Result<(), crate::DomainError>;
+    async fn find_list(
+        &self,
+        tenant_id: TenantId,
+        id: crate::PriceListId,
+    ) -> Result<Option<crate::PriceList>, crate::DomainError>;
+    async fn find_list_by_code(
+        &self,
+        tenant_id: TenantId,
+        code: &str,
+    ) -> Result<Option<crate::PriceList>, crate::DomainError>;
+    async fn list_lists(
+        &self,
+        tenant_id: TenantId,
+        kind: Option<crate::PriceListKind>,
+        active: Option<bool>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<crate::PriceList>, crate::DomainError>;
+
+    async fn add_item(&self, item: &crate::PriceListItem) -> Result<(), crate::DomainError>;
+    async fn delete_item(
+        &self,
+        tenant_id: TenantId,
+        id: crate::PriceListItemId,
+    ) -> Result<(), crate::DomainError>;
+    async fn list_items(
+        &self,
+        tenant_id: TenantId,
+        list_id: crate::PriceListId,
+    ) -> Result<Vec<crate::PriceListItem>, crate::DomainError>;
+
+    async fn resolve_candidates(
+        &self,
+        query: &crate::PriceListQuery,
+    ) -> Result<Vec<crate::PriceCandidate>, crate::DomainError>;
+
+    async fn save_order_price_snapshot(
+        &self,
+        snapshot: &crate::OrderPriceSnapshot,
+    ) -> Result<(), crate::DomainError>;
+    async fn order_price_snapshots(
+        &self,
+        tenant_id: TenantId,
+        order_type: crate::PriceListKind,
+        order_id: uuid::Uuid,
+    ) -> Result<Vec<crate::OrderPriceSnapshot>, crate::DomainError>;
+}
+
+/// Task 14 BOM：父子件均引用 goods，版本在租户+父件内唯一，默认版本唯一。
+#[async_trait]
+pub trait BomRepository: Send + Sync {
+    async fn create(&self, bom: &crate::Bom) -> Result<(), crate::DomainError>;
+    async fn update(&self, bom: &crate::Bom) -> Result<(), crate::DomainError>;
+    async fn delete(&self, tenant_id: TenantId, id: crate::BomId)
+    -> Result<(), crate::DomainError>;
+    async fn find(
+        &self,
+        tenant_id: TenantId,
+        id: crate::BomId,
+    ) -> Result<Option<crate::Bom>, crate::DomainError>;
+    async fn find_version(
+        &self,
+        tenant_id: TenantId,
+        goods_id: crate::GoodsId,
+        version: &str,
+    ) -> Result<Option<crate::Bom>, crate::DomainError>;
+    async fn list(
+        &self,
+        tenant_id: TenantId,
+        goods_id: Option<crate::GoodsId>,
+        enabled: Option<bool>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<crate::Bom>, crate::DomainError>;
+    async fn clear_default(
+        &self,
+        tenant_id: TenantId,
+        goods_id: crate::GoodsId,
+        except_id: Option<crate::BomId>,
+    ) -> Result<(), crate::DomainError>;
+
+    async fn add_item(&self, item: &crate::BomItem) -> Result<(), crate::DomainError>;
+    async fn delete_item(
+        &self,
+        tenant_id: TenantId,
+        id: crate::BomItemId,
+    ) -> Result<(), crate::DomainError>;
+    async fn list_items(
+        &self,
+        tenant_id: TenantId,
+        bom_id: crate::BomId,
+    ) -> Result<Vec<crate::BomItem>, crate::DomainError>;
+}
+
+/// Task 14 序列号：租户内唯一，出入库状态一致，并绑定个别计价成本层。
+#[async_trait]
+pub trait SerialNumberRepository: Send + Sync {
+    async fn create_many(&self, serials: &[crate::SerialNumber]) -> Result<(), crate::DomainError>;
+    async fn find(
+        &self,
+        tenant_id: TenantId,
+        id: crate::SerialNumberId,
+    ) -> Result<Option<crate::SerialNumber>, crate::DomainError>;
+    async fn find_by_no(
+        &self,
+        tenant_id: TenantId,
+        serial_no: &str,
+    ) -> Result<Option<crate::SerialNumber>, crate::DomainError>;
+    async fn list(
+        &self,
+        tenant_id: TenantId,
+        sku_id: Option<crate::SkuId>,
+        warehouse_id: Option<crate::WarehouseId>,
+        status: Option<crate::SerialNumberStatus>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<crate::SerialNumber>, crate::DomainError>;
+    async fn update(&self, serial: &crate::SerialNumber) -> Result<(), crate::DomainError>;
+}
+
+/// Task 14 自定义属性：租户内定义强类型/版本/生效期，值受定义约束。
+#[async_trait]
+pub trait AttributeRepository: Send + Sync {
+    async fn create_definition(
+        &self,
+        definition: &crate::AttributeDefinition,
+    ) -> Result<(), crate::DomainError>;
+    async fn update_definition(
+        &self,
+        definition: &crate::AttributeDefinition,
+    ) -> Result<(), crate::DomainError>;
+    async fn find_definition(
+        &self,
+        tenant_id: TenantId,
+        id: crate::AttributeDefinitionId,
+    ) -> Result<Option<crate::AttributeDefinition>, crate::DomainError>;
+    async fn find_definition_by_code(
+        &self,
+        tenant_id: TenantId,
+        code: &str,
+        version: &str,
+    ) -> Result<Option<crate::AttributeDefinition>, crate::DomainError>;
+    async fn list_definitions(
+        &self,
+        tenant_id: TenantId,
+        status: Option<crate::AttributeDefinitionStatus>,
+        industry_code: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Page<crate::AttributeDefinition>, crate::DomainError>;
+    async fn deactivate_other_versions(
+        &self,
+        tenant_id: TenantId,
+        code: &str,
+        except_id: crate::AttributeDefinitionId,
+    ) -> Result<(), crate::DomainError>;
+
+    async fn upsert_value(
+        &self,
+        value: &crate::GoodsAttributeValue,
+    ) -> Result<(), crate::DomainError>;
+    async fn find_value(
+        &self,
+        tenant_id: TenantId,
+        goods_id: crate::GoodsId,
+        definition_id: crate::AttributeDefinitionId,
+    ) -> Result<Option<crate::GoodsAttributeValue>, crate::DomainError>;
+    async fn list_values(
+        &self,
+        tenant_id: TenantId,
+        goods_id: crate::GoodsId,
+    ) -> Result<Vec<(crate::AttributeDefinition, crate::GoodsAttributeValue)>, crate::DomainError>;
+}

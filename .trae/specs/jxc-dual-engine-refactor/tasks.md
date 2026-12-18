@@ -479,9 +479,10 @@
 - **已完成验证（2026-12-17）**: 领域 5/5；SQLite/PG `schema_generation` 3/2；SQLite/PG 导入仓储 1/1、1/1；真实 SQLite HTTP 向导 1/1（自动匹配 0.9500、冲突 2 候选、人工确认映射持久化、四项核对报告、已记账回滚 409、重复单据幂等、未记账回滚）；同文件 HTTP 12/12；workspace 全量测试与 Web 24/24 通过。
 
 ## Task 14: 完成价格体系、BOM、序列号与自定义属性
-- **Status**: `pending`
+- **Status**: `completed`（2026-12-18：价格表/BOM/序列号/自定义属性四层贯通领域、应用、PG+SQLite 仓储、HTTP、Web，迁移到 0058。TR-14.1/14.2/14.3 有双端与 HTTP 测试证据；TR-14.4 四页面已接入导航与 API 客户端。本轮修复前端编译错误、补齐 3 个缺失 UI 与 api.rs 三组方法，fmt/架构边界/workspace 全量测试/`clippy -D warnings` 全绿）
 - **Priority**: `medium`
 - **Depends On**: Task 11
+- **边界与后续**：订单行创建的价格解析 `resolve_order_price` 未透传 `channel`（恒为 `None`），渠道专属价仅在独立 `resolve_price` API 与领域 `PriceResolver` 层命中；TR-14.1 只要求优先级/生效期唯一命中与订单快照，该限制不影响验收。若需订单按渠道取价，须在 `OrderLineRequest` 增 channel 字段并贯通 handler/application。
 - **Description**:
   - 统一现有价格策略为价格表/明细模型，支持往来单位、角色、渠道、优先级、生效期和订单取价解释。
   - 新增 BOM/配方及版本明细，引用 goods；增加序列号全生命周期与个别计价联动。

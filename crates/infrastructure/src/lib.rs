@@ -3,6 +3,10 @@ pub mod accounting_period_pg;
 #[cfg(feature = "sqlite")]
 pub mod accounting_period_sqlite;
 #[cfg(feature = "postgres")]
+pub mod attribute_pg;
+#[cfg(feature = "sqlite")]
+pub mod attribute_sqlite;
+#[cfg(feature = "postgres")]
 pub mod costing_method_change_pg;
 #[cfg(feature = "sqlite")]
 pub mod costing_method_change_sqlite;
@@ -19,6 +23,10 @@ pub mod month_end_closing_pg;
 pub mod month_end_closing_sqlite;
 pub mod password;
 
+#[cfg(feature = "postgres")]
+pub mod bom_pg;
+#[cfg(feature = "sqlite")]
+pub mod bom_sqlite;
 #[cfg(feature = "postgres")]
 pub mod bundle;
 #[cfg(feature = "postgres")]
@@ -50,6 +58,10 @@ pub mod outbox;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "postgres")]
+pub mod price_list_pg;
+#[cfg(feature = "sqlite")]
+pub mod price_list_sqlite;
+#[cfg(feature = "postgres")]
 pub mod price_strategy_pg;
 #[cfg(feature = "redis")]
 pub mod rate_limit;
@@ -63,6 +75,10 @@ pub mod reservation_sqlite;
 pub mod scale_pg;
 #[cfg(feature = "sqlite")]
 pub mod scale_sqlite;
+#[cfg(feature = "postgres")]
+pub mod serial_number_pg;
+#[cfg(feature = "sqlite")]
+pub mod serial_number_sqlite;
 pub mod sku;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
@@ -97,6 +113,14 @@ pub mod write;
 pub use accounting_period_pg::PgAccountingPeriodRepository;
 #[cfg(feature = "sqlite")]
 pub use accounting_period_sqlite::SqliteAccountingPeriodRepository;
+#[cfg(feature = "postgres")]
+pub use attribute_pg::PgAttributeRepository;
+#[cfg(feature = "sqlite")]
+pub use attribute_sqlite::SqliteAttributeRepository;
+#[cfg(feature = "postgres")]
+pub use bom_pg::PgBomRepository;
+#[cfg(feature = "sqlite")]
+pub use bom_sqlite::SqliteBomRepository;
 #[cfg(feature = "postgres")]
 pub use bundle::PgRepositories;
 #[cfg(feature = "postgres")]
@@ -138,6 +162,10 @@ pub use password::Argon2PasswordHasher;
 #[cfg(feature = "postgres")]
 pub use postgres::{PgAdminBootstrap, PgDatabase, PgMigrator};
 #[cfg(feature = "postgres")]
+pub use price_list_pg::PgPriceListRepository;
+#[cfg(feature = "sqlite")]
+pub use price_list_sqlite::SqlitePriceListRepository;
+#[cfg(feature = "postgres")]
 pub use price_strategy_pg::{PgPriceStrategyRepository, PgPriceStrategyWriter};
 #[cfg(feature = "redis")]
 pub use rate_limit::RedisRateLimitStore;
@@ -149,6 +177,10 @@ pub use reservation_sqlite::SqliteStockReservationRepository;
 pub use scale_pg::PgScaleStore;
 #[cfg(feature = "sqlite")]
 pub use scale_sqlite::SqliteScaleStore;
+#[cfg(feature = "postgres")]
+pub use serial_number_pg::PgSerialNumberRepository;
+#[cfg(feature = "sqlite")]
+pub use serial_number_sqlite::SqliteSerialNumberRepository;
 #[cfg(feature = "postgres")]
 pub use sku::PgSkuGenerator;
 #[cfg(feature = "sqlite")]

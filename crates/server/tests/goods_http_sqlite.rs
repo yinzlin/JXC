@@ -1998,9 +1998,7 @@ fn import_batch_http_wizard_matches_confirms_verifies_and_rolls_back() {
 
     let mapping: jxc_contracts::ExternalMappingDto = decode(server.get(
         &admin,
-        &format!(
-            "/api/v2/external-mappings/source?entity_type=sku&source_system=erp&source_code=EXT-CONFLICT-1"
-        ),
+        "/api/v2/external-mappings/source?entity_type=sku&source_system=erp&source_code=EXT-CONFLICT-1",
     ));
     assert_eq!(mapping.target_id, sku_a.sku.id);
     assert_eq!(mapping.match_type, "manual");

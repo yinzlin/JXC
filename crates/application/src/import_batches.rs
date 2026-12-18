@@ -390,7 +390,7 @@ impl ImportBatchService {
                 serde_json::json!({ "status": next.status.as_str() }),
             )
             .await?;
-            return Ok(self.build_report(&next, actor.tenant_id).await?);
+            return self.build_report(&next, actor.tenant_id).await;
         }
         Ok(report)
     }
@@ -530,14 +530,14 @@ impl ImportBatchService {
         let source_unit = unit(&row.raw_json).unwrap_or_default();
         let mut valid = Vec::new();
         for candidate in candidates {
-            if entity_type == ExternalEntityType::Sku {
-                if let Err(error) = ImportMatcher::ensure_unit_convertible(
+            if entity_type == ExternalEntityType::Sku
+                && let Err(error) = ImportMatcher::ensure_unit_convertible(
                     &source_unit,
                     &candidate.unit_name,
                     candidate.conversion_factor,
-                ) {
-                    return Ok(RowDecision::conflict(error.to_string()));
-                }
+                )
+            {
+                return Ok(RowDecision::conflict(error.to_string()));
             }
             valid.push(candidate);
         }

@@ -22,6 +22,10 @@ pub fn integer(row: &SqliteRow, name: &str) -> Result<i64, InfraError> {
     row.try_get(name).map_err(InfraError::from)
 }
 
+pub fn optional_integer(row: &SqliteRow, name: &str) -> Result<Option<i64>, InfraError> {
+    row.try_get(name).map_err(InfraError::from)
+}
+
 pub fn boolean(row: &SqliteRow, name: &str) -> Result<bool, InfraError> {
     Ok(integer(row, name)? != 0)
 }

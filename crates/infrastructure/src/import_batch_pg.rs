@@ -437,7 +437,7 @@ impl ImportRepository for PgImportRepository {
         query: &ImportCandidateQuery,
     ) -> Result<Vec<ImportMatchCandidate>, DomainError> {
         let needle = ImportMatcher::normalize(&query.name);
-        let limit = query.limit.clamp(1, 10) as i64;
+        let limit = query.limit.clamp(1, 10);
         let rows: Vec<CandidateRow> = match query.entity_type {
             ExternalEntityType::Sku => {
                 sqlx::query_as(
@@ -527,10 +527,7 @@ impl ImportRepository for PgImportRepository {
         .await
         .map_err(InfraError::from)?;
         if raw.is_some() {
-            return raw
-                .map(Rate6::from_decimal)
-                .transpose()
-                .map_err(DomainError::from);
+            return raw.map(Rate6::from_decimal).transpose();
         }
         // 兼容尚未建立 sku_units 的历史 SKU：回退到 SKU 自带单位与换算率。
         let fallback: Option<Decimal> = sqlx::query_scalar(
@@ -544,10 +541,7 @@ impl ImportRepository for PgImportRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(InfraError::from)?;
-        fallback
-            .map(Rate6::from_decimal)
-            .transpose()
-            .map_err(DomainError::from)
+        fallback.map(Rate6::from_decimal).transpose()
     }
 
     async fn validate_target(

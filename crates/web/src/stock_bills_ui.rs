@@ -1083,7 +1083,7 @@ fn StockBillDetail(
                                         let value = quantity.trim();
                                         if value.is_empty() { return None; }
                                         let cost_layer_id = selected_layers()
-                                            .get(&detail_id)
+                                            .get(detail_id)
                                             .copied()
                                             .flatten()
                                             .map(|id| id.to_string());

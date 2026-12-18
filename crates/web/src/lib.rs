@@ -1,5 +1,7 @@
 mod api;
 mod app;
+mod attribute_ui;
+mod boms_ui;
 mod catalog_ui;
 mod food_ui;
 mod foundation_ui;
@@ -14,8 +16,10 @@ mod month_end_closings_ui;
 mod notifications;
 mod opening_ui;
 mod orders;
+mod price_lists_ui;
 mod price_strategy_ui;
 mod product_links_ui;
+mod serial_numbers_ui;
 mod settings_ui;
 mod sku_master_ui;
 mod stock_bills_ui;

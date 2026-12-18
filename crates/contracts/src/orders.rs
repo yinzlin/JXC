@@ -45,6 +45,18 @@ pub struct PurchaseOrderLineDto {
     pub remaining_base_quantity: Decimal,
     pub partner_product_name: Option<String>,
     pub partner_product_code: Option<String>,
+    #[serde(default)]
+    pub price_source: Option<String>,
+    #[serde(default)]
+    pub price_list_id: Option<String>,
+    #[serde(default)]
+    pub price_list_code: Option<String>,
+    #[serde(default)]
+    pub price_list_name: Option<String>,
+    #[serde(default)]
+    pub price_rule: Option<String>,
+    #[serde(default)]
+    pub resolved_price: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +74,18 @@ pub struct SalesOrderLineDto {
     pub shipped_base_quantity: Decimal,
     pub partner_product_name: Option<String>,
     pub partner_product_code: Option<String>,
+    #[serde(default)]
+    pub price_source: Option<String>,
+    #[serde(default)]
+    pub price_list_id: Option<String>,
+    #[serde(default)]
+    pub price_list_code: Option<String>,
+    #[serde(default)]
+    pub price_list_name: Option<String>,
+    #[serde(default)]
+    pub price_rule: Option<String>,
+    #[serde(default)]
+    pub resolved_price: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

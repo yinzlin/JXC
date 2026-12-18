@@ -620,7 +620,7 @@ impl FoundationService {
 
     pub fn options(&self) -> FoundationOptionsDto {
         FoundationOptionsDto {
-            costing_methods: vec!["moving_average", "monthly_average", "fifo"]
+            costing_methods: vec!["moving_average", "monthly_average", "fifo", "specific"]
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
@@ -632,11 +632,18 @@ impl FoundationService {
                 .iter()
                 .map(|role| role.as_str().to_string())
                 .collect(),
-            industry_extensions: vec![IndustryExtensionOptionDto {
-                code: "food".into(),
-                name: "食品行业扩展".into(),
-                enabled_by_default: false,
-            }],
+            industry_extensions: vec![
+                IndustryExtensionOptionDto {
+                    code: "food".into(),
+                    name: "食品行业扩展".into(),
+                    enabled_by_default: false,
+                },
+                IndustryExtensionOptionDto {
+                    code: "custom_attributes".into(),
+                    name: "自定义属性扩展".into(),
+                    enabled_by_default: true,
+                },
+            ],
         }
     }
 }

@@ -3661,6 +3661,7 @@ fn costing_method_change_sku_scope_enforces_approval_boundaries() {
     runtime.block_on(pool.close());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_closing_bill(
     server: &TestServer,
     admin: &Client,

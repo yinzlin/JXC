@@ -92,6 +92,7 @@ async fn fixture() -> (SqlitePool, TenantId, WarehouseId, SkuId, UserId) {
     (pool, tenant, warehouse.id, sku.id, user)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn post_flow(
     ledger: &SqliteStockLedger,
     tenant: TenantId,

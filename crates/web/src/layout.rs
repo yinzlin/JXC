@@ -7,6 +7,8 @@ use uuid::Uuid;
 use crate::{
     api::ApiClient,
     app::Page,
+    attribute_ui::AttributeDefinitionsPage,
+    boms_ui::BomsPage,
     catalog_ui::{
         CategoryEditor, adjacent_category, category_children, category_kind, visible_categories,
     },
@@ -21,8 +23,10 @@ use crate::{
     notifications::NotificationsPage,
     opening_ui::OpeningPage,
     orders::OrdersPage,
+    price_lists_ui::PriceListsPage,
     price_strategy_ui::PriceStrategyPage,
     product_links_ui::{ProductLinksPage, ScalePluPage},
+    serial_numbers_ui::SerialNumbersPage,
     stock_bills_ui::StockBillsPage,
 };
 
@@ -467,6 +471,18 @@ pub fn AppShell(
                         },
                         Page::PriceStrategies => rsx! {
                             PriceStrategyPage { key: "{page:?}", user: user.clone(), on_notice }
+                        },
+                        Page::PriceLists => rsx! {
+                            PriceListsPage { key: "{page:?}", user: user.clone(), on_notice }
+                        },
+                        Page::AttributeDefinitions => rsx! {
+                            AttributeDefinitionsPage { key: "{page:?}", user: user.clone(), on_notice }
+                        },
+                        Page::Boms => rsx! {
+                            BomsPage { key: "{page:?}", user: user.clone(), on_notice }
+                        },
+                        Page::SerialNumbers => rsx! {
+                            SerialNumbersPage { key: "{page:?}", user: user.clone(), on_notice }
                         },
                         Page::MasterDataAudits => rsx! {
                             MasterDataAuditPage { key: "{page:?}", user: user.clone() }
@@ -987,6 +1003,30 @@ fn navigation_groups(user: &CurrentUser) -> Vec<NavGroup> {
         if user.is_admin() {
             items.push(NavItem {
                 group_id: "master-data",
+                page: Page::PriceLists,
+                label: "价格表",
+                icon: "¥",
+            });
+            items.push(NavItem {
+                group_id: "master-data",
+                page: Page::Boms,
+                label: "BOM / 配方",
+                icon: "⌘",
+            });
+            items.push(NavItem {
+                group_id: "master-data",
+                page: Page::SerialNumbers,
+                label: "序列号",
+                icon: "#",
+            });
+            items.push(NavItem {
+                group_id: "master-data",
+                page: Page::AttributeDefinitions,
+                label: "扩展属性",
+                icon: "◈",
+            });
+            items.push(NavItem {
+                group_id: "master-data",
                 page: Page::MasterDataAudits,
                 label: "主数据审计",
                 icon: "◷",
@@ -1227,6 +1267,10 @@ mod tests {
                 Page::ProductLinks,
                 Page::ScalePlu,
                 Page::PriceStrategies,
+                Page::PriceLists,
+                Page::Boms,
+                Page::SerialNumbers,
+                Page::AttributeDefinitions,
                 Page::MasterDataAudits,
                 Page::Opening,
             ]

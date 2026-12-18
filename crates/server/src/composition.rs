@@ -2,14 +2,15 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use jxc_application::{
-    AccountingPeriodService, AdminBootstrap, AppError, AuthService, CatalogService,
-    CostingMethodChangeService, DatabaseHealth, DefaultDocumentNumberGenerator,
+    AccountingPeriodService, AdminBootstrap, AppError, AttributeService, AuthService, BomService,
+    CatalogService, CostingMethodChangeService, DatabaseHealth, DefaultDocumentNumberGenerator,
     DefaultPriceStrategy, DocumentNumberGenerator, ExpiryNotificationRepository,
     ExpiryNotificationService, ExternalMappingService, FoundationService, GoodsService,
     ImportBatchService, InventoryService, MasterDataAuditService, MasterDataService,
     MonthEndClosingService, OpeningService, OutboxDispatcher, OutboxRepository, PasswordHasher,
-    PriceStrategy, PriceStrategyService, PurchaseService, RateLimitStore, SalesService,
-    ScaleService, StockBillService, StockQueryService, StockReservationService,
+    PriceListService, PriceStrategy, PriceStrategyService, PurchaseService, RateLimitStore,
+    SalesService, ScaleService, SerialNumberService, StockBillService, StockQueryService,
+    StockReservationService,
 };
 use jxc_domain::*;
 use jxc_infrastructure::Argon2PasswordHasher;
@@ -259,6 +260,10 @@ struct RepositoryHandles {
     month_end_closings: Arc<dyn MonthEndClosingRepository>,
     ledger: Arc<dyn jxc_application::StockLedger>,
     imports: Arc<dyn ImportRepository>,
+    boms: Arc<dyn BomRepository>,
+    attributes: Arc<dyn AttributeRepository>,
+    serial_numbers: Arc<dyn SerialNumberRepository>,
+    price_lists: Arc<dyn PriceListRepository>,
 }
 
 #[cfg(feature = "postgres")]
@@ -320,6 +325,18 @@ impl RepositoryHandles {
                 repositories.pool.clone(),
             )),
             imports: Arc::new(jxc_infrastructure::PgImportRepository::new(
+                repositories.pool.clone(),
+            )),
+            boms: Arc::new(jxc_infrastructure::PgBomRepository::new(
+                repositories.pool.clone(),
+            )),
+            attributes: Arc::new(jxc_infrastructure::PgAttributeRepository::new(
+                repositories.pool.clone(),
+            )),
+            serial_numbers: Arc::new(jxc_infrastructure::PgSerialNumberRepository::new(
+                repositories.pool.clone(),
+            )),
+            price_lists: Arc::new(jxc_infrastructure::PgPriceListRepository::new(
                 repositories.pool.clone(),
             )),
         }
@@ -395,6 +412,18 @@ impl RepositoryHandles {
             imports: Arc::new(jxc_infrastructure::SqliteImportRepository::new(
                 repositories.pool().clone(),
             )),
+            boms: Arc::new(jxc_infrastructure::SqliteBomRepository::new(
+                repositories.pool().clone(),
+            )),
+            attributes: Arc::new(jxc_infrastructure::SqliteAttributeRepository::new(
+                repositories.pool().clone(),
+            )),
+            serial_numbers: Arc::new(jxc_infrastructure::SqliteSerialNumberRepository::new(
+                repositories.pool().clone(),
+            )),
+            price_lists: Arc::new(jxc_infrastructure::SqlitePriceListRepository::new(
+                repositories.pool().clone(),
+            )),
         }
     }
 }
@@ -447,6 +476,23 @@ async fn assemble_state(
         repositories.external_mappings.clone(),
         repositories.accounting_period_repository.clone(),
         repositories.audit_logs.clone(),
+    ));
+    let boms = Arc::new(BomService::new(
+        repositories.boms.clone(),
+        repositories.goods.clone(),
+    ));
+    let attributes = Arc::new(AttributeService::new(
+        repositories.attributes.clone(),
+        repositories.goods.clone(),
+    ));
+    let serial_numbers = Arc::new(SerialNumberService::new(
+        repositories.serial_numbers.clone(),
+        repositories.goods.clone(),
+    ));
+    let price_lists = Arc::new(PriceListService::new(
+        repositories.price_lists.clone(),
+        repositories.goods.clone(),
+        repositories.partners.clone(),
     ));
     let accounting_periods = Arc::new(AccountingPeriodService::new(
         repositories.accounting_period_repository,
@@ -505,26 +551,32 @@ async fn assemble_state(
             )
             .with_goods_repository(repositories.goods.clone()),
         ),
-        purchase: Arc::new(PurchaseService::new(
-            repositories.purchase_orders,
-            repositories.partners.clone(),
-            repositories.warehouses.clone(),
-            repositories.products.clone(),
-            writers.purchase,
-            numbers.clone(),
-            pricing.clone(),
-            repositories.catalog.clone(),
-        )),
-        sales: Arc::new(SalesService::new(
-            repositories.sales_orders,
-            repositories.partners.clone(),
-            repositories.warehouses.clone(),
-            repositories.products.clone(),
-            writers.sales,
-            numbers,
-            pricing,
-            repositories.catalog.clone(),
-        )),
+        purchase: Arc::new(
+            PurchaseService::new(
+                repositories.purchase_orders,
+                repositories.partners.clone(),
+                repositories.warehouses.clone(),
+                repositories.products.clone(),
+                writers.purchase,
+                numbers.clone(),
+                pricing.clone(),
+                repositories.catalog.clone(),
+            )
+            .with_price_lists(price_lists.clone()),
+        ),
+        sales: Arc::new(
+            SalesService::new(
+                repositories.sales_orders,
+                repositories.partners.clone(),
+                repositories.warehouses.clone(),
+                repositories.products.clone(),
+                writers.sales,
+                numbers,
+                pricing,
+                repositories.catalog.clone(),
+            )
+            .with_price_lists(price_lists.clone()),
+        ),
         stock_bills,
         accounting_periods,
         goods,
@@ -559,6 +611,10 @@ async fn assemble_state(
         costing_method_changes,
         month_end_closings,
         import_batches,
+        boms,
+        attributes,
+        serial_numbers,
+        price_lists,
         sessions: repositories.sessions,
         audit_logs: repositories.audit_logs,
         database,

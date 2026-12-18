@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use axum::{
     Router,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use tower::limit::ConcurrencyLimitLayer;
 use tower_http::{
@@ -360,6 +360,50 @@ pub fn router(state: AppState, frontend_origin: &str) -> Result<Router> {
         .route("/import-batches/{id}/verify", post(verify_batch))
         .route("/import-batches/{id}/report", get(batch_report))
         .route("/import-batches/{id}/rollback", post(rollback_batch))
+        .route(
+            "/attribute-definitions",
+            get(list_attribute_definitions).post(create_attribute_definition),
+        )
+        .route(
+            "/attribute-definitions/{id}",
+            get(get_attribute_definition).put(update_attribute_definition),
+        )
+        .route(
+            "/goods/{goods_id}/attributes",
+            get(list_goods_attribute_values).post(set_goods_attribute_value),
+        )
+        .route(
+            "/serial-numbers",
+            get(list_serial_numbers).post(register_serial_numbers),
+        )
+        .route("/serial-numbers/issue", post(issue_serial_numbers))
+        .route("/serial-numbers/return", post(return_serial_numbers))
+        .route("/boms", get(list_boms).post(create_bom))
+        .route(
+            "/boms/{id}",
+            get(get_bom).put(update_bom).delete(delete_bom),
+        )
+        .route("/boms/{id}/items", get(list_bom_items).post(add_bom_item))
+        .route("/boms/{id}/items/{item_id}", delete(delete_bom_item))
+        .route(
+            "/price-lists",
+            get(list_price_lists).post(create_price_list),
+        )
+        .route("/price-lists/resolve", post(resolve_price))
+        .route(
+            "/price-lists/{id}",
+            get(get_price_list)
+                .put(update_price_list)
+                .delete(delete_price_list),
+        )
+        .route(
+            "/price-lists/{id}/items",
+            get(list_price_list_items).post(add_price_list_item),
+        )
+        .route(
+            "/price-lists/{id}/items/{item_id}",
+            delete(delete_price_list_item),
+        )
         .route(
             "/price-strategies",
             get(list_price_strategies).post(create_price_strategy),

@@ -657,6 +657,251 @@ impl ApiClient {
         .await
     }
 
+    pub async fn attribute_definitions(
+        &self,
+        status: Option<&str>,
+        industry_code: Option<&str>,
+    ) -> Result<Page<AttributeDefinitionDto>, String> {
+        let mut query = vec![("limit", "100".to_string()), ("offset", "0".to_string())];
+        if let Some(value) = status.filter(|value| !value.trim().is_empty()) {
+            query.push(("status", value.to_string()));
+        }
+        if let Some(value) = industry_code.filter(|value| !value.trim().is_empty()) {
+            query.push(("industry_code", value.to_string()));
+        }
+        self.get_page("/api/attribute-definitions", &query).await
+    }
+
+    pub async fn create_attribute_definition(
+        &self,
+        request: CreateAttributeDefinitionRequest,
+    ) -> Result<AttributeDefinitionDto, String> {
+        self.write(Method::POST, "/api/attribute-definitions", request)
+            .await
+    }
+
+    pub async fn update_attribute_definition(
+        &self,
+        id: &str,
+        request: UpdateAttributeDefinitionRequest,
+    ) -> Result<AttributeDefinitionDto, String> {
+        self.write(
+            Method::PUT,
+            &format!("/api/attribute-definitions/{id}"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn goods_attribute_values(
+        &self,
+        goods_id: Uuid,
+    ) -> Result<Vec<GoodsAttributeValueDto>, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/goods/{goods_id}/attributes"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn set_goods_attribute_value(
+        &self,
+        request: SetGoodsAttributeValueRequest,
+    ) -> Result<GoodsAttributeValueDto, String> {
+        let path = format!("/api/goods/{}/attributes", request.goods_id);
+        self.write(Method::POST, &path, request).await
+    }
+
+    // ---- 价格表 ----
+
+    pub async fn price_lists(
+        &self,
+        kind: Option<&str>,
+        active: Option<bool>,
+    ) -> Result<Page<PriceListDto>, String> {
+        let mut query = vec![("limit", "100".to_string()), ("offset", "0".to_string())];
+        if let Some(value) = kind.filter(|value| !value.trim().is_empty()) {
+            query.push(("kind", value.to_string()));
+        }
+        if let Some(value) = active {
+            query.push(("active", value.to_string()));
+        }
+        self.get_page("/api/price-lists", &query).await
+    }
+
+    pub async fn create_price_list(
+        &self,
+        request: CreatePriceListRequest,
+    ) -> Result<PriceListDto, String> {
+        self.write(Method::POST, "/api/price-lists", request).await
+    }
+
+    pub async fn update_price_list(
+        &self,
+        id: &str,
+        request: UpdatePriceListRequest,
+    ) -> Result<PriceListDto, String> {
+        self.write(Method::PUT, &format!("/api/price-lists/{id}"), request)
+            .await
+    }
+
+    pub async fn delete_price_list(&self, id: &str) -> Result<(), String> {
+        self.send::<Value>(
+            Method::DELETE,
+            &format!("/api/price-lists/{id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn price_list_items(&self, id: &str) -> Result<Vec<PriceListItemDto>, String> {
+        self.send(
+            Method::GET,
+            &format!("/api/price-lists/{id}/items"),
+            None,
+            true,
+        )
+        .await
+    }
+
+    pub async fn add_price_list_item(
+        &self,
+        id: &str,
+        request: AddPriceListItemRequest,
+    ) -> Result<PriceListItemDto, String> {
+        self.write(
+            Method::POST,
+            &format!("/api/price-lists/{id}/items"),
+            request,
+        )
+        .await
+    }
+
+    pub async fn delete_price_list_item(&self, id: &str, item_id: &str) -> Result<(), String> {
+        self.send::<Value>(
+            Method::DELETE,
+            &format!("/api/price-lists/{id}/items/{item_id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn resolve_price(
+        &self,
+        request: ResolvePriceRequest,
+    ) -> Result<ResolvePriceResponse, String> {
+        self.write(Method::POST, "/api/price-lists/resolve", request)
+            .await
+    }
+
+    // ---- BOM / 配方 ----
+
+    pub async fn boms(
+        &self,
+        goods_id: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<Page<BomDto>, String> {
+        let mut query = vec![("limit", "100".to_string()), ("offset", "0".to_string())];
+        if let Some(value) = goods_id.filter(|value| !value.trim().is_empty()) {
+            query.push(("goods_id", value.to_string()));
+        }
+        if let Some(value) = enabled {
+            query.push(("enabled", value.to_string()));
+        }
+        self.get_page("/api/boms", &query).await
+    }
+
+    pub async fn create_bom(&self, request: CreateBomRequest) -> Result<BomDto, String> {
+        self.write(Method::POST, "/api/boms", request).await
+    }
+
+    pub async fn update_bom(&self, id: &str, request: UpdateBomRequest) -> Result<BomDto, String> {
+        self.write(Method::PUT, &format!("/api/boms/{id}"), request)
+            .await
+    }
+
+    pub async fn delete_bom(&self, id: &str) -> Result<(), String> {
+        self.send::<Value>(Method::DELETE, &format!("/api/boms/{id}"), None, true)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn bom_items(&self, id: &str) -> Result<Vec<BomItemDto>, String> {
+        self.send(Method::GET, &format!("/api/boms/{id}/items"), None, true)
+            .await
+    }
+
+    pub async fn add_bom_item(
+        &self,
+        id: &str,
+        request: AddBomItemRequest,
+    ) -> Result<BomItemDto, String> {
+        self.write(Method::POST, &format!("/api/boms/{id}/items"), request)
+            .await
+    }
+
+    pub async fn delete_bom_item(&self, id: &str, item_id: &str) -> Result<(), String> {
+        self.send::<Value>(
+            Method::DELETE,
+            &format!("/api/boms/{id}/items/{item_id}"),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    // ---- 序列号 ----
+
+    pub async fn serial_numbers(
+        &self,
+        sku_id: Option<&str>,
+        warehouse_id: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Page<SerialNumberDto>, String> {
+        let mut query = vec![("limit", "100".to_string()), ("offset", "0".to_string())];
+        for (key, value) in [
+            ("sku_id", sku_id),
+            ("warehouse_id", warehouse_id),
+            ("status", status),
+        ] {
+            if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+                query.push((key, value.to_string()));
+            }
+        }
+        self.get_page("/api/serial-numbers", &query).await
+    }
+
+    pub async fn register_serial_numbers(
+        &self,
+        request: RegisterSerialNumbersRequest,
+    ) -> Result<Vec<SerialNumberDto>, String> {
+        self.write(Method::POST, "/api/serial-numbers", request)
+            .await
+    }
+
+    pub async fn issue_serial_numbers(
+        &self,
+        request: IssueSerialNumbersRequest,
+    ) -> Result<Vec<SerialNumberDto>, String> {
+        self.write(Method::POST, "/api/serial-numbers/issue", request)
+            .await
+    }
+
+    pub async fn return_serial_numbers(
+        &self,
+        request: ReturnSerialNumbersRequest,
+    ) -> Result<Vec<SerialNumberDto>, String> {
+        self.write(Method::POST, "/api/serial-numbers/return", request)
+            .await
+    }
+
     pub async fn food_extension_state(&self) -> Result<FoodExtensionStateDto, String> {
         self.send(Method::GET, "/api/foundation/food-extension", None, true)
             .await

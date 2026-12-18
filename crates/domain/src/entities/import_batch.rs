@@ -398,11 +398,7 @@ impl ImportMatcher {
             .filter(|bigram| right_bigrams.contains(bigram))
             .count();
         let total = left_bigrams.len() + right_bigrams.len();
-        if total == 0 {
-            0
-        } else {
-            (20_000 * overlap / total) as i32
-        }
+        (20_000 * overlap).checked_div(total).unwrap_or(0) as i32
     }
 
     pub fn decide(candidates: Vec<ImportMatchCandidate>) -> ImportMatchDecision {

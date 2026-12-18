@@ -1572,6 +1572,7 @@ fn stage_movement(stage: &str, bill_type: StockBillType) -> String {
 /// Rebuild the receiving side from the exact cost flows consumed at the
 /// source. Layered methods get one target layer per source layer; moving
 /// average gets its single ordinary receipt.
+#[allow(clippy::too_many_arguments)]
 async fn post_transfer_receipts(
     tx: &mut PgConnection,
     tenant_id: TenantId,

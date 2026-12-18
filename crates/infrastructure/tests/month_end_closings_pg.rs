@@ -95,6 +95,7 @@ async fn fixture() -> (PgPool, TenantId, WarehouseId, SkuId, UserId) {
     (pool, tenant, warehouse.id, sku.id, user)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn post_flow(
     ledger: &PgStockLedger,
     tenant: TenantId,
