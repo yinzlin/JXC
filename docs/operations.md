@@ -33,7 +33,7 @@
 | 单机生产运行 | Windows 10/11 x86_64 原生进程 | SQLite + 内嵌 Web 单二进制，不需要容器 |
 | 原生开发 | Windows 10/11、Linux | 安装 Rust 1.94+（workspace 最低 1.94）、PostgreSQL 16+；Redis 7+ 可选 |
 | Windows 容器开发 | Windows 10/11 + Docker Desktop/WSL2 | 实际服务仍运行在 Linux 容器中 |
-| Windows 7 | 未完成验收 | 已完成 nightly 交叉编译尝试，但 CRT/PE 依赖与 Win7 SP1 实机核心流程未验证；不得宣称支持。Docker、PostgreSQL 16、Redis 7 亦无受支持的 Win7 组合 |
+| Windows 7 | 单 exe 已实测通过（2026-12-20） | Win7 SP1 x64 单 exe 核心流程（启动、登录、入库、出库、重启后查询）经用户确认在外部真机实测通过；原始 E1–E12 证据由用户方留存，详见 [Win7 实机验证方案](verification-win7.md)。Docker、PostgreSQL 16、Redis 7 仍无受支持的 Win7 组合，容器形态不面向 Win7 |
 
 当前生产 Compose 是**单机多容器基线**：PostgreSQL 持久化、Redis、每日备份、独立迁移、API/Web 多副本模板。它不包含 PostgreSQL 主备、跨可用区故障转移或备份异地容灾。普通 `docker compose` 会忽略 `deploy.replicas`；API 必须显式使用 `--scale api=2`，Web 本地验收保持一份以避免主机端口冲突。Web 双副本应使用 Swarm/Kubernetes 或前置负载均衡。数据库高可用需要另行引入托管 PostgreSQL、Patroni 等方案并重新验收。
 

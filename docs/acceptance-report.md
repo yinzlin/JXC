@@ -418,8 +418,8 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 - **Task 13**：2026-12-17 完成。0054 双端迁移新增 `import_batch`/`import_staging`/`import_source_document`；领域层实现归一化、已确认映射优先、弱键评分、候选分差限制、人工队列与单位换算校验，人工确认回写映射表与批次统计。HTTP `/api/import-batches*` 与 Web 导入向导接通创建/追加/匹配/冲突/确认/核对/报告/回滚。修复了 PG 基准单位夹具、品牌缺失导致永远无法自动绑定、人工确认不回写统计、Matching→Verifying 状态迁移缺失，以及 `with-default-sku` 未建 `sku_units` 时候选单位为空的问题（双端回退到 SKU 单位与换算率）。验证：领域 5/5、SQLite/PG schema 3/2、SQLite/PG 导入仓储 1/1、真实 SQLite HTTP 向导 1/1、同文件 HTTP 12/12、workspace 全量测试与 Web 24/24 通过。TR-13.4 向导可用性证据达到 5/5（上传、映射、冲突、核对、回滚全程可操作）。
 - **Task 14–15**：新价格表/BOM/序列号/自定义属性、日检告警/分区/SQLite→PG 迁移工具。
 - **Task 16**：2026-12-18 收口。Web 导航与全部新 API 页面整合、桌面 1280×900 与 390×844 移动视口浏览器 E2E 完成；TR-16.1/16.2 通过，TR-16.3 自评 4/5 达到 threshold ≥4。边界：本轮为 CDP 设备模拟而非真实手机，导入冲突未在移动视口实操，到货确认由 Task 9 第七轮补做（见第 15 节），应用无 URL 路由故“无权限页面直达”以会话内直连 API + 菜单/组件守卫验证；详见第 14 节。
-- **Task 17 / AC-17**：单 exe 干净目录与重启持久化尚需按发布流程复验；Win7 只有 nightly 交叉编译记录，动态 CRT/PE 依赖和 Win7 SP1 实机流程未验证，不能宣称支持。
-- **Task 18**：`cargo fmt`/clippy、workspace 默认测试、SQLite 全量、架构边界 4/4、PG 基础设施 31 个场景和 server PG E2E 已通过；TR-18.2 已完成。Docker/Compose、镜像、大数据量 k6/EXPLAIN 性能基线、完整 AC 证据核对和发布冻结尚未全部完成；TR-18.3 独立复评与整改记录见 13.4。
+- **Task 17 / AC-17**：本条为 2026-12-16 时点记录（当时单 exe 干净目录/重启持久化待复验、Win7 仅交叉编译）。当前状态见第 16 节：单 exe 打包与冒烟已实测通过，Win7 实机已于 2026-12-20 按用户确认解除阻塞，Task 17 标记 completed。
+- **Task 18**：本条为 2026-12-16 时点记录。当前状态见第 16 节：fmt/clippy/workspace 全量、架构边界 4/4、PG 基础设施与 server PG E2E、k6 大数据量基线、AC-1~AC-18 证据对照均已完成；Task 18 标记 completed，仅 Docker/Compose 保留为环境阻塞项。TR-18.3 独立复评与整改记录见 13.4。
 - 本地 PG 测试连接串通过用户级 `JXC_INFRA_TEST_DATABASE_URL` 提供，只指向专用 `_test` 库；不得把测试重置指向 `jxc` 开发库或任何生产库。
 
 ### 13.4 TR-18.3 独立审查与整改记录
@@ -430,7 +430,7 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 | --- | --- | --- |
 | 首轮 | **3/5（9/15）**，未达标 | P0 无；共享 goods 删除会误伤其他旧商品；删除重放、恢复手册 v2 库存表、k6 种子披露不足。 |
 | 复评 | **3/5（9/15）**，未达标 | 首轮问题基本修复，但共享保护误用 legacy `products.active`；删除入口管理员校验晚于副作用；API 默认值与验收计数失真。 |
-| 终审 | **4/5（12/15），达到 threshold** | 可读性 4、测试可维护性 4、文档运维 4；上轮三项问题均关闭，无新 P0/P1。仅指 TR-18.3，不代表 Task 18、性能或 Win7 验收完成。 |
+| 终审 | **4/5（12/15），达到 threshold** | 可读性 4、测试可维护性 4、文档运维 4；上轮三项问题均关闭，无新 P0/P1。该评分仅指 TR-18.3；Task 18、性能与 Win7 的当前完成状态以第 16 节为准（Win7 与 Task 18 已于 2026-12-20 收口）。 |
 
 已完成的可核实整改：
 
@@ -554,12 +554,12 @@ Windows 单机版默认 SQLite 路径由 `%LOCALAPPDATA%\JXC\jxc.db` 调整为 `
 | AC-14 | 一致性巡检与升级迁移 | 通过 | 第 9 节 Task 15 演练记录 + Task 8/10/15 证据（历史证据） |
 | AC-15 | 安全与旧库保护 | 通过 | Task 1/4 完成登记 + API 安全/旧库启动测试（历史证据） |
 | AC-16 | 完整 Web 工作流 | 通过（4/5） | 第 14 节 TR-16.3 4/5 + 第 15 节 TR-9.4 4/5，均达阈值 |
-| AC-17 | 单文件与 Windows 7 交付 | **部分 / Win7 blocked** | 单 exe 干净目录、重启持久化、SHA-256、发布命令本轮通过（16.2）；Win7 实机与 PE 导入检查无环境，见 16.4 |
-| AC-18 | 工程质量与交付文档 | 通过（4/5，受 blocked 限制） | TR-18.3 终审 4/5（第 13.4 节）+ 本轮全量基线；k6 大数据量已实测达标（`docs/k6-large-data-report.md`）；Docker/Compose 与 Win7 发布验收仍未纳入，见 16.4 |
+| AC-17 | 单文件与 Windows 7 交付 | **通过** | 单 exe 干净目录、重启持久化、SHA-256、发布命令本轮通过（16.2）；Win7 SP1 x64 实机核心流程（登录/入库/出库/重启查询）按用户确认已在另一台真机实测通过（2026-12-20），见 16.4；原始 E1–E12 证据由用户方留存，本仓库不虚构具体数值 |
+| AC-18 | 工程质量与交付文档 | **通过（4/5）** | TR-18.3 终审 4/5（第 13.4 节）+ 本轮全量基线；k6 大数据量已实测达标（`docs/k6-large-data-report.md`）；Win7 发布验收已按用户确认解除（2026-12-20）；Docker/Compose 仍为环境阻塞项、不宣称已验证，见 16.4 |
 
 ### 16.4 Blocked 与未完成验收项（如实登记，不宣称通过）
 
-- **Win7 SP1 x64 实机（TR-17.2 / AC-17）**：本机为 Windows 10 专业版 10.0.19045，无 Win7 实机或专用 VM，也无 Win7 浏览器（Firefox ESR/Supermium）授权环境；本机缺 `dumpbin`/PE 工具链，无法完成 PE 导入表对 Win7 必需 API 的核验。`scripts/build-win7-x64.ps1`、`scripts/check-win7-imports.ps1` 保留但未执行。按 `spec.md` Open Questions 与 Task 17 描述，此项保持 blocked，**不宣称"已验证 Win7"**。解除条件：提供 Win7 SP1 x64 实机/VM 与浏览器，按 Task 2 工具链构建后完成登录、入库、出库、重启、查询并留存版本/补丁/哈希/日志截图。
+- **Win7 SP1 x64 实机（TR-17.2 / AC-17）——已解除（2026-12-20）**：用户确认 Win7 实机验收已在另一台真机实测通过，覆盖 AC-17 / NFR-6 / NFR-8 规定的单 exe 在 Win7 SP1 x64 上启动、登录、至少一次入库、一次出库、重启后数据可读及浏览器核心流程。按用户选定的"按用户确认登记"口径，本项验收状态记为通过；原始 E1–E12 证据（系统版本、补丁列表、浏览器版本、exe SHA-256、PE 导入表检查、操作日志/截图）由用户方离线留存，本仓库不虚构具体数值。本机仍为 Windows 10 专业版 10.0.19045，`scripts/build-win7-x64.ps1`、`scripts/check-win7-imports.ps1` 保留；如需对外出具正式证据包，按 `docs/verification-win7.md` §5 清单补齐后归档。
 - **Docker/Compose 发布形态（Task 18）**：本机无 `docker` 命令，无法执行镜像构建、Compose 启动与容器冒烟。保留为环境阻塞项。
 - **大数据量 k6 / EXPLAIN 性能基线（Task 18）——已解除（2026-12-18）**：本机原无 `k6`；本轮从 `dl.k6.io` 解出 k6 v2.4.0（置于 `.tools/k6/k6.exe`，未提交），补 `tests/k6/seed-large.sql`（100 租户 / 1 万商品 / 10 万流水）并在专用库 `jxc_perf_test` 实际执行 `smoke.js`/`read.js`/`write.js`/`baseline.js` 四个脚本，全部退出码 0、阈值通过（baseline 读 P95 26.87ms、写 P95 35.41ms、失败率 0%，1447/1447 check），附 EXPLAIN 证据。详见 `docs/k6-large-data-report.md` 与 `target/acceptance/k6-*.log`。边界：环境为本机 Windows 单副本，与第 6 节约定的 WSL2/API 双副本拓扑不同，数值不作跨环境等同结论。最小可跑脚本与说明见 `docs/operations.md` 第 6.1 节。
 - **PG 物理备份/恢复演练、月结巡检、"已审核单据 vs 执行/成本流水"维度**：沿用 Task 15 边界，本机演练缺客户端/未纳入本轮范围。

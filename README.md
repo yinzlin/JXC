@@ -32,8 +32,8 @@
 - 所有业务查询由服务端注入 `tenant_id`，前端不能指定租户。
 - v2 库存与成本使用整数定点：数量 `Qty4`（4 位小数）、单价/成本 `Price6`（6 位）、金额 `Money4`（4 位），聚合使用 `i128`；API 以十进制字符串传输。旧商品/价格策略等历史边界仍有 `Decimal` 流转，不能据此宣称全系统均已去 Decimal。
 - 新库存链路通过统一单据、库存账本和成本流水记账；旧采购/销售订单经商品→SKU 绑定后也写入 v2 批次台账。
-- 当前不包含财务总账、全月一次加权平均、BOM、序列号全生命周期、完整导入批次/冲突回滚和运行时插件；FIFO 与个别计价已接入双端账本，Web 成本层选择与租户默认/物料覆盖审批边界仍在推进。
-- Windows 7 仅完成过 nightly 交叉编译验证，**尚无实机验收，不能宣称支持**；当前正式发布与运维材料面向 Windows 10/11 x64。
+- 当前不包含财务总账与运行时插件；FIFO、个别计价、全月一次加权平均与月结已接入双端账本，BOM、序列号全生命周期、导入批次/冲突回滚及 Web 成本层选择/租户默认与物料覆盖审批均已落地。财务总账、自动成本重算/修复、月结巡检等仍属后续增强。
+- Windows 7 SP1 x64 单 exe 核心流程（启动、登录、入库、出库、重启后查询）已于 2026-12-20 经用户确认在外部真机实测通过；正式发布与运维材料面向 Windows 10/11 x64，Win7 原始验收证据（E1–E12）由用户方留存，详见 [Win7 实机验证方案](docs/verification-win7.md)。
 
 ## 本地开发
 
@@ -135,7 +135,7 @@ docker compose -f docker/compose.dev.yaml up --build
 
 开发入口为 `http://localhost:8080`，API 为 `http://localhost:3000`。生产模板见 [docker/compose.prod.yaml](docker/compose.prod.yaml)，必须提供 `POSTGRES_PASSWORD` 和 `BOOTSTRAP_ADMIN_PASSWORD`。
 
-生产服务运行在 Linux x86_64 容器中；Windows 10/11 可用于原生开发或通过 Docker Desktop/WSL2 运行容器。Windows 7 兼容仍属于未完成的验收项，不能把交叉编译成功等同于实机支持。普通 `docker compose` 不采用 `deploy.replicas`，启动生产验收栈时需显式指定 `--scale api=2 --scale web=1`；Web 双副本应通过 Swarm/Kubernetes 或前置负载均衡提供，不能把两个绑定同一主机端口的容器直接扩为两份。完整运维边界见 [运行与验收手册](docs/operations.md)。
+生产服务运行在 Linux x86_64 容器中；Windows 10/11 可用于原生开发或通过 Docker Desktop/WSL2 运行容器。Windows 7 SP1 x64 单 exe 已按用户确认在外部真机实测通过（见 [Win7 实机验证方案](docs/verification-win7.md)）；此处 Docker/Compose 容器形态仍面向 Linux x86_64，未在 Win7 上验证。普通 `docker compose` 不采用 `deploy.replicas`，启动生产验收栈时需显式指定 `--scale api=2 --scale web=1`；Web 双副本应通过 Swarm/Kubernetes 或前置负载均衡提供，不能把两个绑定同一主机端口的容器直接扩为两份。完整运维边界见 [运行与验收手册](docs/operations.md)。
 
 ## 验证
 

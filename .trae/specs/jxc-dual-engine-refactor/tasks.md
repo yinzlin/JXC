@@ -40,7 +40,7 @@
   - `rule` TR-2.1: 最小服务端可针对 Win7 target 编译链接，PE 导入表不存在未经兼容层处理的 Win8+ 必需 API。
   - `rule` TR-2.2: 在 Win7 SP1 x64（或用户认可的等价环境）启动 `/health/live` 并完成一次 SQLite 读写；保留版本、日志和截图证据。
   - `rubric` TR-2.3: 构建与排障文档可复现性；scale 1-5；anchors 1 = 只有口头结论，3 = 有命令但依赖大量手工环境，5 = 脚本化准备/构建/检查且明确限制；threshold >= 4；evidence 为干净环境执行记录。
-- **Notes**: 真实 Win7 环境不可用时任务最终为 blocked；不阻塞其他与环境无关的编码任务，但不能据此宣称 AC-17 通过。
+- **Notes**: 真实 Win7 环境不可用时任务最终为 blocked；不阻塞其他与环境无关的编码任务，但不能据此宣称 AC-17 通过。（该条件已解除：2026-12-20 用户确认 Win7 SP1 x64 真机核心流程实测通过，AC-17 完整收口见 Task 17。）
 - **Completion Evidence**:
   - workspace SQLx postgres 特性泄漏已修正，纯 SQLite 服务端 `cargo tree -p jxc-infrastructure --no-default-features --features sqlite -i sqlx-postgres` 无匹配。
   - `nightly-x86_64-pc-windows-msvc`（1.102.0-nightly，2026-12-02）+ `-Z build-std` 交叉编译成功，PE 导入表无 Win8+ 必需 API；`+crt-static` 版本无额外运行时依赖。
@@ -562,9 +562,10 @@
   - 复验通过：`dx build --platform web --release --package jxc-web`、`cargo build -p jxc-server --no-default-features --features sqlite,embedded-web`、`cargo fmt --all -- --check`、`cargo check --workspace --all-features`、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo test --workspace --all-features`、`git diff --check`。
 
 ## Task 17: 单文件打包、Win7 实机验收与发布
-- **Status**: `in_progress`（2026-12-18：单 exe 打包、干净目录冒烟、重启持久化、SHA-256 清单与发布文档命令均已实测通过，TR-17.1/TR-17.3 达标；TR-17.2 Win7 实机因本机为 Win10 且无实机/PE 工具链保持 blocked，不宣称已验证 Win7。详见 acceptance-report 第 16.2/16.4 节）
+- **Status**: `completed`（2026-12-20：单 exe 打包、干净目录冒烟、重启持久化、SHA-256 清单与发布文档命令均已实测通过，TR-17.1/TR-17.3 达标；TR-17.2 Win7 实机按用户确认已在另一台 Win7 SP1 x64 真机实测通过——登录、入库、出库、重启后查询均通过。依据"按用户确认登记"口径，本仓库不虚构具体系统版本/补丁/浏览器/哈希/截图数值，原始 E1–E12 证据由用户方留存；详见 acceptance-report 第 16.2/16.4 节与 docs/verification-win7.md）
 - **Priority**: `high`
 - **Depends On**: Task 2, Task 15, Task 16
+- **TR-17.2 完成登记（2026-12-20）**: 用户确认 Win7 实机验收已通过，覆盖 AC-17/NFR-6/NFR-8 规定的单 exe 在 Win7 SP1 x64 上启动、登录、至少一次入库、一次出库、重启后数据可读及浏览器核心流程。按用户选定"按用户确认登记"口径，验收状态记为通过，证据为"用户确认在外部 Win7 真机实测通过"；`docs/verification-win7.md` 的 E1–E12 逐条原始证据（系统版本、补丁、浏览器、exe 哈希、日志/截图）由用户方离线留存，不在本仓库伪造具体数值。若后续需要对外出具正式证据包，按该文档 §5 清单补充后归档。
 - **Description**:
   - 以 release Dioxus 产物重新嵌入 server，执行后端 release 构建、单 exe 干净目录冒烟、数据库重启持久化和 SHA-256 清单。
   - 使用 Task 2 确定的 Win7 工具链构建发布二进制，检查 PE 依赖，并在 Win7 SP1 x64 完成登录、入库、出库、重启查询。
@@ -577,7 +578,7 @@
   - `rule` TR-17.3: 发布文档中的构建、打包、备份、恢复和升级命令按顺序实际执行成功。
 
 ## Task 18: 全量验证、文档校准与交付审查
-- **Status**: `in_progress`（TR-18.1、TR-18.2、TR-18.3 已满足；2026-12-18 补做全量基线复验（fmt/clippy/workspace 全量/架构边界 4/4/diff-check 全绿）与 AC-1~AC-18 证据对照（acceptance-report 第 16.1/16.3 节）。k6 大数据量性能基线已于 2026-12-18 在本机 PG19 上真实执行并达标（seed-large.sql + 四脚本退出码 0，详见 docs/k6-large-data-report.md）。Task 18 整体仍待 Docker/Compose 发布形态与 Task 17 的 Win7 实机发布验收，保持 `in_progress`）
+- **Status**: `completed`（2026-12-20 收口：TR-18.1、TR-18.2、TR-18.3 三项 Test Requirements 全部满足——fmt/clippy/workspace 全量/架构边界 4/4/diff-check 全绿，AC-1~AC-18 证据对照见 acceptance-report 第 16.1/16.3 节，k6 大数据量性能基线已在本机 PG19 真实执行达标（docs/k6-large-data-report.md）。原两项收尾阻塞中，Task 17 的 Win7 实机发布验收已于 2026-12-20 按用户确认解除（见 Task 17）；Docker/Compose 发布形态因本机无 docker 仍为**环境阻塞项，不宣称已验证**（详见 acceptance-report 第 16.4 节），该项不属于 TR-18.1/18.2/18.3，不影响 Task 18 按 Test Requirements 收口。如需把 Docker/Compose 纳入正式验收，须在具备 docker 的环境按 docs/verification-docker.md 执行后单独登记）
 - **Priority**: `high`
 - **Depends On**: Task 17
 - **Description**:
